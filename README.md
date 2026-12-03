@@ -139,12 +139,12 @@ exiting. What stays behind, all yours to delete:
   In `Auto`, ≤16 GB machines use a gentler idle tolerance (6 pings) in calm
   state and suppress the dialog completely during pauses or memory pressure.
 - **Visual system monitor windows** (header monitor icon, or
-  `qs ipc call omarchy.task-manager monitor <rings|pulse|cores|horizon|radar>`):
+  `qs ipc call omarchy.task-manager monitor <rings|pulse|cores|horizon|dial|matrix|orbit|strata>`):
   opens independent, resizable, 100% graphical Wayland windows (**Orbital
-  Rings**, **Pulse Wave**, **Core Matrix**, **Liquid Tank**, and **Core Radar
-  with Omi**) with auto-hiding hover controls and `Glass` / `Solid` / `Clear`
-  surfaces — ready to use standalone or pin as desktop widgets with apps like
-  Vitro.
+  Rings**, **Pulse Wave**, **Core Matrix**, **Liquid Tank**, **Chrono Dial**,
+  **Thermal Grid**, **Core Orbits**, and **Memory Bank**) with auto-hiding
+  hover grab-to-move, corner resize, and `Glass` / `Solid` / `Clear` surfaces —
+  ready to use standalone or pin as desktop widgets with apps like Vitro.
 
 ## How the pause works
 

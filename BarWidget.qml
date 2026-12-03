@@ -90,7 +90,7 @@ BarWidget {
   property var openMonitors: []
   property bool monitorsDrawerOpen: false
   readonly property bool monitorsOpen: root.openMonitors.length > 0
-  readonly property var monitorModes: ["rings", "pulse", "cores", "horizon", "radar"]
+  readonly property var monitorModes: ["rings", "pulse", "cores", "horizon", "dial", "matrix", "orbit", "strata"]
   function toggleMonitor(style) {
     var m = (root.monitorModes.indexOf(style) >= 0) ? style : "rings"
     var cur = root.openMonitors.slice()
@@ -1655,7 +1655,10 @@ BarWidget {
         "pulse": root.tr("monPulse"),
         "cores": root.tr("monCores"),
         "horizon": root.tr("monHorizon"),
-        "radar": root.tr("monRadar")
+        "dial": root.tr("monDial"),
+        "matrix": root.tr("monMatrix"),
+        "orbit": root.tr("monOrbit"),
+        "strata": root.tr("monStrata")
       })
       onCloseRequested: root.closeMonitor(modelData)
       onSurfaceCycled: function(nextSurface) { root.setPref("monitorSurface", nextSurface) }

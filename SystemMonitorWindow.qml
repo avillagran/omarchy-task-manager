@@ -2,13 +2,16 @@
 // Each instance is a real Wayland toplevel (FloatingWindow) that scales
 // cleanly to any aspect ratio and hides all chrome unless hovered.
 //
-// Five distinct graphical views fed directly by the Task Manager's live
+// Eight distinct graphical views fed directly by the Task Manager's live
 // history & state (zero extra processes, zero network, zero disk writes):
 //   - "rings"   : Orbital concentric gauges (RAM + zram + CPU + PSI + per-core ticks)
 //   - "pulse"   : Live gradient oscilloscope waveform (CPU + RAM + memory strata)
 //   - "cores"   : Segmented VU equalizer matrix with gravity peak-hold caps
 //   - "horizon" : Dual-wave liquid memory tank (fill = RAM, wave motion = CPU)
-//   - "radar"   : Polar per-core radar polygon with live Omi mascot telemetry
+//   - "dial"    : Precision 270-deg analog chrono dial (RAM needle + CPU sub-dial + zram arc)
+//   - "matrix"  : Scrolling temporal per-core thermal heatmap + RAM/PSI ribbons
+//   - "orbit"   : Kinetic orbital system (RAM core sphere + per-core satellite trails)
+//   - "strata"  : Swiss 10x10 hardware memory cell bank + live CPU micro-bar strip
 import QtQuick 6.11
 import Quickshell
 
@@ -17,7 +20,7 @@ FloatingWindow {
 
   // Canonical launcher slot identity (restored whenever this window re-opens)
   property string slotMode: "rings"
-  // Active visual style of this monitor window: "rings" | "pulse" | "cores" | "horizon" | "radar"
+  // Active visual style of this monitor window
   property string viewMode: "rings"
   // Surface style: "glass" | "solid" | "clear"
   property string surfaceMode: "glass"
@@ -53,28 +56,30 @@ FloatingWindow {
     "pulse": "Pulse Wave",
     "cores": "Core Matrix",
     "horizon": "Liquid Tank",
-    "radar": "Core Radar"
+    "dial": "Chrono Dial",
+    "matrix": "Thermal Grid",
+    "orbit": "Core Orbits",
+    "strata": "Memory Bank"
   })
-  property string tipSurface: "Surface"
-  property string tipLabels: "Numbers"
-  property string tipClose: "Close"
 
   signal closeRequested()
   signal surfaceCycled(string nextSurface)
   signal labelsToggled(bool nextLabels)
 
-  readonly property var modes: ["rings", "pulse", "cores", "horizon", "radar"]
+  readonly property var modes: ["rings", "pulse", "cores", "horizon", "dial", "matrix", "orbit", "strata"]
   readonly property string modeTitle: (modeLabels && modeLabels[viewMode]) ? modeLabels[viewMode] : viewMode
 
   title: "Omarchy Monitor · " + modeTitle
   color: "transparent"
   minimumSize: Qt.size(160, 120)
-  implicitWidth: viewMode === "pulse" ? 380 : (viewMode === "cores" ? 320 : (viewMode === "horizon" ? 250 : 270))
-  implicitHeight: viewMode === "pulse" ? 190 : (viewMode === "cores" ? 210 : (viewMode === "horizon" ? 270 : 270))
+  implicitWidth: (viewMode === "pulse" || viewMode === "matrix") ? 380
+                 : (viewMode === "cores" ? 320 : (viewMode === "horizon" ? 250 : 270))
+  implicitHeight: (viewMode === "pulse" || viewMode === "matrix") ? 195
+                  : (viewMode === "cores" ? 210 : (viewMode === "horizon" ? 270 : 270))
 
   onClosed: win.closeRequested()
 
-  // Smoothed visual metrics (so gauges & fluid glide instead of jumping)
+  // Smoothed visual metrics (so gauges, needles & fluid glide instead of jumping)
   property real sCpu: cpuPct
   property real sMem: memPct
   property real sPsi: psiSome10
@@ -91,17 +96,16 @@ FloatingWindow {
     return accentColor
   }
 
-  // Per-core latest slice + smooth peak-hold state for VU bars & radar
+  // Per-core latest slice + smooth peak-hold + orbital angles
   property var coreTargets: []
   property var coreLevels: []
   property var corePeaks: []
+  property var orbitAngles: []
   property real phase: 0.0
-  property real radarAngle: 0.0
 
   function refreshCores() {
     var cs = (hist && hist.cores && hist.cores.length > 0) ? hist.cores[hist.cores.length - 1] : null
     if (!cs || !cs.length) {
-      // Fallback synthetic 4-bar pulse from overall CPU before first history sample arrives
       coreTargets = [cpuPct, cpuPct * 0.85, cpuPct * 0.92, cpuPct * 0.78]
     } else {
       var out = []
@@ -111,6 +115,9 @@ FloatingWindow {
     if (coreLevels.length !== coreTargets.length) {
       coreLevels = coreTargets.slice()
       corePeaks = coreTargets.slice()
+      var angs = []
+      for (var j = 0; j < coreTargets.length; j++) angs.push((j / coreTargets.length) * Math.PI * 2)
+      orbitAngles = angs
     }
   }
 
@@ -141,25 +148,32 @@ FloatingWindow {
     running: win.visible
     repeat: true
     onTriggered: {
-      // Wave & radar speed react organically to live CPU load
       var speed = 0.045 + Math.min(100, win.sCpu) * 0.0022
       win.phase = (win.phase + speed) % (Math.PI * 200)
-      win.radarAngle = (win.radarAngle + 0.035 + Math.min(100, win.sCpu) * 0.0009) % (Math.PI * 2)
 
-      // Smooth core bar interpolation + gravity peak-hold decay
       var n = win.coreTargets.length
       if (n > 0) {
         var lv = win.coreLevels
         var pk = win.corePeaks
-        if (lv.length !== n) { lv = win.coreTargets.slice(); pk = win.coreTargets.slice() }
+        var oa = win.orbitAngles
+        if (lv.length !== n) {
+          lv = win.coreTargets.slice()
+          pk = win.coreTargets.slice()
+          oa = []
+          for (var j = 0; j < n; j++) oa.push((j / n) * Math.PI * 2)
+        }
         for (var i = 0; i < n; i++) {
           var t = win.coreTargets[i]
           lv[i] = lv[i] + (t - lv[i]) * 0.24
           if (lv[i] >= pk[i]) pk[i] = lv[i]
           else pk[i] = Math.max(lv[i], pk[i] - 0.85)
+          // Each satellite orbits faster as its own core works harder
+          var dir = (i % 2 === 0) ? 1 : -1
+          oa[i] = (oa[i] + dir * (0.014 + (lv[i] / 100.0) * 0.075)) % (Math.PI * 2)
         }
         win.coreLevels = lv
         win.corePeaks = pk
+        win.orbitAngles = oa
       }
       stageCanvas.requestPaint()
     }
@@ -195,15 +209,14 @@ FloatingWindow {
     }
     clip: true
 
-    // Keyboard shortcuts when window has focus (1-5 switch style, G surface, L labels, Esc close)
+    // Keyboard shortcuts when window has focus (1-8 switch style, G surface, L labels, Esc close)
     focus: true
     Keys.onPressed: function(ev) {
-      if (ev.key === Qt.Key_1) { win.viewMode = "rings"; ev.accepted = true }
-      else if (ev.key === Qt.Key_2) { win.viewMode = "pulse"; ev.accepted = true }
-      else if (ev.key === Qt.Key_3) { win.viewMode = "cores"; ev.accepted = true }
-      else if (ev.key === Qt.Key_4) { win.viewMode = "horizon"; ev.accepted = true }
-      else if (ev.key === Qt.Key_5) { win.viewMode = "radar"; ev.accepted = true }
-      else if (ev.key === Qt.Key_Right || ev.key === Qt.Key_Tab) { win.cycleMode(1); ev.accepted = true }
+      if (ev.key >= Qt.Key_1 && ev.key <= Qt.Key_8) {
+        var idx = ev.key - Qt.Key_1
+        if (idx < win.modes.length) win.viewMode = win.modes[idx]
+        ev.accepted = true
+      } else if (ev.key === Qt.Key_Right || ev.key === Qt.Key_Tab) { win.cycleMode(1); ev.accepted = true }
       else if (ev.key === Qt.Key_Left) { win.cycleMode(-1); ev.accepted = true }
       else if (ev.key === Qt.Key_G) { win.cycleSurface(); ev.accepted = true }
       else if (ev.key === Qt.Key_L) { win.labelsToggled(!win.showLabels); ev.accepted = true }
@@ -242,11 +255,22 @@ FloatingWindow {
         else if (win.viewMode === "pulse") drawPulse(ctx, w, h)
         else if (win.viewMode === "cores") drawCores(ctx, w, h)
         else if (win.viewMode === "horizon") drawHorizon(ctx, w, h)
-        else drawRadar(ctx, w, h)
+        else if (win.viewMode === "dial") drawDial(ctx, w, h)
+        else if (win.viewMode === "matrix") drawMatrix(ctx, w, h)
+        else if (win.viewMode === "orbit") drawOrbit(ctx, w, h)
+        else drawStrata(ctx, w, h)
       }
 
       function rgba(c, a) {
         return "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255) + "," + Math.round(c.b * 255) + "," + a + ")"
+      }
+
+      function lerpColor(c1, c2, t, a) {
+        t = Math.max(0, Math.min(1, t))
+        var r = Math.round((c1.r + (c2.r - c1.r) * t) * 255)
+        var g = Math.round((c1.g + (c2.g - c1.g) * t) * 255)
+        var b = Math.round((c1.b + (c2.b - c1.b) * t) * 255)
+        return "rgba(" + r + "," + g + "," + b + "," + a + ")"
       }
 
       // ---- 1. ORBITAL RINGS ------------------------------------------------
@@ -256,7 +280,6 @@ FloatingWindow {
         var fg = win.textColor, ac = win.accentColor, st = win.stateTint, wn = win.warnColor
         var startA = -Math.PI * 0.5
 
-        // Outer constellation: per-core radial ticks orbiting the gauge
         var cores = win.coreLevels
         var nCores = cores.length
         var rTickIn = s * 0.435
@@ -276,7 +299,6 @@ FloatingWindow {
           }
         }
 
-        // Ring 1 (Outer): RAM % + zram/swap halo
         var rMem = s * 0.365
         var lwMem = Math.max(5, s * 0.052)
         ctx.strokeStyle = rgba(fg, 0.11)
@@ -286,7 +308,6 @@ FloatingWindow {
         ctx.arc(cx, cy, rMem, 0, Math.PI * 2)
         ctx.stroke()
 
-        // Compressed zram/swap secondary arc (trailing behind RAM arc)
         var memAng = Math.max(0.02, Math.min(1.0, win.sMem / 100.0)) * Math.PI * 2
         if (win.sSwapPct > 0.5) {
           var swapAng = Math.min(Math.PI * 2 - memAng, (win.sSwapPct / 100.0) * Math.PI * 2)
@@ -299,7 +320,6 @@ FloatingWindow {
           }
         }
 
-        // Active RAM arc + soft halo
         ctx.strokeStyle = rgba(st, 0.22)
         ctx.lineWidth = lwMem * 1.65
         ctx.beginPath()
@@ -312,7 +332,6 @@ FloatingWindow {
         ctx.arc(cx, cy, rMem, startA, startA + memAng)
         ctx.stroke()
 
-        // Luminous leading bead on RAM arc
         var mx = cx + Math.cos(startA + memAng) * rMem
         var my = cy + Math.sin(startA + memAng) * rMem
         ctx.fillStyle = rgba(fg, 0.95)
@@ -320,7 +339,6 @@ FloatingWindow {
         ctx.arc(mx, my, lwMem * 0.34, 0, Math.PI * 2)
         ctx.fill()
 
-        // Ring 2 (Middle): CPU %
         var rCpu = s * 0.275
         var lwCpu = Math.max(4, s * 0.042)
         ctx.strokeStyle = rgba(fg, 0.09)
@@ -342,7 +360,6 @@ FloatingWindow {
         ctx.arc(cx, cy, rCpu, startA, startA + cpuAng)
         ctx.stroke()
 
-        // Ring 3 (Inner breathing core): Pressure / PSI pulse
         var pulse = 0.5 + 0.5 * Math.sin(win.phase * 1.1)
         var rCore = s * (0.175 + 0.012 * pulse * (0.3 + Math.min(1, win.sPsi / 30.0)))
         var g = ctx.createRadialGradient(cx, cy, rCore * 0.1, cx, cy, rCore)
@@ -354,7 +371,6 @@ FloatingWindow {
         ctx.fill()
 
         if (!win.showLabels) {
-          // Pure visual center emblem: crisp status dot + frozen pips
           ctx.fillStyle = rgba(st, 0.9)
           ctx.beginPath()
           ctx.arc(cx, cy, Math.max(3, s * 0.025), 0, Math.PI * 2)
@@ -371,7 +387,6 @@ FloatingWindow {
         var gh = h - padTop - ribbonH - 12
         if (gh < 24) return
 
-        // Subtle horizon grid lines
         ctx.strokeStyle = rgba(fg, 0.09)
         ctx.lineWidth = 1
         for (var g = 1; g <= 3; g++) {
@@ -394,7 +409,6 @@ FloatingWindow {
             var val = Math.max(0, Math.min(100, Number(series[i]) || 0))
             pts.push({ x: padX + i * step, y: padTop + gh - (val / 100.0) * (gh - 4) - 2 })
           }
-          // Area fill
           var grad = ctx.createLinearGradient(0, padTop, 0, padTop + gh)
           grad.addColorStop(0.0, fillTop)
           grad.addColorStop(1.0, fillBot)
@@ -412,7 +426,6 @@ FloatingWindow {
           ctx.closePath()
           ctx.fill()
 
-          // Ridge stroke
           ctx.strokeStyle = strokeCol
           ctx.lineWidth = lw
           ctx.lineCap = "round"
@@ -441,12 +454,9 @@ FloatingWindow {
           }
         }
 
-        // Back wave: RAM (warm/state tinted)
         drawSmoothSeries(memSer, rgba(st, 0.70), rgba(st, 0.24), rgba(st, 0.02), 1.8, false)
-        // Front wave: CPU (vibrant accent + live pulsing tip)
         drawSmoothSeries(cpuSer, rgba(ac, 0.96), rgba(ac, 0.34), rgba(ac, 0.03), 2.4, true)
 
-        // Bottom proportional Memory Strata ribbon: Active RAM | zram | Free
         var ry = padTop + gh + 8
         var rr = ribbonH * 0.5
         ctx.fillStyle = rgba(fg, 0.10)
@@ -507,7 +517,6 @@ FloatingWindow {
           }
         }
 
-        // Bottom sleek RAM + zram bar
         var ry = padTop + barAreaH + 10
         var rh = 8
         ctx.fillStyle = rgba(fg, 0.11)
@@ -530,16 +539,13 @@ FloatingWindow {
         roundRect(ctx, pad, pad, tw, th, r)
         ctx.clip()
 
-        // Subtle tank interior backdrop
         ctx.fillStyle = rgba(fg, 0.05)
         ctx.fillRect(pad, pad, tw, th)
 
-        // Fill level from bottom = sMem %
         var levelFrac = Math.max(0.06, Math.min(0.96, win.sMem / 100.0))
         var surfaceY = pad + th * (1.0 - levelFrac)
         var amp = Math.max(3, Math.min(12, th * (0.02 + 0.032 * (win.sCpu / 100.0))))
 
-        // Back wave (deeper translucent layer)
         ctx.beginPath()
         ctx.moveTo(pad, pad + th)
         for (var x = 0; x <= tw; x += 4) {
@@ -551,7 +557,6 @@ FloatingWindow {
         ctx.fillStyle = rgba(ac, 0.28)
         ctx.fill()
 
-        // Front wave (primary RAM fluid with vertical gradient)
         var fgGrad = ctx.createLinearGradient(0, surfaceY - amp, 0, pad + th)
         fgGrad.addColorStop(0.0, rgba(st, 0.78))
         fgGrad.addColorStop(0.65, rgba(st, 0.46))
@@ -567,7 +572,6 @@ FloatingWindow {
         ctx.fillStyle = fgGrad
         ctx.fill()
 
-        // Glowing crest line on front wave
         ctx.strokeStyle = rgba(fg, 0.45)
         ctx.lineWidth = 1.5
         ctx.beginPath()
@@ -578,14 +582,12 @@ FloatingWindow {
         }
         ctx.stroke()
 
-        // Dense bottom stratum representing zram/swap compressed pool
         if (win.sSwapPct > 0.5) {
           var swapH = Math.min(th * 0.26, th * (win.sSwapPct / 100.0) * 0.45)
           ctx.fillStyle = rgba(wn, 0.34)
           ctx.fillRect(pad, pad + th - swapH, tw, swapH)
         }
 
-        // Rising bubbles proportional to CPU load / pressure
         var nb = win.sCpu > 45 ? 7 : (win.sCpu > 18 ? 4 : 2)
         for (var b = 0; b < nb; b++) {
           var seed = (b * 0.37 + 0.13) % 1.0
@@ -600,7 +602,6 @@ FloatingWindow {
           }
         }
 
-        // Subtle glass gauge ticks along right wall
         ctx.strokeStyle = rgba(fg, 0.18)
         ctx.lineWidth = 1
         for (var t = 1; t <= 3; t++) {
@@ -613,92 +614,329 @@ FloatingWindow {
 
         ctx.restore()
 
-        // Outer glass rim
         ctx.strokeStyle = rgba(fg, 0.16)
         ctx.lineWidth = 1.2
         roundRect(ctx, pad, pad, tw, th, r)
         ctx.stroke()
       }
 
-      // ---- 5. POLAR CORE RADAR + OMI ---------------------------------------
-      function drawRadar(ctx, w, h) {
-        var cx = w * 0.5, cy = h * 0.5
+      // ---- 5. CHRONO DIAL / ANALOG TACHOMETER ------------------------------
+      function drawDial(ctx, w, h) {
+        var cx = w * 0.5, cy = h * 0.53
         var s = Math.min(w, h)
-        var maxR = s * 0.43
-        var fg = win.textColor, ac = win.accentColor, st = win.stateTint
+        var r = s * 0.43
+        var fg = win.textColor, ac = win.accentColor, st = win.stateTint, wn = win.warnColor, cr = win.critColor
+        var a0 = Math.PI * 0.75   // 135 deg (bottom-left)
+        var sweep = Math.PI * 1.5 // 270 deg clockwise to 405 deg (bottom-right)
 
-        // Outer RAM perimeter arc
-        var startA = -Math.PI * 0.5
-        var rOuter = s * 0.47
+        // Dial face subtle ring
         ctx.strokeStyle = rgba(fg, 0.10)
-        ctx.lineWidth = Math.max(3, s * 0.022)
+        ctx.lineWidth = 1.2
         ctx.beginPath()
-        ctx.arc(cx, cy, rOuter, 0, Math.PI * 2)
+        ctx.arc(cx, cy, r * 1.04, 0, Math.PI * 2)
         ctx.stroke()
-        ctx.strokeStyle = rgba(st, 0.85)
+
+        // Base track + redline zone (80..100%)
+        ctx.strokeStyle = rgba(fg, 0.11)
+        ctx.lineWidth = Math.max(4, s * 0.032)
         ctx.lineCap = "round"
         ctx.beginPath()
-        ctx.arc(cx, cy, rOuter, startA, startA + Math.max(0.02, Math.min(1.0, win.sMem / 100.0)) * Math.PI * 2)
+        ctx.arc(cx, cy, r * 0.90, a0, a0 + sweep)
         ctx.stroke()
 
-        // Concentric radar rings
-        ctx.strokeStyle = rgba(fg, 0.10)
-        ctx.lineWidth = 1
-        for (var k = 1; k <= 3; k++) {
+        ctx.strokeStyle = rgba(cr, 0.35)
+        ctx.lineWidth = Math.max(4, s * 0.032)
+        ctx.beginPath()
+        ctx.arc(cx, cy, r * 0.90, a0 + sweep * 0.80, a0 + sweep)
+        ctx.stroke()
+
+        // Active swept RAM glow arc
+        var memFrac = Math.max(0.01, Math.min(1.0, win.sMem / 100.0))
+        ctx.strokeStyle = rgba(st, 0.88)
+        ctx.lineWidth = Math.max(4, s * 0.032)
+        ctx.beginPath()
+        ctx.arc(cx, cy, r * 0.90, a0, a0 + sweep * memFrac)
+        ctx.stroke()
+
+        // Precision graduated ticks (every 5%, major every 10%)
+        for (var t = 0; t <= 20; t++) {
+          var tf = t / 20.0
+          var ta = a0 + sweep * tf
+          var major = (t % 2 === 0)
+          var rIn = r * (major ? 0.74 : 0.79)
+          var rOut = r * 0.84
+          ctx.strokeStyle = tf >= 0.80 ? rgba(cr, major ? 0.9 : 0.55) : rgba(fg, major ? 0.55 : 0.25)
+          ctx.lineWidth = major ? 1.8 : 1.0
           ctx.beginPath()
-          ctx.arc(cx, cy, maxR * (k / 3), 0, Math.PI * 2)
+          ctx.moveTo(cx + Math.cos(ta) * rIn, cy + Math.sin(ta) * rIn)
+          ctx.lineTo(cx + Math.cos(ta) * rOut, cy + Math.sin(ta) * rOut)
           ctx.stroke()
         }
 
-        // Rotating radar sweep wedge
-        var sw = win.radarAngle
-        ctx.fillStyle = rgba(ac, 0.08)
+        // Bottom zram/swap mini fuel arc (spanning the 90 deg gap at the bottom)
+        var swA0 = Math.PI * 0.32
+        var swSpan = Math.PI * 0.36
+        ctx.strokeStyle = rgba(fg, 0.12)
+        ctx.lineWidth = Math.max(3, s * 0.018)
         ctx.beginPath()
-        ctx.moveTo(cx, cy)
-        ctx.arc(cx, cy, maxR, sw - 0.55, sw)
-        ctx.closePath()
+        ctx.arc(cx, cy, r * 0.82, swA0, swA0 + swSpan)
+        ctx.stroke()
+        if (win.sSwapPct > 0.5) {
+          ctx.strokeStyle = rgba(wn, 0.82)
+          ctx.beginPath()
+          ctx.arc(cx, cy, r * 0.82, swA0, swA0 + swSpan * Math.min(1.0, win.sSwapPct / 100.0))
+          ctx.stroke()
+        }
+
+        // Nested sub-dial for CPU (positioned inside lower-right quadrant)
+        var scx = cx + r * 0.28, scy = cy + r * 0.24, sr = r * 0.27
+        ctx.fillStyle = rgba(fg, 0.06)
+        ctx.beginPath()
+        ctx.arc(scx, scy, sr, 0, Math.PI * 2)
         ctx.fill()
-        ctx.strokeStyle = rgba(ac, 0.42)
-        ctx.lineWidth = 1.2
+        ctx.strokeStyle = rgba(fg, 0.18)
+        ctx.lineWidth = 1
+        ctx.stroke()
+        var cpuAng = a0 + sweep * Math.max(0.0, Math.min(1.0, win.sCpu / 100.0))
+        ctx.strokeStyle = rgba(ac, 0.90)
+        ctx.lineWidth = 2.2
         ctx.beginPath()
-        ctx.moveTo(cx, cy)
-        ctx.lineTo(cx + Math.cos(sw) * maxR, cy + Math.sin(sw) * maxR)
+        ctx.arc(scx, scy, sr * 0.84, a0, cpuAng)
+        ctx.stroke()
+        // Sub-dial mini needle
+        ctx.strokeStyle = rgba(fg, 0.90)
+        ctx.lineWidth = 1.6
+        ctx.beginPath()
+        ctx.moveTo(scx, scy)
+        ctx.lineTo(scx + Math.cos(cpuAng) * sr * 0.72, scy + Math.sin(cpuAng) * sr * 0.72)
+        ctx.stroke()
+        ctx.fillStyle = rgba(ac, 0.95)
+        ctx.beginPath()
+        ctx.arc(scx, scy, 2.5, 0, Math.PI * 2)
+        ctx.fill()
+
+        // Main counterweighted RAM needle
+        var na = a0 + sweep * memFrac
+        var tail = na + Math.PI
+        ctx.strokeStyle = rgba(st, 0.30)
+        ctx.lineWidth = Math.max(4, s * 0.028)
+        ctx.beginPath()
+        ctx.moveTo(cx + Math.cos(tail) * r * 0.16, cy + Math.sin(tail) * r * 0.16)
+        ctx.lineTo(cx + Math.cos(na) * r * 0.76, cy + Math.sin(na) * r * 0.76)
         ctx.stroke()
 
-        // Spokes + living core polygon
+        ctx.strokeStyle = rgba(fg, 0.96)
+        ctx.lineWidth = Math.max(2, s * 0.013)
+        ctx.beginPath()
+        ctx.moveTo(cx + Math.cos(tail) * r * 0.18, cy + Math.sin(tail) * r * 0.18)
+        ctx.lineTo(cx + Math.cos(na) * r * 0.78, cy + Math.sin(na) * r * 0.78)
+        ctx.stroke()
+
+        // Center watchmaker pivot jewel
+        ctx.fillStyle = rgba(st, 0.96)
+        ctx.beginPath()
+        ctx.arc(cx, cy, Math.max(4.5, s * 0.032), 0, Math.PI * 2)
+        ctx.fill()
+        ctx.fillStyle = rgba(win.bgColor, 0.95)
+        ctx.beginPath()
+        ctx.arc(cx, cy, Math.max(2, s * 0.013), 0, Math.PI * 2)
+        ctx.fill()
+      }
+
+      // ---- 6. THERMAL HEATMAP GRID -----------------------------------------
+      function drawMatrix(ctx, w, h) {
+        var fg = win.textColor, ac = win.accentColor, st = win.stateTint, wn = win.warnColor, cr = win.critColor
+        var padX = 4, padTop = 8
+        var ribbonH = 8
+        var gridH = h - padTop - ribbonH - 12
+        var gridW = w - padX * 2
+        if (gridH < 24 || gridW < 24) return
+
+        var histCores = (win.hist && win.hist.cores && win.hist.cores.length > 0) ? win.hist.cores : null
+        var nRows = (histCores && histCores[histCores.length - 1]) ? Math.max(1, histCores[histCores.length - 1].length)
+                    : Math.max(4, win.coreLevels.length)
+        var cols = Math.max(12, Math.min(36, Math.floor(gridW / 10)))
+        var gapX = 2.5, gapY = 2.5
+        var cellW = (gridW - gapX * (cols - 1)) / cols
+        var cellH = (gridH - gapY * (nRows - 1)) / nRows
+        var rad = Math.min(3.5, Math.min(cellW, cellH) * 0.35)
+
+        for (var c = 0; c < cols; c++) {
+          var sample = null
+          if (histCores && histCores.length > 0) {
+            var idx = histCores.length - cols + c
+            if (idx >= 0 && idx < histCores.length) sample = histCores[idx]
+          }
+          for (var r = 0; r < nRows; r++) {
+            var val = 0
+            if (sample && r < sample.length) val = Number(sample[r]) || 0
+            else if (c === cols - 1 && r < win.coreLevels.length) val = win.coreLevels[r]
+
+            var norm = Math.max(0, Math.min(1, val / 100.0))
+            // Subtle live shimmer on the rightmost column
+            var liveBoost = (c === cols - 1) ? (0.08 + 0.06 * Math.sin(win.phase * 1.6 + r)) : 0
+            var x = padX + c * (cellW + gapX)
+            var y = padTop + r * (cellH + gapY)
+
+            if (norm < 0.04) {
+              ctx.fillStyle = rgba(fg, 0.07 + liveBoost * 0.3)
+            } else if (norm < 0.50) {
+              var t1 = norm / 0.50
+              ctx.fillStyle = lerpColor(ac, wn, t1 * 0.35, 0.25 + 0.65 * t1 + liveBoost)
+            } else {
+              var t2 = (norm - 0.50) / 0.50
+              ctx.fillStyle = lerpColor(wn, cr, t2, 0.78 + 0.22 * t2)
+            }
+            roundRect(ctx, x, y, Math.max(2, cellW), Math.max(2, cellH), rad)
+            ctx.fill()
+          }
+        }
+
+        // Bottom RAM + zram thermal bar
+        var ry = padTop + gridH + 8
+        ctx.fillStyle = rgba(fg, 0.10)
+        roundRect(ctx, padX, ry, gridW, ribbonH, 4)
+        ctx.fill()
+        var mw = Math.max(8, gridW * Math.min(1.0, win.sMem / 100.0))
+        ctx.fillStyle = rgba(st, 0.90)
+        roundRect(ctx, padX, ry, mw, ribbonH, 4)
+        ctx.fill()
+      }
+
+      // ---- 7. CORE ORBITS / KINETIC SOLAR SYSTEM ---------------------------
+      function drawOrbit(ctx, w, h) {
+        var cx = w * 0.5, cy = h * 0.5
+        var s = Math.min(w, h)
+        var fg = win.textColor, ac = win.accentColor, st = win.stateTint, wn = win.warnColor, cr = win.critColor
+
+        // Outer subtle zram dust halo
+        var rDust = s * 0.465
+        ctx.strokeStyle = rgba(wn, win.sSwapPct > 1 ? (0.18 + 0.35 * Math.min(1, win.sSwapPct / 60)) : 0.08)
+        ctx.lineWidth = 1.5
+        ctx.beginPath()
+        ctx.arc(cx, cy, rDust, 0, Math.PI * 2)
+        ctx.stroke()
+
+        // Central breathing RAM sphere
+        var pulse = 0.5 + 0.5 * Math.sin(win.phase * 1.2)
+        var rCore = s * (0.10 + 0.11 * Math.min(1.0, win.sMem / 100.0))
+        var halo = ctx.createRadialGradient(cx, cy, rCore * 0.2, cx, cy, rCore * 1.9)
+        halo.addColorStop(0.0, rgba(st, 0.55 + 0.15 * pulse))
+        halo.addColorStop(0.5, rgba(st, 0.18))
+        halo.addColorStop(1.0, rgba(st, 0.0))
+        ctx.fillStyle = halo
+        ctx.beginPath()
+        ctx.arc(cx, cy, rCore * 1.9, 0, Math.PI * 2)
+        ctx.fill()
+
+        var coreGrad = ctx.createRadialGradient(cx - rCore * 0.25, cy - rCore * 0.25, rCore * 0.1, cx, cy, rCore)
+        coreGrad.addColorStop(0.0, rgba(fg, 0.55))
+        coreGrad.addColorStop(0.35, rgba(st, 0.92))
+        coreGrad.addColorStop(1.0, rgba(st, 0.62))
+        ctx.fillStyle = coreGrad
+        ctx.beginPath()
+        ctx.arc(cx, cy, rCore, 0, Math.PI * 2)
+        ctx.fill()
+
+        // Concentric core orbits with kinetic satellites + glowing trails
         var cores = win.coreLevels
-        var n = Math.max(3, cores.length)
-        var pts = []
+        var angs = win.orbitAngles
+        var n = Math.max(1, cores.length)
+        var rMin = rCore + s * 0.055
+        var rMax = s * 0.44
         for (var i = 0; i < n; i++) {
-          var a = startA + (i / n) * Math.PI * 2
+          var frac = n === 1 ? 0.5 : (i / (n - 1))
+          var ro = rMin + (rMax - rMin) * frac
+          var load = Math.max(0, Math.min(100, cores[i] || 0))
+          var ang = (angs && i < angs.length) ? angs[i] : (i * 1.2)
+          var dir = (i % 2 === 0) ? 1 : -1
+
+          // Faint orbit track
           ctx.strokeStyle = rgba(fg, 0.08)
           ctx.lineWidth = 1
           ctx.beginPath()
-          ctx.moveTo(cx, cy)
-          ctx.lineTo(cx + Math.cos(a) * maxR, cy + Math.sin(a) * maxR)
+          ctx.arc(cx, cy, ro, 0, Math.PI * 2)
           ctx.stroke()
 
-          var v = i < cores.length ? cores[i] : win.sCpu
-          var rr = maxR * (0.24 + 0.74 * Math.max(0, Math.min(1, v / 100.0)))
-          pts.push({ x: cx + Math.cos(a) * rr, y: cy + Math.sin(a) * rr })
-        }
-
-        ctx.fillStyle = rgba(ac, 0.24)
-        ctx.strokeStyle = rgba(ac, 0.92)
-        ctx.lineWidth = 2
-        ctx.beginPath()
-        for (var j = 0; j < pts.length; j++) {
-          if (j === 0) ctx.moveTo(pts[j].x, pts[j].y)
-          else ctx.lineTo(pts[j].x, pts[j].y)
-        }
-        ctx.closePath()
-        ctx.fill()
-        ctx.stroke()
-
-        for (var m = 0; m < pts.length; m++) {
-          ctx.fillStyle = rgba(fg, 0.92)
+          // Glowing comet trail proportional to that core's load
+          var trailSpan = 0.22 + (load / 100.0) * 1.25
+          var col = load > 80 ? cr : (load > 50 ? wn : ac)
+          ctx.strokeStyle = rgba(col, 0.30 + 0.55 * (load / 100.0))
+          ctx.lineWidth = Math.max(1.8, s * 0.011 + (load / 100.0) * 2.0)
+          ctx.lineCap = "round"
           ctx.beginPath()
-          ctx.arc(pts[m].x, pts[m].y, 2.4, 0, Math.PI * 2)
+          if (dir > 0) ctx.arc(cx, cy, ro, ang - trailSpan, ang)
+          else ctx.arc(cx, cy, ro, ang, ang + trailSpan)
+          ctx.stroke()
+
+          // Satellite planet dot
+          var sx = cx + Math.cos(ang) * ro
+          var sy = cy + Math.sin(ang) * ro
+          var sr = Math.max(2.2, s * 0.014 + (load / 100.0) * (s * 0.012))
+          ctx.fillStyle = rgba(col, 0.95)
+          ctx.beginPath()
+          ctx.arc(sx, sy, sr, 0, Math.PI * 2)
+          ctx.fill()
+          ctx.fillStyle = rgba(fg, 0.85)
+          ctx.beginPath()
+          ctx.arc(sx, sy, sr * 0.42, 0, Math.PI * 2)
+          ctx.fill()
+        }
+      }
+
+      // ---- 8. MEMORY BANK / SWISS WAFFLE STRATA ----------------------------
+      function drawStrata(ctx, w, h) {
+        var fg = win.textColor, ac = win.accentColor, st = win.stateTint, wn = win.warnColor
+        var padX = 6, padTop = 8
+        var sparkH = Math.max(18, Math.min(34, h * 0.16))
+        var bankW = w - padX * 2
+        var bankH = h - padTop - sparkH - 12
+        if (bankH < 36 || bankW < 36) return
+
+        // 10x10 hardware memory cell bank (each cell = 1% of RAM)
+        var cols = 10, rows = 10
+        var gap = Math.max(2.5, Math.min(5, Math.min(bankW, bankH) * 0.02))
+        var cw = (bankW - gap * (cols - 1)) / cols
+        var ch = (bankH - gap * (rows - 1)) / rows
+        var cr = Math.min(5, Math.min(cw, ch) * 0.28)
+
+        var memCells = Math.round(Math.max(0, Math.min(100, win.sMem)))
+        var swapCells = Math.min(100 - memCells, Math.round(Math.max(0, win.sSwapPct * 0.5)))
+        var shimmer = 0.5 + 0.5 * Math.sin(win.phase * 2.0)
+
+        for (var r = 0; r < rows; r++) {
+          for (var c = 0; c < cols; c++) {
+            // Fill bottom-up, left-to-right like a physical memory rack
+            var idx = (rows - 1 - r) * cols + c
+            var x = padX + c * (cw + gap)
+            var y = padTop + r * (ch + gap)
+            if (idx < memCells) {
+              var isEdge = (idx >= memCells - 2)
+              ctx.fillStyle = rgba(st, isEdge ? (0.72 + 0.26 * shimmer) : 0.86)
+            } else if (idx < memCells + swapCells) {
+              ctx.fillStyle = rgba(wn, 0.58)
+            } else {
+              ctx.fillStyle = rgba(fg, 0.09)
+            }
+            roundRect(ctx, x, y, Math.max(2, cw), Math.max(2, ch), cr)
+            ctx.fill()
+          }
+        }
+
+        // Bottom live CPU micro-bar spark strip
+        var sy = padTop + bankH + 10
+        var cpuSer = (win.hist && win.hist.cpu && win.hist.cpu.length > 0) ? win.hist.cpu : [win.sCpu]
+        var bars = Math.max(16, Math.min(40, Math.floor(bankW / 6)))
+        var bgap = 2
+        var bw = (bankW - bgap * (bars - 1)) / bars
+        for (var b = 0; b < bars; b++) {
+          var si = cpuSer.length - bars + b
+          var v = (si >= 0 && si < cpuSer.length) ? Math.max(0, Math.min(100, Number(cpuSer[si]) || 0)) : 0
+          var bh = Math.max(2, (v / 100.0) * sparkH)
+          var bx = padX + b * (bw + bgap)
+          var by = sy + sparkH - bh
+          ctx.fillStyle = v > 75 ? rgba(win.critColor, 0.88) : (v > 45 ? rgba(wn, 0.84) : rgba(ac, 0.78))
+          roundRect(ctx, bx, by, Math.max(1.5, bw), bh, Math.min(2, bw * 0.4))
           ctx.fill()
         }
       }
@@ -712,21 +950,6 @@ FloatingWindow {
         ctx.arcTo(x, y + h, x, y, r)
         ctx.arcTo(x, y, x + w, y, r)
         ctx.closePath()
-      }
-    }
-
-    // Living Omi mascot in the center of Radar mode — loaded ONLY while this
-    // radar window is visible so hidden delegates never run blink timers.
-    Loader {
-      active: win.visible && win.viewMode === "radar"
-      anchors.centerIn: parent
-      sourceComponent: OmiFace {
-        width: Math.max(26, Math.min(54, Math.min(shell.width, shell.height) * 0.20))
-        height: width
-        tint: win.stateTint
-        cursorX: stageHover.mouseX
-        cursorY: stageHover.mouseY
-        cursorValid: stageHover.containsMouse
       }
     }
 
@@ -754,14 +977,16 @@ FloatingWindow {
       }
     }
 
-    // Corner minimal pills for pulse / cores / radar when labels are enabled
+    // Corner minimal pills for non-centered styles when labels are enabled
     Row {
-      visible: win.showLabels && (win.viewMode === "pulse" || win.viewMode === "cores" || win.viewMode === "radar")
+      visible: win.showLabels && (win.viewMode === "pulse" || win.viewMode === "cores"
+                                  || win.viewMode === "dial" || win.viewMode === "matrix"
+                                  || win.viewMode === "orbit" || win.viewMode === "strata")
       anchors.left: parent.left
       anchors.top: parent.top
       anchors.margins: 12
       spacing: 8
-      opacity: stageHover.containsMouse ? 0.15 : 0.88
+      opacity: (stageHover.containsMouse || chromeHover.hovered) ? 0.12 : 0.88
       Behavior on opacity { NumberAnimation { duration: 160 } }
 
       Text {
@@ -782,7 +1007,7 @@ FloatingWindow {
       }
     }
 
-    // Hover & interaction layer (scroll/double-click cycles styles; hover reveals micro-controls)
+    // Hover & interaction layer (scroll/double-click cycles styles; hover reveals grab + controls)
     MouseArea {
       id: stageHover
       anchors.fill: parent
@@ -798,7 +1023,7 @@ FloatingWindow {
       }
     }
 
-    // Auto-hiding hover control pill (zero permanent chrome for clean Vitro widgets)
+    // Auto-hiding hover control pill with dedicated GRAB-TO-MOVE handle
     Rectangle {
       id: chromeBar
       anchors.top: parent.top
@@ -810,26 +1035,49 @@ FloatingWindow {
       color: Qt.rgba(win.bgColor.r, win.bgColor.g, win.bgColor.b, 0.88)
       border.width: 1
       border.color: Qt.rgba(win.borderColor.r, win.borderColor.g, win.borderColor.b, 0.55)
-      opacity: (stageHover.containsMouse || chromeHover.hovered) ? 1.0 : 0.0
+      opacity: (stageHover.containsMouse || chromeHover.hovered || resizeHover.hovered) ? 1.0 : 0.0
       visible: opacity > 0.01
       Behavior on opacity { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
 
       HoverHandler { id: chromeHover }
 
-      // Left: 5 visual style dots
+      // Entire background of the hover bar acts as a smooth Wayland move handle
+      MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.NoButton
+        cursorShape: Qt.OpenHandCursor
+      }
+      DragHandler {
+        target: null
+        onActiveChanged: if (active) win.startSystemMove()
+      }
+
+      // Left: explicit ⠿ grab grip + 8 visual style dots
       Row {
+        id: leftControls
         anchors.left: parent.left
-        anchors.leftMargin: 8
+        anchors.leftMargin: 7
         anchors.verticalCenter: parent.verticalCenter
         spacing: 5
+
+        // Explicit drag grab indicator (drag anywhere on it or the bar to move)
+        Text {
+          textFormat: Text.PlainText
+          text: "\u28BF"  // ⠿
+          color: Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.72)
+          font.pixelSize: 12
+          anchors.verticalCenter: parent.verticalCenter
+        }
+
         Repeater {
           model: win.modes
           Rectangle {
             required property string modelData
             property bool active: win.viewMode === modelData
-            width: active ? 16 : 8
-            height: 8
-            radius: 4
+            width: active ? 13 : 6
+            height: 6
+            radius: 3
+            anchors.verticalCenter: parent.verticalCenter
             color: active ? win.accentColor : Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.32)
             Behavior on width { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
             MouseArea {
@@ -847,10 +1095,10 @@ FloatingWindow {
         anchors.right: parent.right
         anchors.rightMargin: 6
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 4
+        spacing: 3
 
         Rectangle {
-          width: 20; height: 18; radius: 6
+          width: 19; height: 18; radius: 6
           color: surfMa.containsMouse ? Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.16) : "transparent"
           Text {
             textFormat: Text.PlainText
@@ -869,7 +1117,7 @@ FloatingWindow {
         }
 
         Rectangle {
-          width: 20; height: 18; radius: 6
+          width: 19; height: 18; radius: 6
           color: lblMa.containsMouse ? Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.16) : "transparent"
           Text {
             textFormat: Text.PlainText
@@ -890,7 +1138,7 @@ FloatingWindow {
         }
 
         Rectangle {
-          width: 20; height: 18; radius: 6
+          width: 19; height: 18; radius: 6
           color: clsMa.containsMouse ? Qt.rgba(win.critColor.r, win.critColor.g, win.critColor.b, 0.25) : "transparent"
           Text {
             textFormat: Text.PlainText
@@ -907,6 +1155,43 @@ FloatingWindow {
             cursorShape: Qt.PointingHandCursor
             onClicked: win.closeRequested()
           }
+        }
+      }
+    }
+
+    // Subtle bottom-right resize corner grip (appears only on hover)
+    Item {
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
+      width: 18
+      height: 18
+      opacity: (stageHover.containsMouse || chromeHover.hovered || resizeHover.hovered) ? 0.65 : 0.0
+      visible: opacity > 0.01
+      Behavior on opacity { NumberAnimation { duration: 150 } }
+
+      HoverHandler { id: resizeHover }
+      MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.NoButton
+        cursorShape: Qt.SizeFDiagCursor
+      }
+      DragHandler {
+        target: null
+        onActiveChanged: if (active) win.startSystemResize(Qt.RightEdge | Qt.BottomEdge)
+      }
+      Canvas {
+        anchors.fill: parent
+        onPaint: {
+          var ctx = getContext("2d")
+          ctx.reset()
+          var fg = win.textColor
+          ctx.strokeStyle = "rgba(" + Math.round(fg.r * 255) + "," + Math.round(fg.g * 255) + "," + Math.round(fg.b * 255) + ",0.7)"
+          ctx.lineWidth = 1.4
+          ctx.lineCap = "round"
+          ctx.beginPath()
+          ctx.moveTo(7, 14); ctx.lineTo(14, 7)
+          ctx.moveTo(11, 14); ctx.lineTo(14, 11)
+          ctx.stroke()
         }
       }
     }
