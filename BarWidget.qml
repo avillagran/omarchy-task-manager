@@ -2708,7 +2708,7 @@ BarWidget {
                     }
                     RowBtn {
                       glyph: app.frozen ? "\uDB81\uDC0A" : "\uDB80\uDFE4"
-                      accent: app.frozen
+                      accent: !!app.frozen
                       onClicked: root.action(app.frozen ? "thaw" : "freeze", app)
                     }
                     RowBtn {

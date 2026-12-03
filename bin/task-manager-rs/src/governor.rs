@@ -43,6 +43,8 @@ pub const MIB: u64 = 1024 * 1024;
 const SELF_PSI_HOLD: f64 = 25.0;
 /// Reclaim from a leaf that is refaulting this much would only churn.
 pub const SELF_PSI_NO_RECLAIM: f64 = 10.0;
+/// Tighter refault cutoff during elevated pressure: stop before thrashing.
+pub const SELF_PSI_NO_RECLAIM_ELEVATED: f64 = 3.0;
 /// Per-leaf proactive reclaim chunk cap per tick (elevated / critical).
 const RECLAIM_CHUNK_ELEVATED: u64 = 64 * MIB;
 const RECLAIM_CHUNK_CRITICAL: u64 = 128 * MIB;
@@ -384,6 +386,12 @@ pub fn classify(path: &str, comms: &[String], focus_pid: bool, win_pid: bool, wi
     }
     let unit = path.rsplit('/').next().unwrap_or(path);
     if unit.ends_with(".service") {
+        // Omarchy's prewarmed browser service holds the browser's live
+        // renderer tabs: treat it as that browser's Helper (never memory.high
+        // squeezed, never reclaimed while focused).
+        if win_comm && unit.contains("browser-prewarm") {
+            return Class::Helper;
+        }
         return Class::Service;
     }
     if !win_comm || worker_unit(unit) || comms.iter().any(|c| BUILD_COMMS.contains(&c.as_str())) {
@@ -428,7 +436,14 @@ pub fn policy(class: Class, level: Level, app_focused: bool, p: &MemProfile) -> 
     match class {
         Class::Protected | Class::Foreground => none,
         Class::Batch => Policy { squeeze: true, reclaim: r(SWAPPINESS_ELEVATED, 0, false, false, 0) },
-        Class::Service => Policy { squeeze: crit, reclaim: r(SWAPPINESS_ELEVATED, 0, true, false, 1) },
+        Class::Service => {
+            let reclaim = match (app_focused, crit) {
+                (true, true) => r(swp, 0, true, true, 1),
+                (true, false) => None,
+                (false, _) => r(SWAPPINESS_ELEVATED, if crit { 0 } else { p.idle_elevated_s / 2 }, true, true, 1),
+            };
+            Policy { squeeze: crit && !app_focused, reclaim }
+        }
         Class::Helper => {
             let reclaim = match (app_focused, crit) {
                 // Background tabs of the browser in use: only when critical.
@@ -519,7 +534,8 @@ pub fn next_high(
 
 /// Proactive reclaim chunk for one leaf this tick (0 = skip).
 pub fn reclaim_chunk(cur: u64, self_psi: f64, budget_left: u64, level: Level, gentle: bool, p: &MemProfile) -> u64 {
-    if cur < p.min_leaf_bytes() || self_psi >= SELF_PSI_NO_RECLAIM {
+    let psi_cap = if level == Level::Critical { SELF_PSI_NO_RECLAIM } else { SELF_PSI_NO_RECLAIM_ELEVATED };
+    if cur < p.min_leaf_bytes() || self_psi >= psi_cap {
         return 0;
     }
     let mut max = if level == Level::Critical { RECLAIM_CHUNK_CRITICAL } else { RECLAIM_CHUNK_ELEVATED };
@@ -1311,6 +1327,10 @@ mod tests {
         assert_eq!(classify("/u/app.slice/app-x-1.scope", &s(&["code", "cc1plus"]), false, false, true), Class::Batch);
         assert_eq!(classify("/u/app.slice/t3code.service", &none, false, false, false), Class::Service);
         assert_eq!(classify("/u/app.slice/t3code.service", &s(&["t3code"]), false, false, true), Class::Service);
+        assert_eq!(
+            classify("/u/app.slice/omarchy-browser-prewarm.service", &s(&["chrome"]), false, false, true),
+            Class::Helper
+        );
         assert_eq!(classify("/u/app.slice/omarchy-task-manager.service", &none, false, false, false), Class::Protected);
     }
 
@@ -1455,6 +1475,14 @@ mod tests {
         assert_eq!(reclaim_chunk(400 * MIB, 0.0, 1024 * MIB, e, false, &p), 20 * MIB);
         assert_eq!(reclaim_chunk(2048 * MIB, 0.0, 10 * MIB, e, false, &p), 10 * MIB);
         assert_eq!(reclaim_chunk(2048 * MIB, 30.0, 1024 * MIB, e, false, &p), 0);
+        // Refault guard: Elevated cuts off at 3.0 PSI while Critical allows up to 10.0.
+        assert_eq!(reclaim_chunk(2048 * MIB, 4.0, 1024 * MIB, e, false, &p), 0);
+        assert!(reclaim_chunk(2048 * MIB, 4.0, 1024 * MIB, Level::Critical, false, &p) > 0);
+        // Focused services are never reclaimed in Elevated, and unfocused services are idle-capped.
+        let svc_foc = policy(Class::Service, Level::Elevated, true, &p);
+        assert!(!svc_foc.squeeze && svc_foc.reclaim.is_none());
+        let svc_idle = policy(Class::Service, Level::Elevated, false, &p);
+        assert!(!svc_idle.squeeze && svc_idle.reclaim.is_some_and(|r| r.per_idle_cap && r.min_idle_s > 0));
     }
 
     #[test]

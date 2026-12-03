@@ -118,8 +118,17 @@ FloatingWindow {
       var angs = []
       for (var j = 0; j < coreTargets.length; j++) angs.push((j / coreTargets.length) * Math.PI * 2)
       orbitAngles = angs
+    } else if (!needsContinuousAnim) {
+      // Non-animated views (rings, pulse, dial, matrix, strata) update straight
+      // on each telemetry sample with zero background timer ticks.
+      coreLevels = coreTargets.slice()
+      corePeaks = coreTargets.slice()
     }
   }
+
+  // Only fluid/orbital/VU-peak styles need a background frame clock; the other
+  // 5 views run at 0 fps between telemetry samples (zero GPU/CPU churn).
+  readonly property bool needsContinuousAnim: viewMode === "horizon" || viewMode === "orbit" || viewMode === "cores"
 
   onHistChanged: { refreshCores(); stageCanvas.requestPaint() }
   onCpuPctChanged: { if (!hist || !hist.cores || !hist.cores.length) refreshCores() }
@@ -141,15 +150,19 @@ FloatingWindow {
     }
   }
 
-  // Lightweight 20 fps animation clock — runs ONLY while this window is visible.
+  // Low-power ~6 fps clock — runs ONLY for visible continuously-animated views
+  // (horizon, orbit, cores). Rings/pulse/dial/matrix/strata run at 0 fps at rest.
   Timer {
     id: animClock
-    interval: 50
-    running: win.visible
+    interval: 160
+    running: win.visible && win.needsContinuousAnim
     repeat: true
     onTriggered: {
-      var speed = 0.045 + Math.min(100, win.sCpu) * 0.0022
-      win.phase = (win.phase + speed) % (Math.PI * 200)
+      var changed = (win.viewMode === "horizon" || win.viewMode === "orbit")
+      var speed = 0.14 + Math.min(100, win.sCpu) * 0.0065
+      if (win.viewMode === "horizon") {
+        win.phase = (win.phase + speed) % (Math.PI * 200)
+      }
 
       var n = win.coreTargets.length
       if (n > 0) {
@@ -161,21 +174,26 @@ FloatingWindow {
           pk = win.coreTargets.slice()
           oa = []
           for (var j = 0; j < n; j++) oa.push((j / n) * Math.PI * 2)
+          changed = true
         }
         for (var i = 0; i < n; i++) {
           var t = win.coreTargets[i]
-          lv[i] = lv[i] + (t - lv[i]) * 0.24
+          var prevL = lv[i], prevP = pk[i]
+          lv[i] = lv[i] + (t - lv[i]) * 0.42
+          if (Math.abs(lv[i] - t) < 0.25) lv[i] = t
           if (lv[i] >= pk[i]) pk[i] = lv[i]
-          else pk[i] = Math.max(lv[i], pk[i] - 0.85)
-          // Each satellite orbits faster as its own core works harder
-          var dir = (i % 2 === 0) ? 1 : -1
-          oa[i] = (oa[i] + dir * (0.014 + (lv[i] / 100.0) * 0.075)) % (Math.PI * 2)
+          else pk[i] = Math.max(lv[i], pk[i] - 2.2)
+          if (Math.abs(lv[i] - prevL) > 0.15 || Math.abs(pk[i] - prevP) > 0.15) changed = true
+          if (win.viewMode === "orbit") {
+            var dir = (i % 2 === 0) ? 1 : -1
+            oa[i] = (oa[i] + dir * (0.045 + (lv[i] / 100.0) * 0.22)) % (Math.PI * 2)
+          }
         }
         win.coreLevels = lv
         win.corePeaks = pk
         win.orbitAngles = oa
       }
-      stageCanvas.requestPaint()
+      if (changed) stageCanvas.requestPaint()
     }
   }
 
@@ -237,11 +255,13 @@ FloatingWindow {
       }
     }
 
-    // Main vector visualization stage
+    // Main vector visualization stage: Canvas.Image avoids EGL FBO churn
+    // on unified-memory GPUs (e.g. Apple Silicon / Mesa AGX).
     Canvas {
       id: stageCanvas
       anchors.fill: parent
       anchors.margins: 10
+      renderTarget: Canvas.Image
       renderStrategy: Canvas.Cooperative
       onWidthChanged: requestPaint()
       onHeightChanged: requestPaint()
@@ -1181,6 +1201,7 @@ FloatingWindow {
       }
       Canvas {
         anchors.fill: parent
+        renderTarget: Canvas.Image
         onPaint: {
           var ctx = getContext("2d")
           ctx.reset()

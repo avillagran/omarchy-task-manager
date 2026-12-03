@@ -1876,6 +1876,19 @@ class SignoffBlockers(unittest.TestCase):
         self.assertTrue(g.restore_if(lambda: True))
         self.assertEqual((fake.dialog, fake.pings), (True, 3))
         self.assertIsNone(fake.file)
+        # Browser prewarm service is classified as Helper (never hammered while focused);
+        # focused services are skipped in Elevated, unfocused services are idle-capped,
+        # and Elevated cuts off reclaim at 3.0 PSI to prevent refault churn.
+        self.assertEqual(
+            tm.gov_classify("/u/app.slice/omarchy-browser-prewarm.service", ["chrome"], False, False, True),
+            "helper",
+        )
+        self.assertEqual(tm.gov_policy("service", "elevated", True, base16), (False, None))
+        sq, rp = tm.gov_policy("service", "elevated", False, base16)
+        self.assertFalse(sq)
+        self.assertTrue(rp["per_idle_cap"] and rp["min_idle_s"] > 0)
+        self.assertEqual(tm.gov_reclaim_chunk(2048 * tm.MIB, 4.0, 1024 * tm.MIB, "elevated", False, base16), 0)
+        self.assertGreater(tm.gov_reclaim_chunk(2048 * tm.MIB, 4.0, 1024 * tm.MIB, "critical", False, base16), 0)
 
 
 if __name__ == "__main__":

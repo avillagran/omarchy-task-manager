@@ -3371,6 +3371,7 @@ def signal_dialog(d, sig):
 MIB = 1024 * 1024
 SELF_PSI_HOLD = 25.0
 SELF_PSI_NO_RECLAIM = 10.0
+SELF_PSI_NO_RECLAIM_ELEVATED = 3.0
 RECLAIM_CHUNK_ELEVATED = 64 * MIB
 RECLAIM_CHUNK_CRITICAL = 128 * MIB
 PEAK_WINDOW = 120.0
@@ -3510,6 +3511,8 @@ def gov_classify(path, comms, focus_pid, win_pid, win_comm):
         return "interactive"
     unit = path.rsplit("/", 1)[-1]
     if unit.endswith(".service"):
+        if win_comm and "browser-prewarm" in unit:
+            return "helper"
         return "service"
     if not win_comm or _worker_unit(unit) or any(c in BUILD_COMMS for c in comms):
         return "batch"
@@ -3530,7 +3533,9 @@ def gov_policy(cls, level, app_focused, p):
     if cls == "batch":
         return True, _rp(SWAPPINESS_ELEVATED, 0, False, False, 0)
     if cls == "service":
-        return crit, _rp(SWAPPINESS_ELEVATED, 0, True, False, 1)
+        if app_focused:
+            return False, (_rp(swp, 0, True, True, 1) if crit else None)
+        return crit, _rp(SWAPPINESS_ELEVATED, 0 if crit else p.idle_elevated_s // 2, True, True, 1)
     if cls == "helper":
         if app_focused:
             return False, (_rp(swp, 0, True, True, 0) if crit else None)
@@ -3569,7 +3574,8 @@ def gov_next_high(cur, high, level, squeeze, self_psi, peak, p):
 
 
 def gov_reclaim_chunk(cur, self_psi, budget_left, level, gentle, p):
-    if cur < p.min_leaf_bytes() or self_psi >= SELF_PSI_NO_RECLAIM:
+    psi_cap = SELF_PSI_NO_RECLAIM if level == "critical" else SELF_PSI_NO_RECLAIM_ELEVATED
+    if cur < p.min_leaf_bytes() or self_psi >= psi_cap:
         return 0
     mx = RECLAIM_CHUNK_CRITICAL if level == "critical" else RECLAIM_CHUNK_ELEVATED
     if gentle:
