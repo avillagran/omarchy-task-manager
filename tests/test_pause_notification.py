@@ -14,6 +14,17 @@ spec.loader.exec_module(n)
 spec = importlib.util.spec_from_file_location('engine', ROOT / 'bin/task_manager_light.py')
 tm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tm)
+# Never the user's real runtime or state dir: the engine sees none at all.
+tm._dirs["rt"] = None
+tm._dirs["st"] = None
+
+
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
 
 
 class Notification(unittest.TestCase):
@@ -138,19 +149,22 @@ class Notification(unittest.TestCase):
         paused = tm.AutoPause('app', 100, ([], []), ([(12, 1)], []))
         paused.notification = unittest.mock.Mock()
         process = paused.notification
-        with patch.object(tm, 'signal_pid', return_value=False):
-            self.assertFalse(paused.resume())
-            process.stdin.close.assert_not_called()
-        with patch.object(tm, 'signal_pid', return_value=True), patch.object(tm, 'marker_remove'):
-            self.assertTrue(paused.resume())
-            process.stdin.close.assert_called_once()
+        with patch.object(tm, 'state_lock', _NoLock), patch.object(tm, 'marker_update'), \
+                patch.object(tm, 'marker_load_opt', return_value={'pids': [(12, 1)], 'scopes': [], 'high': {}, 'legacy': []}):
+            with patch.object(tm, 'cont_pid_confirmed', return_value=False):
+                self.assertFalse(paused.resume())
+                process.stdin.close.assert_not_called()
+            with patch.object(tm, 'cont_pid_confirmed', return_value=True):
+                self.assertTrue(paused.resume())
+                process.stdin.close.assert_called_once()
         tm._children.clear()
 
     def test_manual_resume_prune_closes_notice(self):
         paused = tm.AutoPause('app', 100, ([], []), ([(12, 1)], []))
         paused.notification = unittest.mock.Mock()
         process = paused.notification
-        with patch.object(tm, 'marker_read', return_value=([], [])):
+        with patch.object(tm, 'reconcile_markers'), \
+                patch.object(tm, 'marker_load_opt', return_value={'pids': [], 'scopes': [], 'high': {}, 'legacy': []}):
             self.assertFalse(paused.prune())
         process.stdin.close.assert_called_once()
         tm._children.clear()

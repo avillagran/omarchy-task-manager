@@ -7,22 +7,26 @@
 //!   task-manager focus T        focus the app's window
 //!   task-manager kill T         thaw + SIGTERM, SIGKILL if still alive
 //!   task-manager shell-reset [force|list]   restart the Omarchy shell
+//!   task-manager reclaim        push cold pages of unfocused apps to zram now
+//!   task-manager veil-sync [--force-z]   glue veils to frozen windows
 //!
 //! T is `PID` or `PID:START` (START = /proc/PID/stat starttime, as printed in
 //! the state JSON): with START the command refuses a pid the kernel reused.
 //!
 //! Freeze = the cgroup v2 freezer of the app's scope (atomic per app), written
 //! directly in the user's delegated cgroup subtree. While frozen, memory.high
-//! is lowered so the kernel reclaims the app's cold pages to swap — RAM
+//! is lowered and its cold pages are reclaimed straight to zram/swap — RAM
 //! actually drops without killing the app. Every signal goes through a pidfd.
 
 #[macro_use]
 mod json;
+mod anr;
 mod governor;
 mod hypr;
 mod safefs;
 mod shell;
 mod sys;
+mod veil;
 
 use json::Value;
 use std::collections::BTreeMap;
@@ -35,9 +39,11 @@ const CGROOT: &str = "/sys/fs/cgroup";
 const MIN_BG_RSS_KB: u64 = 30 * 1024;
 /// Auto-freeze never targets apps smaller than this.
 const MIN_FREEZE_MB: u64 = 100;
-/// Squeeze target while frozen: clamp(current/4, SQUEEZE_MIN, SQUEEZE_MAX).
-const SQUEEZE_MIN_BYTES: u64 = 96 * 1024 * 1024;
-const SQUEEZE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Drain of a freshly frozen app: memory.reclaim chunks, how many, and the
+/// wall-clock deadline for one freeze.
+const FREEZE_DRAIN_CHUNK: u64 = 256 * 1024 * 1024;
+const FREEZE_DRAIN_CHUNKS: u32 = 4;
+const FREEZE_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Longest string field handed to the QML (titles, names, units).
 const FIELD_CAP: usize = 256;
 /// Most rows of each list in the state JSON.
@@ -53,6 +59,7 @@ const CAP_CMDLINE: u64 = 256 * 1024;
 const EXCLUDE_COMMS: &[&str] = &[
     "Hyprland",
     "quickshell",
+    "qs",
     "pipewire",
     "wireplumber",
     "waybar",
@@ -72,6 +79,9 @@ const EXCLUDE_COMMS: &[&str] = &[
     "zsh",
     "fish",
     "task-manager",
+    // Hyprland's own dialogs (ANR, permissions): freezing one leaks its EGL
+    // memory and can cascade.
+    "hyprland-dialog",
 ];
 
 fn current_uid() -> u32 {
@@ -144,35 +154,95 @@ struct Win {
     ws: i64,
     monitor: String,
     pinned: bool,
+    fullscreen: bool,
 }
 
-/// (name, active workspace id, x, y) per monitor, in hyprctl order
-/// (client.monitor is an index into this array).
-fn monitors() -> Vec<(String, i64, i64, i64, bool, i64, i64)> {
-    let Some(Value::Array(arr)) = hypr::query("monitors") else {
+/// One monitor from `j/monitors`. `client.monitor` is this `id` (NOT the
+/// array index: ids are not contiguous after a hotplug).
+#[derive(Clone, Debug, PartialEq, Default)]
+struct Mon {
+    id: i64,
+    name: String,
+    ws: i64,
+    /// Open special workspace on this monitor (0 = none).
+    special_ws: i64,
+    special_name: String,
+    x: i64,
+    y: i64,
+    focused: bool,
+    w: i64,
+    h: i64,
+}
+
+fn parse_monitors(v: &Value) -> Vec<Mon> {
+    let Some(arr) = v.as_array() else {
         return Vec::new();
     };
     arr.iter()
         .take(64)
         .filter_map(|m| {
-            let name = cap_str(m.get("name")?.as_str()?);
-            let ws = m
-                .get("activeWorkspace")
-                .and_then(|w| w.get("id"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let x = m.get("x").and_then(Value::as_i64).unwrap_or(0);
-            let y = m.get("y").and_then(Value::as_i64).unwrap_or(0);
-            let focused = m.get("focused").and_then(Value::as_bool).unwrap_or(false);
-            let w = m.get("width").and_then(Value::as_i64).unwrap_or(0);
-            let h = m.get("height").and_then(Value::as_i64).unwrap_or(0);
-            Some((name, ws, x, y, focused, w, h))
+            let int = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
+            let ws_id = |k: &str| m.get(k).and_then(|w| w.get("id")).and_then(Value::as_i64).unwrap_or(0);
+            let special_ws = ws_id("specialWorkspace");
+            Some(Mon {
+                id: m.get("id").and_then(Value::as_i64).unwrap_or(-1),
+                name: cap_str(m.get("name")?.as_str()?),
+                ws: ws_id("activeWorkspace"),
+                special_ws,
+                special_name: if special_ws != 0 {
+                    cap_str(m.get("specialWorkspace").and_then(|w| w.get("name")).and_then(Value::as_str).unwrap_or(""))
+                } else {
+                    String::new()
+                },
+                x: int("x"),
+                y: int("y"),
+                focused: m.get("focused").and_then(Value::as_bool).unwrap_or(false),
+                w: int("width"),
+                h: int("height"),
+            })
         })
         .collect()
 }
 
-fn clients(mons: &[(String, i64, i64, i64, bool, i64, i64)]) -> Vec<Win> {
-    let Some(Value::Array(arr)) = hypr::query("clients") else {
+fn monitors() -> Vec<Mon> {
+    hypr::query("monitors").map(|v| parse_monitors(&v)).unwrap_or_default()
+}
+
+fn clients(mons: &[Mon]) -> Vec<Win> {
+    clients_opt(mons).unwrap_or_default()
+}
+
+/// Mapped windows; None when the compositor did not answer.
+fn clients_opt(mons: &[Mon]) -> Option<Vec<Win>> {
+    hypr::query("clients").map(|v| parse_wins(&v, mons))
+}
+
+/// Complete set of mapped client pids from `j/clients` (no MAX_CLIENTS cap,
+/// for safety checks). None when the reply is not an array or any mapped
+/// client lacks a valid pid.
+fn all_client_pids_from(v: &Value) -> Option<std::collections::BTreeSet<u64>> {
+    let arr = v.as_array()?;
+    let mut out = std::collections::BTreeSet::new();
+    for c in arr {
+        if !c.is_object() {
+            return None;
+        }
+        if !c.get("mapped").and_then(Value::as_bool).unwrap_or(true) {
+            continue;
+        }
+        let pid = c.get("pid").and_then(Value::as_i64).filter(|p| *p > 0)?;
+        out.insert(pid as u64);
+    }
+    Some(out)
+}
+
+fn all_client_pids() -> Option<std::collections::BTreeSet<u64>> {
+    hypr::query("clients").and_then(|v| all_client_pids_from(&v))
+}
+
+/// Mapped windows of `j/clients`; `monitor` resolved by monitor id.
+fn parse_wins(v: &Value, mons: &[Mon]) -> Vec<Win> {
+    let Some(arr) = v.as_array() else {
         return Vec::new();
     };
     arr.iter()
@@ -181,12 +251,12 @@ fn clients(mons: &[(String, i64, i64, i64, bool, i64, i64)]) -> Vec<Win> {
         .filter_map(|c| {
             let at = c.get("at")?.as_array()?;
             let size = c.get("size")?.as_array()?;
-            let mon_idx = c.get("monitor").and_then(Value::as_i64).unwrap_or(-1);
-            let monitor = if mon_idx >= 0 && (mon_idx as usize) < mons.len() {
-                mons[mon_idx as usize].0.clone()
-            } else {
-                String::new()
-            };
+            let monitor = c
+                .get("monitor")
+                .and_then(Value::as_i64)
+                .and_then(|id| mons.iter().find(|m| m.id == id))
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
             Some(Win {
                 pid: c.get("pid")?.as_u64()?,
                 address: c
@@ -219,6 +289,7 @@ fn clients(mons: &[(String, i64, i64, i64, bool, i64, i64)]) -> Vec<Win> {
                     .unwrap_or(0),
                 monitor,
                 pinned: c.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                fullscreen: veil::fs_covering(c.get("fullscreen")),
             })
         })
         .collect()
@@ -241,14 +312,150 @@ fn proc_cgroup(pid: u64) -> Option<(String, String)> {
     Some((path, unit))
 }
 
-fn is_app_scope(unit: &str) -> bool {
-    unit.starts_with("app-") && unit.ends_with(".scope")
+/// A delegated leaf the freezer may stop as a whole: a .scope or .service
+/// of ours, outside the session, not our own daemon, and holding no process
+/// that must never stop (a shared terminal scope with `ghostty` in it stays
+/// safe; `app-*.scope` and agent scopes like `t3code-acp-*.scope` qualify).
+fn scope_safe_pure(cgpath: &str, unit: &str, comms: &[String]) -> bool {
+    cg_path_ok(cgpath)
+        && (unit.ends_with(".scope") || unit.ends_with(".service"))
+        && !cgpath.contains("/session.slice/")
+        && !cgpath.ends_with("/init.scope")
+        && !cgpath.contains("omarchy-task-manager")
+        && !comms.iter().any(|c| {
+            governor::PROTECT_COMMS.contains(&c.as_str()) || EXCLUDE_COMMS.contains(&c.as_str())
+        })
 }
 
-fn unit_procs(cgpath: &str) -> Vec<u64> {
+thread_local! {
+    static SAFE_SCOPES: std::cell::RefCell<(Option<std::time::Instant>, BTreeMap<String, bool>)> =
+        const { std::cell::RefCell::new((None, BTreeMap::new())) };
+}
+
+/// scope_safe_pure on the live cgroup, fresh (no memo): every process of
+/// the scope AND of every sub-cgroup below it (freezing a cgroup freezes
+/// its whole subtree), plus the shell by executable. Any unreadable
+/// membership is unsafe.
+fn scope_safe_fresh(cgpath: &str, unit: &str) -> bool {
+    match scope_all_procs(cgpath) {
+        Some(procs) => {
+            let comms: Vec<String> = procs.iter().map(|p| fresh_comm(*p)).collect();
+            scope_safe_pure(cgpath, unit, &comms) && !procs.iter().any(|p| is_shell_process(*p))
+        }
+        None => false,
+    }
+}
+
+/// scope_safe_pure on the live cgroup subtree (memoized per PID_TTL).
+fn scope_safe_to_freeze(cgpath: &str, unit: &str) -> bool {
+    if !cg_path_ok(cgpath) {
+        return false;
+    }
+    if let Some(v) = SAFE_SCOPES.with(|c| {
+        let c = c.borrow();
+        c.0.filter(|t| t.elapsed() < PID_TTL).and_then(|_| c.1.get(cgpath).copied())
+    }) {
+        return v;
+    }
+    // Membership unknown anywhere in the subtree = never safe to freeze.
+    let ok = match scope_all_procs(cgpath) {
+        Some(procs) => {
+            let comms: Vec<String> = procs.iter().map(|p| comm(*p)).collect();
+            scope_safe_pure(cgpath, unit, &comms) && !procs.iter().any(|p| is_shell_process(*p))
+        }
+        None => false,
+    };
+    SAFE_SCOPES.with(|c| {
+        let mut c = c.borrow_mut();
+        if !matches!(c.0, Some(t) if t.elapsed() < PID_TTL) {
+            c.0 = Some(std::time::Instant::now());
+            c.1.clear();
+        }
+        c.1.insert(cgpath.to_string(), ok);
+    });
+    ok
+}
+
+/// Members of a cgroup; None when cgroup.procs cannot be read (as opposed
+/// to Some(empty) for a cgroup that is really empty).
+fn unit_procs_opt(cgpath: &str) -> Option<Vec<u64>> {
     read_trim(&format!("{CGROOT}{cgpath}/cgroup.procs"))
         .map(|s| s.lines().filter_map(|l| l.parse().ok()).collect())
-        .unwrap_or_default()
+}
+
+/// Bounds of a cgroup subtree walk (a scope has a handful of sub-cgroups).
+const TREE_MAX_CGROUPS: usize = 1024;
+const TREE_MAX_DEPTH: u32 = 16;
+
+/// Every process of `root` and of all its descendant cgroups, through
+/// `children` (sub-cgroup names) and `procs` (cgroup.procs). None on ANY
+/// read error or when the tree exceeds the bounds: failed membership reads
+/// are always unsafe.
+fn tree_procs(
+    root: &str,
+    children: impl Fn(&str) -> Option<Vec<String>>,
+    procs: impl Fn(&str) -> Option<Vec<u64>>,
+) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_string(), 0u32)];
+    let mut seen = 0usize;
+    while let Some((cg, depth)) = stack.pop() {
+        seen += 1;
+        if seen > TREE_MAX_CGROUPS || depth > TREE_MAX_DEPTH {
+            return None;
+        }
+        out.extend(procs(&cg)?);
+        for c in children(&cg)? {
+            stack.push((format!("{cg}/{c}"), depth + 1));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
+/// Sub-cgroup names of `cg` (directories only); None on any error or an
+/// odd name.
+fn cg_children(cg: &str) -> Option<Vec<String>> {
+    let mut v = Vec::new();
+    for e in fs::read_dir(format!("{CGROOT}{cg}")).ok()? {
+        let e = e.ok()?;
+        let ft = e.file_type().ok()?;
+        if ft.is_dir() && !ft.is_symlink() {
+            let name = e.file_name().into_string().ok()?;
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                return None;
+            }
+            v.push(name);
+        }
+    }
+    Some(v)
+}
+
+/// Every process a freeze of `cgpath` stops (the scope and its whole
+/// subtree); None when any membership is unreadable.
+fn scope_all_procs(cgpath: &str) -> Option<Vec<u64>> {
+    if !cg_path_ok(cgpath) {
+        return None;
+    }
+    tree_procs(cgpath, cg_children, unit_procs_opt)
+}
+
+/// The Omarchy shell (quickshell, also started as `qs`).
+fn is_shell_name(n: &str) -> bool {
+    n == "quickshell" || n == "qs"
+}
+
+/// A shell process by comm OR executable name (a renamed comm cannot hide
+/// it); an upgraded binary reads back as "<path> (deleted)".
+pub fn is_shell_process(pid: u64) -> bool {
+    if read_trim(&format!("/proc/{pid}/comm")).is_some_and(|c| is_shell_name(&c)) {
+        return true;
+    }
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_string())
+        .is_some_and(|p| is_shell_name(p.rsplit('/').next().unwrap_or("")))
 }
 
 fn rss_kb(pid: u64) -> u64 {
@@ -313,6 +520,15 @@ fn scope_frozen(cgpath: &str) -> bool {
     read_trim(&format!("{CGROOT}{cgpath}/cgroup.freeze")).as_deref() == Some("1")
 }
 
+/// True only once the kernel confirms the freeze completed (`cgroup.freeze=1`
+/// AND `cgroup.events` says `frozen 1`): used before revealing a veil so a
+/// window still transitioning never gets veiled while running.
+fn scope_fully_frozen(cgpath: &str) -> bool {
+    scope_frozen(cgpath)
+        && read_trim(&format!("{CGROOT}{cgpath}/cgroup.events"))
+            .is_some_and(|ev| ev.lines().any(|l| l.trim() == "frozen 1"))
+}
+
 fn pid_stopped(pid: u64) -> bool {
     let Some(stat) = read_trim(&format!("/proc/{pid}/stat")) else {
         return false;
@@ -330,49 +546,270 @@ fn pid_stopped(pid: u64) -> bool {
 /// cgroup.freeze transition window (freeze=0 until fully frozen, so right
 /// after a freeze the row would vanish if its RSS already squeezed low).
 /// Pids are stored with their start time, so a reused pid is never "ours".
+/// `high` keeps, per frozen scope, the memory.high the freeze squeeze
+/// replaced and the value it wrote, so a thaw puts the user's limit back.
+/// A scope missing from `high` was never squeezed (its limit was already at
+/// least as tight, or the squeeze never ran): a thaw leaves memory.high
+/// alone. Only scopes inherited from a legacy v1 file (no `high` key at
+/// all, when our fixed floor was written without a record) are `legacy`:
+/// for those alone our old floor goes back to "max".
 const MARKER: &str = "frozen.json";
+const MARKER_CAP: usize = 4096;
 
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Marker {
     pids: Vec<(u64, u64)>,
     scopes: Vec<String>,
+    /// cgroup -> (memory.high before our squeeze, value we wrote).
+    high: BTreeMap<String, (String, u64)>,
+    /// Scopes from a legacy v1 marker (ambiguous memory.high ownership).
+    legacy: Vec<String>,
+    /// Monotonic pause generation counter (distinguishes a later manual
+    /// re-freeze of the same scope/pid from an earlier auto-pause).
+    gen: u64,
+    scope_gen: BTreeMap<String, u64>,
+    pid_gen: BTreeMap<u64, u64>,
 }
 
-fn marker_read() -> Marker {
-    let mut m = Marker { pids: Vec::new(), scopes: Vec::new() };
-    let Some(text) = runtime().and_then(|d| d.read_string(MARKER)) else {
-        return m;
-    };
-    let Ok(v) = json::from_str(&text) else {
-        return m;
-    };
+impl Marker {
+    /// Records only for scopes/pids still marked.
+    fn tidy(&mut self) {
+        let scopes = self.scopes.clone();
+        self.high.retain(|cg, _| scopes.contains(cg));
+        self.legacy.retain(|cg| scopes.contains(cg) && !self.high.contains_key(cg));
+        self.scope_gen.retain(|cg, _| scopes.contains(cg));
+        let pids: std::collections::BTreeSet<u64> = self.pids.iter().map(|(p, _)| *p).collect();
+        self.pid_gen.retain(|p, _| pids.contains(p));
+    }
+}
+
+/// A memory.high value we may write back: "max" or a byte count.
+fn valid_high(o: &str) -> bool {
+    o == "max" || (!o.is_empty() && o.len() <= 20 && o.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn marker_parse(v: &Value) -> Marker {
+    let mut m = Marker::default();
     if let Some(a) = v.get("pids").and_then(Value::as_array) {
         m.pids = a
             .iter()
-            .take(4096)
-            .filter_map(|x| Some((x[0].as_u64()?, x[1].as_u64()?)))
+            .take(MARKER_CAP)
+            .filter_map(|x| Some((x.as_array()?.first()?.as_u64()?, x.as_array()?.get(1)?.as_u64()?)))
             .collect();
     }
     if let Some(a) = v.get("scopes").and_then(Value::as_array) {
         m.scopes = a
             .iter()
-            .take(4096)
+            .take(MARKER_CAP)
             .filter_map(|x| x.as_str().filter(|p| cg_path_ok(p)).map(str::to_string))
             .collect();
     }
+    m.gen = v.get("gen").and_then(Value::as_u64).unwrap_or(0);
+    if let Some(o) = v.get("scope_gen").and_then(Value::as_object) {
+        for (cg, g) in o.iter().take(MARKER_CAP) {
+            if let (true, Some(g)) = (cg_path_ok(cg) && m.scopes.contains(cg), g.as_u64()) {
+                m.scope_gen.insert(cg.clone(), g);
+                m.gen = m.gen.max(g);
+            }
+        }
+    }
+    if let Some(o) = v.get("pid_gen").and_then(Value::as_object) {
+        for (p, g) in o.iter().take(MARKER_CAP) {
+            if let (Ok(pid), Some(g)) = (p.parse::<u64>(), g.as_u64()) {
+                if m.pids.iter().any(|(q, _)| *q == pid) {
+                    m.pid_gen.insert(pid, g);
+                    m.gen = m.gen.max(g);
+                }
+            }
+        }
+    }
+    match v.get("high") {
+        // v2: ownership is explicit; a scope without a record is untouched.
+        Some(h) => {
+            for (cg, rec) in h.as_object().map(|o| o.iter().take(MARKER_CAP).collect::<Vec<_>>()).unwrap_or_default() {
+                let orig = rec.get("orig").and_then(Value::as_str).filter(|o| valid_high(o));
+                let wrote = rec.get("wrote").and_then(Value::as_u64);
+                if let (true, Some(o), Some(w)) = (cg_path_ok(cg) && m.scopes.contains(cg), orig, wrote) {
+                    m.high.insert(cg.clone(), (o.to_string(), w));
+                }
+            }
+            if let Some(a) = v.get("legacy").and_then(Value::as_array) {
+                m.legacy = a.iter().take(MARKER_CAP).filter_map(Value::as_str).map(str::to_string).collect();
+            }
+        }
+        // v1 (no "high" key at all): ownership of memory.high is ambiguous.
+        None => m.legacy = m.scopes.clone(),
+    }
+    m.tidy();
     m
 }
 
-fn marker_write(m: &Marker) {
-    let pids: Vec<Value> = m
-        .pids
-        .iter()
-        .map(|(p, s)| Value::Array(vec![json!(*p), json!(*s)]))
-        .collect();
+fn marker_json(m: &Marker) -> Value {
+    let pids: Vec<Value> = m.pids.iter().map(|(p, s)| Value::Array(vec![json!(*p), json!(*s)])).collect();
     let scopes: Vec<Value> = m.scopes.iter().map(|s| json!(s)).collect();
-    let v = json!({"pids": pids, "scopes": scopes});
-    if let Some(d) = runtime() {
-        let _ = d.write_atomic(MARKER, v.to_string().as_bytes());
+    let mut high = json::Map::new();
+    for (cg, (o, w)) in m.high.iter().filter(|(cg, _)| m.scopes.contains(cg)) {
+        high.insert(cg.clone(), json!({"orig": o.as_str(), "wrote": *w}));
     }
+    let legacy: Vec<Value> = m.legacy.iter().filter(|cg| m.scopes.contains(cg)).map(|s| json!(s)).collect();
+    let mut sg = json::Map::new();
+    for (cg, g) in m.scope_gen.iter().filter(|(cg, _)| m.scopes.contains(cg)) {
+        sg.insert(cg.clone(), json!(*g));
+    }
+    let mut pg = json::Map::new();
+    for (p, g) in m.pid_gen.iter().filter(|(p, _)| m.pids.iter().any(|(q, _)| q == *p)) {
+        pg.insert(p.to_string(), json!(*g));
+    }
+    json!({
+        "pids": pids,
+        "scopes": scopes,
+        "high": Value::Object(high),
+        "legacy": legacy,
+        "gen": m.gen,
+        "scope_gen": Value::Object(sg),
+        "pid_gen": Value::Object(pg)
+    })
+}
+
+fn marker_read() -> Marker {
+    marker_load().unwrap_or_default()
+}
+
+/// Strict schema validation for persisted frozen.json: requires both `pids`
+/// and `scopes` arrays, validates every container/element type and cap, and
+/// enforces referential integrity so dangling `high`/`scope_gen`/`legacy`/
+/// `pid_gen` records can never be silently discarded as an empty marker.
+fn marker_parse_strict(v: &Value) -> Option<Marker> {
+    let obj = v.as_object()?;
+    let pv = obj.get("pids")?.as_array()?;
+    if pv.len() > MARKER_CAP {
+        return None;
+    }
+    let mut pid_set = std::collections::BTreeSet::new();
+    for x in pv {
+        let pair = x.as_array()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        let pid = pair[0].as_u64()?;
+        pair[1].as_u64()?;
+        pid_set.insert(pid);
+    }
+    let sv = obj.get("scopes")?.as_array()?;
+    if sv.len() > MARKER_CAP {
+        return None;
+    }
+    let mut scope_set = std::collections::BTreeSet::new();
+    for x in sv {
+        let s = x.as_str()?;
+        if !cg_path_ok(s) {
+            return None;
+        }
+        scope_set.insert(s);
+    }
+    if let Some(gv) = obj.get("gen") {
+        gv.as_u64()?;
+    }
+    if let Some(sgv) = obj.get("scope_gen") {
+        let o = sgv.as_object()?;
+        if o.len() > MARKER_CAP {
+            return None;
+        }
+        for (cg, g) in o {
+            if !cg_path_ok(cg) || !scope_set.contains(cg.as_str()) || g.as_u64().is_none() {
+                return None;
+            }
+        }
+    }
+    if let Some(pgv) = obj.get("pid_gen") {
+        let o = pgv.as_object()?;
+        if o.len() > MARKER_CAP {
+            return None;
+        }
+        for (p, g) in o {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let pid = p.parse::<u64>().ok()?;
+            if !pid_set.contains(&pid) || g.as_u64().is_none() {
+                return None;
+            }
+        }
+    }
+    if let Some(hv) = obj.get("high") {
+        let o = hv.as_object()?;
+        if o.len() > MARKER_CAP {
+            return None;
+        }
+        for (cg, rec) in o {
+            let r = rec.as_object()?;
+            let orig = r.get("orig").and_then(Value::as_str)?;
+            let wrote = r.get("wrote").and_then(Value::as_u64);
+            if !cg_path_ok(cg) || !scope_set.contains(cg.as_str()) || !valid_high(orig) || wrote.is_none() {
+                return None;
+            }
+        }
+    }
+    if let Some(lv) = obj.get("legacy") {
+        let a = lv.as_array()?;
+        if a.len() > MARKER_CAP {
+            return None;
+        }
+        for x in a {
+            let s = x.as_str()?;
+            if !cg_path_ok(s) || !scope_set.contains(s) {
+                return None;
+            }
+        }
+    }
+    Some(marker_parse(v))
+}
+
+/// frozen.json, telling "no file" (Some(empty)) from "could not read or
+/// parse it" (None).
+fn marker_load() -> Option<Marker> {
+    let d = runtime()?;
+    match d.read_capped(MARKER, safefs::READ_CAP) {
+        Ok(b) => json::from_str(std::str::from_utf8(&b).ok()?)
+            .ok()
+            .and_then(|v| marker_parse_strict(&v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Marker::default()),
+        Err(_) => None,
+    }
+}
+
+/// Persist frozen.json; false when oversized (> READ_CAP) or write fails.
+fn marker_write(m: &Marker) -> bool {
+    let body = marker_json(m).to_string();
+    if body.len() as u64 > safefs::READ_CAP {
+        return false;
+    }
+    runtime().is_some_and(|d| d.write_atomic(MARKER, body.as_bytes()).is_ok())
+}
+
+/// Read-modify-write of frozen.json under the shared state lock. None when
+/// the lock could not be taken, frozen.json could not be read, `f` rejected
+/// the change (e.g. capacity), or the write failed (`f` never runs on lock
+/// or read failure, so prior records are never overwritten).
+fn marker_try_update(f: impl FnOnce(&mut Marker) -> bool) -> Option<Marker> {
+    let _g = state_lock()?;
+    let mut m = marker_load()?;
+    let before = m.clone();
+    if !f(&mut m) {
+        return None;
+    }
+    m.tidy();
+    if m != before && !marker_write(&m) {
+        return None;
+    }
+    Some(m)
+}
+
+fn marker_update(f: impl FnOnce(&mut Marker)) -> Option<Marker> {
+    marker_try_update(|m| {
+        f(m);
+        true
+    })
 }
 
 /// Pids we stopped that are still the same processes.
@@ -393,32 +830,490 @@ fn unit_of(cgpath: &str) -> String {
     cgpath.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string()
 }
 
-fn marker_add(pid: u64) {
-    let Some(st) = start_time(pid) else { return };
-    let mut m = marker_read();
-    m.pids.retain(|(p, _)| *p != pid);
-    m.pids.push((pid, st));
-    marker_write(&m);
+/// Record a stopped pid (enforcing MARKER_CAP) and bump its pause generation.
+/// Returns the assigned generation, or None if locked/unreadable/full/unwritable.
+fn marker_add_pid_gen(pid: u64, st: u64) -> Option<u64> {
+    let mut assigned = 0u64;
+    marker_try_update(|m| {
+        let already = m.pids.iter().any(|(p, _)| *p == pid);
+        if !already && m.pids.len() >= MARKER_CAP {
+            return false;
+        }
+        m.pids.retain(|(p, _)| *p != pid);
+        m.pids.push((pid, st));
+        m.gen = m.gen.saturating_add(1);
+        assigned = m.gen;
+        m.pid_gen.insert(pid, assigned);
+        true
+    })?;
+    Some(assigned)
 }
 
-fn marker_remove(pid: u64) {
-    let mut m = marker_read();
-    m.pids.retain(|(p, _)| *p != pid);
-    marker_write(&m);
+fn marker_add_pid(pid: u64, st: u64) -> bool {
+    marker_add_pid_gen(pid, st).is_some()
 }
 
-fn marker_add_scope(cgpath: &str) {
-    let mut m = marker_read();
-    if !m.scopes.iter().any(|x| x == cgpath) {
-        m.scopes.push(cgpath.to_string());
+fn marker_remove(pid: u64) -> bool {
+    marker_update(|m| m.pids.retain(|(p, _)| *p != pid)).is_some()
+}
+
+/// Record a frozen scope (enforcing MARKER_CAP) and bump its pause generation.
+/// Returns the assigned generation, or None if locked/unreadable/full/unwritable.
+fn marker_add_scope_gen(cgpath: &str) -> Option<u64> {
+    let mut assigned = 0u64;
+    marker_try_update(|m| {
+        let already = m.scopes.iter().any(|x| x == cgpath);
+        if !already && m.scopes.len() >= MARKER_CAP {
+            return false;
+        }
+        if !already {
+            m.scopes.push(cgpath.to_string());
+        }
+        m.gen = m.gen.saturating_add(1);
+        assigned = m.gen;
+        m.scope_gen.insert(cgpath.to_string(), assigned);
+        true
+    })?;
+    Some(assigned)
+}
+
+#[cfg(test)]
+fn marker_add_scope(cgpath: &str) -> bool {
+    marker_add_scope_gen(cgpath).is_some()
+}
+
+// ---------- shared state lock ----------
+// `state.lock` in the runtime dir serializes every frozen.json and anr.json
+// transition across processes AND engines (the Python engine takes the same
+// lock). Re-entrant per thread: helpers called while a transition already
+// holds it never deadlock on a second flock of the same file.
+
+const STATE_LOCK: &str = "state.lock";
+#[cfg(not(test))]
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+thread_local! {
+    static STATE_HELD: std::cell::RefCell<(u32, Option<std::os::fd::OwnedFd>)> =
+        const { std::cell::RefCell::new((0, None)) };
+}
+
+/// The state lock, held until the guard (and every nested guard) drops.
+pub struct StateGuard(());
+
+impl Drop for StateGuard {
+    fn drop(&mut self) {
+        STATE_HELD.with(|c| {
+            let mut c = c.borrow_mut();
+            c.0 = c.0.saturating_sub(1);
+            if c.0 == 0 {
+                c.1 = None;
+            }
+        });
     }
-    marker_write(&m);
 }
 
-fn marker_remove_scope(cgpath: &str) {
-    let mut m = marker_read();
-    m.scopes.retain(|x| x != cgpath);
-    marker_write(&m);
+/// flock `name` in `d`, retrying for at most `wait` (prefs.lock does the same).
+fn lock_wait(d: &safefs::Dir, name: &str, wait: std::time::Duration) -> Option<std::os::fd::OwnedFd> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match d.try_lock(name) {
+            Ok(Some(fd)) => return Some(fd),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The state lock, or None when it cannot be taken within LOCK_WAIT: the
+/// caller then ABORTS its transition (never runs it unlocked).
+pub fn state_lock() -> Option<StateGuard> {
+    let nested = STATE_HELD.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 > 0 {
+            c.0 += 1;
+            true
+        } else {
+            false
+        }
+    });
+    if !nested {
+        let Some(fd) = runtime().and_then(|d| lock_wait(&d, STATE_LOCK, LOCK_WAIT)) else {
+            eprintln!("task-manager: state lock unavailable; nothing done");
+            return None;
+        };
+        STATE_HELD.with(|c| *c.borrow_mut() = (1, Some(fd)));
+    }
+    Some(StateGuard(()))
+}
+
+// ---------- marker reconciliation ----------
+
+/// What the kernel says about a marked scope or pid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// Gone (or the pid was reused / is a zombie).
+    Gone,
+    /// Still there and running: someone resumed it.
+    Running,
+    /// Still frozen / stopped.
+    Stopped,
+    /// Could not tell (transient read error): keep the record.
+    Unknown,
+}
+
+fn scope_seen(cg: &str) -> Seen {
+    match fs::metadata(format!("{CGROOT}{cg}")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Seen::Gone,
+        Err(_) => return Seen::Unknown,
+        Ok(_) => {}
+    }
+    let freeze = read_trim(&format!("{CGROOT}{cg}/cgroup.freeze"));
+    let events = read_trim(&format!("{CGROOT}{cg}/cgroup.events"));
+    match (freeze.as_deref(), events) {
+        (Some("0"), Some(ev)) if !ev.lines().any(|l| l == "frozen 1") => Seen::Running,
+        (Some(_), Some(_)) => Seen::Stopped,
+        _ => Seen::Unknown,
+    }
+}
+
+/// (state char, starttime) from the text of /proc/PID/stat.
+fn parse_state_start(stat: &str) -> Option<(char, Option<u64>)> {
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let state = f.first()?.chars().next()?;
+    Some((state, f.get(19).and_then(|s| s.parse().ok())))
+}
+
+/// SIGSTOP (signal 19, bit 18) pending in /proc/PID/status `SigPnd:` or
+/// `ShdPnd:`: delivered but not yet acted on, so the process is about to
+/// stop. None when neither mask can be read.
+fn sigstop_pending(status: &str) -> Option<bool> {
+    const SIGSTOP_BIT: u64 = 1 << (19 - 1);
+    let mut seen = false;
+    for key in ["SigPnd:", "ShdPnd:"] {
+        let Some(hex) = status.lines().find_map(|l| l.strip_prefix(key)).map(str::trim) else { continue };
+        let Ok(mask) = u64::from_str_radix(hex, 16) else { return None };
+        seen = true;
+        if mask & SIGSTOP_BIT != 0 {
+            return Some(true);
+        }
+    }
+    seen.then_some(false)
+}
+
+fn status_stopped(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("State:"))
+        .and_then(|v| v.trim().chars().next())
+        .is_some_and(|c| matches!(c, 'T' | 't'))
+}
+
+/// What the kernel says about a marked pid, from its stat before reading
+/// status, whether /proc/PID is gone, its status text, and (when the first
+/// snapshot looked running with clear pending masks) a second stat read
+/// AFTER status so a SIGSTOP that landed between stat1 and status is never
+/// misclassified as running.
+fn classify_pid_pair(
+    stat1: Option<&str>,
+    gone: bool,
+    status: Option<&str>,
+    stat2: Option<&str>,
+    start: u64,
+) -> Seen {
+    let Some(text) = stat1 else {
+        return if gone { Seen::Gone } else { Seen::Unknown };
+    };
+    match parse_state_start(text) {
+        Some(('Z' | 'X', _)) => Seen::Gone,
+        Some((_, Some(st))) if st != start => Seen::Gone,
+        Some(('T' | 't', Some(_))) => Seen::Stopped,
+        Some((_, Some(_))) => {
+            if status.is_some_and(status_stopped) {
+                return Seen::Stopped;
+            }
+            match status.and_then(sigstop_pending) {
+                Some(true) => Seen::Stopped,
+                Some(false) => match stat2 {
+                    None => if gone { Seen::Gone } else { Seen::Unknown },
+                    Some(s2) => match parse_state_start(s2) {
+                        Some(('Z' | 'X', _)) => Seen::Gone,
+                        Some((_, Some(st2))) if st2 != start => Seen::Gone,
+                        Some(('T' | 't', Some(_))) => Seen::Stopped,
+                        Some((_, Some(_))) => Seen::Running,
+                        _ => Seen::Unknown,
+                    },
+                },
+                None if gone => Seen::Gone,
+                None => Seen::Unknown,
+            }
+        }
+        _ => Seen::Unknown,
+    }
+}
+
+fn classify_pid(stat: Option<&str>, gone: bool, status: Option<&str>, start: u64) -> Seen {
+    classify_pid_pair(stat, gone, status, stat, start)
+}
+
+fn proc_gone(pid: u64) -> bool {
+    matches!(fs::metadata(format!("/proc/{pid}")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn pid_seen(pid: u64, start: u64) -> Seen {
+    let stat1 = read_capped(&format!("/proc/{pid}/stat"), CAP_STATUS);
+    let status = stat1.as_ref().and_then(|_| read_capped(&format!("/proc/{pid}/status"), CAP_STATUS));
+    let first = classify_pid(stat1.as_deref(), false, status.as_deref(), start);
+    let stat2 = if first == Seen::Running {
+        // Recheck stat AFTER reading status pending masks so a SIGSTOP
+        // delivered between stat1 and status cannot slip through.
+        read_capped(&format!("/proc/{pid}/stat"), CAP_STATUS)
+    } else {
+        stat1.clone()
+    };
+    let gone = (stat1.is_none() || status.is_none() || stat2.is_none()) && proc_gone(pid);
+    classify_pid_pair(stat1.as_deref(), gone, status.as_deref(), stat2.as_deref(), start)
+}
+
+/// Drop marker entries the kernel contradicts: vanished or externally
+/// resumed scopes, and pids that are gone, reused or running again. Entries
+/// we cannot read right now are kept. Returns (next, thawed scopes that
+/// still exist and may still carry our memory.high squeeze).
+fn reconcile_pure(m: &Marker, scope: impl Fn(&str) -> Seen, pid: impl Fn(u64, u64) -> Seen) -> (Marker, Vec<String>) {
+    let mut next = m.clone();
+    let mut thawed = Vec::new();
+    next.scopes.retain(|cg| match scope(cg) {
+        Seen::Gone => false,
+        Seen::Running => {
+            thawed.push(cg.clone());
+            false
+        }
+        Seen::Stopped | Seen::Unknown => true,
+    });
+    next.pids.retain(|(p, st)| matches!(pid(*p, *st), Seen::Stopped | Seen::Unknown));
+    next.tidy();
+    (next, thawed)
+}
+
+/// Reconcile frozen.json with the kernel (under the state lock), so a
+/// stale entry can never keep the ANR dialog off forever.
+fn reconcile_markers() {
+    let Some(_g) = state_lock() else { return };
+    let Some(m) = marker_load() else { return };
+    if m.scopes.is_empty() && m.pids.is_empty() {
+        return;
+    }
+    let (mut next, thawed) = reconcile_pure(&m, scope_seen, pid_seen);
+    for cg in &thawed {
+        // Resumed by someone else: our squeeze must not starve it. A limit
+        // we could not put back keeps its record (and the scope) for later.
+        if !restore_scope_high(cg, &m) {
+            next.scopes.push(cg.clone());
+            if let Some(r) = m.high.get(cg) {
+                next.high.insert(cg.clone(), r.clone());
+            }
+            if m.legacy.contains(cg) {
+                next.legacy.push(cg.clone());
+            }
+            if let Some(g) = m.scope_gen.get(cg) {
+                next.scope_gen.insert(cg.clone(), *g);
+            }
+        }
+    }
+    if next != m {
+        marker_write(&next);
+    }
+}
+
+/// memory.high values are page-granular; 64 KiB-aligned ones read back
+/// exactly on 4K/16K/64K pages, which is how our own value is recognised.
+const HIGH_ALIGN: u64 = 64 * 1024;
+
+fn align_high(v: u64) -> u64 {
+    v & !(HIGH_ALIGN - 1)
+}
+
+/// What a thaw writes back to memory.high, if anything: the recorded
+/// original while the live value is still the one we wrote (anything else
+/// was changed since and is someone else's). A legacy v1 marker wrote a
+/// variable clamp(cur/4, 96 MiB, 512 MiB) without recording the original,
+/// so its ownership is ambiguous: never guess "max" (that could erase a
+/// user-set limit). A v2 scope without a record was never touched: nothing.
+fn high_restore_value(cur: Option<&str>, rec: Option<&(String, u64)>, _legacy: bool, _legacy_floor: u64) -> Option<String> {
+    let cur: u64 = cur?.parse().ok()?;
+    match rec {
+        Some((orig, wrote)) => (cur == *wrote).then(|| orig.clone()),
+        None => None,
+    }
+}
+
+/// What restoring a scope's memory.high takes.
+#[derive(Clone, Debug, PartialEq)]
+enum HighPlan {
+    /// Nothing (not ours, gone, or changed since by someone else).
+    Done,
+    /// Legacy v1 scope still holding a finite limit whose original owner is
+    /// ambiguous: preserve it and surface a warning rather than guessing max.
+    AmbiguousLegacy(String),
+    Write(String),
+    /// Cannot tell right now (unreadable): keep the record.
+    Fail,
+}
+
+/// `exists`: Some(false) = the scope vanished, None = unreadable.
+fn high_plan(exists: Option<bool>, cur: Option<&str>, rec: Option<&(String, u64)>, legacy: bool, floor: u64) -> HighPlan {
+    if rec.is_none() && !legacy {
+        return HighPlan::Done; // never ours: never written back
+    }
+    match exists {
+        Some(false) => return HighPlan::Done,
+        None => return HighPlan::Fail,
+        Some(true) => {}
+    }
+    let Some(c) = cur else { return HighPlan::Fail };
+    if rec.is_none() && legacy {
+        return if c.parse::<u64>().is_ok() {
+            HighPlan::AmbiguousLegacy(c.to_string())
+        } else {
+            HighPlan::Done
+        };
+    }
+    match high_restore_value(Some(c), rec, legacy, floor) {
+        Some(v) => HighPlan::Write(v),
+        None => HighPlan::Done,
+    }
+}
+
+fn cg_exists(cg: &str) -> Option<bool> {
+    match fs::metadata(format!("{CGROOT}{cg}")) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Undo our freeze squeeze on `cg` (per `m`'s record). True only when
+/// nothing of ours is left: not ours, the scope vanished, the value changed
+/// since, ambiguous legacy limit preserved, or the original was written back.
+fn restore_scope_high(cg: &str, m: &Marker) -> bool {
+    let rec = m.high.get(cg);
+    let legacy = m.legacy.iter().any(|l| l == cg);
+    let cur = read_trim(&format!("{CGROOT}{cg}/memory.high"));
+    let floor = governor::MemProfile::current().freeze_floor_bytes();
+    match high_plan(cg_exists(cg), cur.as_deref(), rec, legacy, floor) {
+        HighPlan::Done => true,
+        HighPlan::AmbiguousLegacy(cur_val) => {
+            eprintln!(
+                "task-manager: preserving memory.high={cur_val} on legacy frozen scope {} (pre-v2 marker has no recorded original limit)",
+                unit_of(cg)
+            );
+            true
+        }
+        HighPlan::Write(v) => cg_write(cg, "memory.high", &v) || cg_exists(cg) == Some(false),
+        HighPlan::Fail => cg_exists(cg) == Some(false),
+    }
+}
+
+/// Record (orig, wrote) for a squeeze of `cg` to `v` in `m`. Returns the
+/// value to write, or None: not ours any more, original unknown, or the
+/// existing limit is already at least as tight.
+fn squeeze_record(m: &mut Marker, cg: &str, cur: Option<&str>, v: u64) -> Option<u64> {
+    if !m.scopes.iter().any(|s| s == cg) {
+        return None; // thawed meanwhile
+    }
+    let cur = cur.filter(|c| valid_high(c))?;
+    let orig = match m.high.get(cg) {
+        // Re-squeeze of a scope we already limited: keep the first original.
+        Some((o, w)) if cur.parse::<u64>().ok() == Some(*w) => o.clone(),
+        _ => {
+            if cur.parse::<u64>().is_ok_and(|n| n <= v) {
+                return None;
+            }
+            cur.to_string()
+        }
+    };
+    m.high.insert(cg.to_string(), (orig, v));
+    Some(v)
+}
+
+/// Lower memory.high of a scope we froze. All under the state lock, so a
+/// concurrent thaw can never leave a thawed app throttled: the scope must
+/// still be marked AND live-frozen, what the write replaces is recorded in
+/// frozen.json BEFORE the write (a crash in between still restores it), and
+/// a failed write drops the record again. A limit already at or below the
+/// target is left alone and never recorded as ours.
+fn squeeze_high(cg: &str, floor: u64) -> bool {
+    let Some(_g) = state_lock() else { return false };
+    if !scope_frozen(cg) {
+        return false; // thawed meanwhile
+    }
+    let v = align_high(floor);
+    let cur = read_trim(&format!("{CGROOT}{cg}/memory.high"));
+    let Some(mut m) = marker_load() else { return false };
+    let before = m.clone();
+    let Some(w) = squeeze_record(&mut m, cg, cur.as_deref(), v) else {
+        return true; // untouched
+    };
+    if m != before && !marker_write(&m) {
+        return false;
+    }
+    if cg_write(cg, "memory.high", &w.to_string()) {
+        return true;
+    }
+    if m != before {
+        marker_write(&before);
+    }
+    false
+}
+
+/// Addresses (of `(pid, address)` window pairs) whose process WE froze AND
+/// that are still frozen right now: a marked pid that is still the same,
+/// live-stopped process, or a pid inside a marked scope (or one of its
+/// sub-cgroups) whose freeze has completed (`frozen 1`). An app resumed by
+/// someone else or still mid-freeze is never a veil target.
+fn frozen_addrs_pure(
+    wins: &[(u64, String)],
+    m: &Marker,
+    pid_live: impl Fn(u64, u64) -> bool,
+    cgroup_of: impl Fn(u64) -> Option<String>,
+    scope_live: impl Fn(&str) -> bool,
+) -> std::collections::BTreeSet<String> {
+    let live_scopes: Vec<&String> = m.scopes.iter().filter(|cg| scope_live(cg)).collect();
+    wins.iter()
+        .filter(|(pid, _)| {
+            m.pids.iter().any(|(p, st)| p == pid && pid_live(*p, *st))
+                || cgroup_of(*pid).is_some_and(|cg| live_scopes.iter().any(|s| cg_within(&cg, s)))
+        })
+        .map(|(_, a)| a.clone())
+        .collect()
+}
+
+/// True only when `/proc/<pid>/stat` confirms the same process is ACTUALLY
+/// stopped (`T`/`t`), not merely queued with a pending SIGSTOP.
+fn pid_fully_stopped_stat(stat: Option<&str>, start: u64) -> bool {
+    matches!(stat.and_then(parse_state_start), Some(('T' | 't', Some(st))) if st == start)
+}
+
+fn pid_fully_stopped(pid: u64, start: u64) -> bool {
+    let stat = read_capped(&format!("/proc/{pid}/stat"), CAP_STATUS);
+    pid_fully_stopped_stat(stat.as_deref(), start)
+}
+
+fn frozen_window_addrs(wins: &[(u64, String)]) -> std::collections::BTreeSet<String> {
+    let Some(m) = marker_load() else {
+        return std::collections::BTreeSet::new();
+    };
+    frozen_addrs_pure(
+        wins,
+        &m,
+        pid_fully_stopped,
+        |p| proc_cgroup(p).map(|(cg, _)| cg),
+        scope_fully_frozen,
+    )
 }
 
 fn mem_current(cgpath: &str) -> u64 {
@@ -447,8 +1342,73 @@ fn cg_write(cgpath: &str, file: &str, value: &str) -> bool {
     cg_path_ok(cgpath) && safefs::write_kernel(&format!("{CGROOT}{cgpath}/{file}"), value)
 }
 
-fn set_memory_high(cgpath: &str, value: &str) {
-    let _ = cg_write(cgpath, "memory.high", value);
+/// memory.reclaim's `swappiness=` argument (Linux 6.8+). Cleared the first
+/// time the kernel rejects it (EINVAL); never re-tried in this process.
+static SWAPPINESS_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+const EINVAL: i32 = 22;
+
+fn swappiness_supported() -> bool {
+    SWAPPINESS_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The swappiness to pass, if any: only with free swap/zram to put
+/// anonymous pages in, a non-zero request, and a kernel that takes it.
+fn reclaim_swappiness(requested: u32, swap_free_mb: u64, supported: bool) -> Option<u32> {
+    (supported && requested > 0 && swap_free_mb > 64).then_some(requested.min(200))
+}
+
+fn reclaim_payload(bytes: u64, swappiness: Option<u32>) -> String {
+    match swappiness {
+        Some(s) => format!("{bytes} swappiness={s}"),
+        None => bytes.to_string(),
+    }
+}
+
+/// One memory.reclaim request through `write`: with swappiness when
+/// allowed, and on EINVAL (old kernel) marked unsupported and retried plain
+/// at once. EAGAIN (partial reclaim) is normal and not a reason to retry.
+fn reclaim_with(
+    mut write: impl FnMut(&str) -> std::io::Result<()>,
+    bytes: u64,
+    swappiness: Option<u32>,
+    supported: &std::sync::atomic::AtomicBool,
+) -> bool {
+    match write(&reclaim_payload(bytes, swappiness)) {
+        Ok(()) => true,
+        Err(e) if swappiness.is_some() && e.raw_os_error() == Some(EINVAL) => {
+            supported.store(false, std::sync::atomic::Ordering::Relaxed);
+            write(&reclaim_payload(bytes, None)).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+fn swap_free_mb() -> u64 {
+    let (_, _, _, _, total, used) = mem_info();
+    total.saturating_sub(used)
+}
+
+/// Ask the kernel to reclaim `bytes` from one of our cgroups (rootless,
+/// cgroup v2 memory.reclaim). Returns the bytes freed, never credited above
+/// the request (processes exiting meanwhile also shrink memory.current).
+fn cg_reclaim(cgpath: &str, bytes: u64, swappiness: u32) -> u64 {
+    if bytes == 0 || !cg_path_ok(cgpath) {
+        return 0;
+    }
+    let before = mem_current(cgpath);
+    let swp = reclaim_swappiness(swappiness, swap_free_mb(), swappiness_supported());
+    let path = format!("{CGROOT}{cgpath}/memory.reclaim");
+    reclaim_with(|v| safefs::write_kernel_io(&path, v), bytes, swp, &SWAPPINESS_SUPPORTED);
+    credited_drop(before, mem_current(cgpath), bytes)
+}
+
+fn credited_drop(before: u64, after: u64, requested: u64) -> u64 {
+    before.saturating_sub(after).min(requested)
+}
+
+/// vm.swappiness, -1 when unreadable.
+fn vm_swappiness() -> i64 {
+    read_trim("/proc/sys/vm/swappiness").and_then(|s| s.parse().ok()).unwrap_or(-1)
 }
 
 /// Signal a process through a pidfd. With `start`, only if it is still the
@@ -518,15 +1478,24 @@ fn pref_num(key: &str, dflt: f64) -> f64 {
 }
 
 /// Pressure thresholds (prefs-backed; env still wins, for testing).
-/// The user configures the maximum USED RAM % they tolerate (watchMaxRam,
-/// default 94); the watchdog trips when FREE RAM falls below the remainder.
+/// The user configures the maximum USED RAM % they tolerate (watchMaxRam);
+/// unset, the default comes from the machine's RAM (MemProfile: 88% on
+/// 8 GB up to 94% on 64 GB). The watchdog trips when FREE RAM falls below
+/// the remainder.
 fn crit_avail_pct() -> f64 {
-    if let Ok(v) = env::var("TM_CRIT_AVAIL_PCT") {
-        if let Ok(n) = v.parse() {
-            return n;
-        }
+    let env: Option<f64> = env::var("TM_CRIT_AVAIL_PCT").ok().and_then(|v| v.parse().ok());
+    if let Some(n) = env {
+        return n; // never touches prefs.json
     }
-    100.0 - pref_num("watchMaxRam", 94.0).clamp(50.0, 99.0)
+    let saved = read_prefs().get("watchMaxRam").and_then(Value::as_f64);
+    crit_avail_from(env, saved, governor::MemProfile::current().default_max_ram_pct)
+}
+
+fn crit_avail_from(env: Option<f64>, saved_max_ram: Option<f64>, default_max_ram: u32) -> f64 {
+    if let Some(n) = env {
+        return n;
+    }
+    100.0 - saved_max_ram.unwrap_or(default_max_ram as f64).clamp(50.0, 99.0)
 }
 fn crit_psi() -> f64 {
     env::var("TM_CRIT_PSI")
@@ -746,12 +1715,12 @@ fn user_comms() -> BTreeMap<String, Vec<u64>> {
     map
 }
 
-/// Unique app-scope (cgpath, unit) pairs covering a process family.
+/// Unique freezable (cgpath, unit) pairs covering a process family.
 fn family_scopes(family: &[u64]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for p in family {
         if let Some((cg, u)) = proc_cgroup(*p) {
-            if is_app_scope(&u) && !out.iter().any(|(_, uu)| uu == &u) {
+            if !out.iter().any(|(_, uu)| uu == &u) && scope_safe_to_freeze(&cg, &u) {
                 out.push((cg, u));
             }
         }
@@ -824,7 +1793,7 @@ fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64]) -> Vec<Bg
                 .copied()
                 .unwrap_or(0);
             let (mechanism, unit, frozen) = match proc_cgroup(biggest) {
-                Some((cg, u)) if is_app_scope(&u) => {
+                Some((cg, u)) if scope_safe_to_freeze(&cg, &u) => {
                     let f = scope_frozen(&cg) || our_units.contains(&u);
                     ("scope", u, f)
                 }
@@ -1049,12 +2018,31 @@ fn cmd_state(brief: bool) {
     }
     sys_json.push(']');
 
+    // A fullscreen window on a monitor's active workspace covers it: the
+    // card hides veils there unless that window is itself frozen.
     let mons_json: Vec<String> = mons
         .iter()
-        .map(|(name, ws, x, y, focused, w, h)| {
+        .map(|m| {
+            let fs = by_pid
+                .values()
+                .flatten()
+                .find(|c| c.fullscreen && c.ws == m.ws && c.monitor == m.name)
+                .map(|c| c.address.clone())
+                .unwrap_or_default();
             format!(
-                "{{\"name\":\"{}\",\"active_ws\":{ws},\"x\":{x},\"y\":{y},\"focused\":{focused},\"w\":{w},\"h\":{h}}}",
-                json_escape(name)
+                "{{\"id\":{},\"name\":\"{}\",\"active_ws\":{},\"special_ws\":{},\"special_name\":\"{}\",\"x\":{},\"y\":{},\"focused\":{},\"w\":{},\"h\":{},\"fullscreen\":{},\"fs_addr\":\"{}\"}}",
+                m.id,
+                json_escape(&m.name),
+                m.ws,
+                m.special_ws,
+                json_escape(&m.special_name),
+                m.x,
+                m.y,
+                m.focused,
+                m.w,
+                m.h,
+                !fs.is_empty(),
+                json_escape(&fs)
             )
         })
         .collect();
@@ -1127,8 +2115,10 @@ fn cmd_state(brief: bool) {
     }
     let sug_json = format!("\"suggestions\":[{}]", sug.join(","));
     let gov_json = if gov.is_null() { "null".to_string() } else { gov.to_string() };
+    let swappiness = vm_swappiness();
+    let default_max_ram = governor::MemProfile::for_total_mb(total).default_max_ram_pct;
     println!(
-        "{{\"engine\":\"rust\",\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json}}}",
+        "{{\"engine\":\"rust\",\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json}}}",
         mons_json.join(",")
     );
 }
@@ -1137,7 +2127,7 @@ fn cmd_state(brief: bool) {
 fn app_windows(pid: u64) -> Vec<Win> {
     let mons = monitors();
     let members: Vec<u64> = match proc_cgroup(pid) {
-        Some((cgpath, unit)) if is_app_scope(&unit) => unit_procs(&cgpath),
+        Some((cgpath, unit)) if scope_safe_to_freeze(&cgpath, &unit) => scope_all_procs(&cgpath).unwrap_or_default(),
         _ => vec![pid],
     };
     clients(&mons)
@@ -1171,13 +2161,14 @@ fn parse_target(arg: &str) -> Option<Target> {
 }
 
 /// The pid must still name the process the caller saw: pinned with a pidfd
-/// first, then compared by start time. Returns the verified start time;
-/// exits 3 (doing nothing) when the process is gone or the pid was reused.
-fn verify(t: Target) -> u64 {
+/// first, then compared by start time. Returns the pin (keep it alive while
+/// acting on the pid) and the verified start time; exits 3 (doing nothing)
+/// when the process is gone or the pid was reused.
+fn verify(t: Target) -> (sys::Pidfd, u64) {
     let pinned = sys::Pidfd::open(t.pid);
     let now = start_time(t.pid);
     match (pinned, now) {
-        (Ok(_), Some(now)) if t.start.is_none_or(|s| s == now) => now,
+        (Ok(fd), Some(now)) if t.start.is_none_or(|s| s == now) => (fd, now),
         _ => {
             eprintln!("task-manager: pid {} is gone or was reused; nothing done", t.pid);
             std::process::exit(3);
@@ -1185,81 +2176,312 @@ fn verify(t: Target) -> u64 {
     }
 }
 
+/// comm straight from /proc (no memo): identity re-checks.
+fn fresh_comm(pid: u64) -> String {
+    read_trim(&format!("/proc/{pid}/comm")).unwrap_or_default()
+}
+
+/// Never a freeze target, whatever the caller asks: init, foreign pids, the
+/// compositor/shell/audio/terminals, Hyprland's dialogs, the session and
+/// our own daemon. `cgpath` None (unreadable) fails closed.
+fn protected_pure(pid: u64, owned: bool, comm: &str, cgpath: Option<&str>) -> bool {
+    pid <= 1
+        || !owned
+        || EXCLUDE_COMMS.contains(&comm)
+        || governor::PROTECT_COMMS.contains(&comm)
+        || match cgpath {
+            None => true,
+            Some(cg) => {
+                cg.contains("/session.slice/") || cg.ends_with("/init.scope") || cg.contains("omarchy-task-manager")
+            }
+        }
+}
+
+fn is_protected_pid(pid: u64) -> bool {
+    protected_pure(pid, owned_by_us(pid), &fresh_comm(pid), proc_cgroup(pid).map(|(cg, _)| cg).as_deref())
+        || is_shell_process(pid)
+}
+
+/// Refuse a protected target at the action boundary (exit 4, nothing done).
+fn refuse_protected(pid: u64) {
+    if is_protected_pid(pid) {
+        eprintln!("task-manager: pid {pid} is protected; nothing done");
+        std::process::exit(4);
+    }
+}
+
+/// The kernel/IPC side of a freeze; faked in tests. Every step is separate
+/// so `freeze_members` can roll one back when its record cannot be kept.
+trait FreezeOps {
+    /// Write cgroup.freeze. True only when the write took.
+    fn set_frozen(&mut self, cg: &str, on: bool) -> bool;
+    /// Record a frozen scope in frozen.json (under the held state lock),
+    /// returning its pause generation (None on lock/read/capacity/write failure).
+    fn mark_scope(&mut self, cg: &str) -> Option<u64>;
+    /// Every process the scope's freeze covers (its whole subtree).
+    fn members(&mut self, cg: &str) -> Vec<u64>;
+    /// SIGSTOP one family member (pinned, re-verified): its start time.
+    fn stop(&mut self, pid: u64, comm: &str) -> Option<u64>;
+    /// SIGCONT a member stopped by `stop` (rollback).
+    fn cont(&mut self, pid: u64, st: u64) -> bool;
+    /// Record a stopped pid in frozen.json (under the held state lock),
+    /// returning its pause generation (None on failure).
+    fn mark_pid(&mut self, pid: u64, st: u64) -> Option<u64>;
+    /// Drain a FROZEN scope to zram and hold it at the floor.
+    fn drain_and_squeeze(&mut self, cg: &str, deadline: std::time::Instant);
+}
+
+struct LiveOps;
+
+impl FreezeOps for LiveOps {
+    fn set_frozen(&mut self, cg: &str, on: bool) -> bool {
+        cg_write(cg, "cgroup.freeze", if on { "1" } else { "0" })
+    }
+    fn mark_scope(&mut self, cg: &str) -> Option<u64> {
+        marker_add_scope_gen(cg)
+    }
+    fn members(&mut self, cg: &str) -> Vec<u64> {
+        scope_all_procs(cg).unwrap_or_default()
+    }
+    fn stop(&mut self, pid: u64, comm: &str) -> Option<u64> {
+        let fd = sys::Pidfd::open(pid).ok()?;
+        // Pinned: re-check identity and protection on that exact process.
+        if fresh_comm(pid) != comm || is_protected_pid(pid) {
+            return None;
+        }
+        let st = start_time(pid)?;
+        fd.signal(sys::SIGSTOP).then_some(st)
+    }
+    fn cont(&mut self, pid: u64, st: u64) -> bool {
+        signal(pid, Some(st), sys::SIGCONT)
+    }
+    fn mark_pid(&mut self, pid: u64, st: u64) -> Option<u64> {
+        marker_add_pid_gen(pid, st)
+    }
+    fn drain_and_squeeze(&mut self, cg: &str, deadline: std::time::Instant) {
+        // Drain: the frozen app's pages go to zram/swap NOW (memory.reclaim
+        // with swappiness=200 ignores vm.swappiness=1), then memory.high
+        // holds it near the floor while it stays frozen.
+        let floor = governor::MemProfile::current().freeze_floor_bytes();
+        let freed = drain_frozen(cg, floor, deadline);
+        if freed > 0 {
+            eprintln!("freeze: drained {} MB from {}", freed >> 20, unit_of(cg));
+        }
+        if mem_current(cg) > 0 {
+            squeeze_high(cg, floor);
+        }
+    }
+}
+
 /// Freeze an app family (cgroup freezer per scope, signals outside scopes).
-fn freeze_family(pid: u64) -> Marker {
-    let mut stopped = Marker { pids: Vec::new(), scopes: Vec::new() };
-    let c = comm(pid);
-    let family = comm_family(pid);
-    let scopes = family_scopes(&family);
-    if scopes.is_empty() {
-        // No scope: signal-stop every family member.
+///
+/// Phase 1 runs under the state lock (no lock within LOCK_WAIT: nothing is
+/// done at all): `prepare` (ANR suppression and the caller's
+/// re-verification; None aborts) and then every freeze write with its
+/// marker, so a calm watch can never observe a suppressed dialog without
+/// the marker that justifies it. A freeze or stop whose frozen.json record
+/// cannot be written is rolled back at once (thawed / SIGCONT): an
+/// untracked frozen app is never left behind. Only scopes whose freeze
+/// TOOK cover their members; the members of a scope that failed to freeze
+/// fall back to SIGSTOP like scope-less ones. Phase 2 drains and squeezes
+/// the scopes that are really frozen (squeeze_high re-checks under the
+/// lock), nothing else.
+fn freeze_members(
+    ops: &mut impl FreezeOps,
+    comm: &str,
+    prepare: impl FnOnce() -> Option<(Vec<u64>, Vec<(String, String)>)>,
+) -> Marker {
+    let mut stopped = Marker::default();
+    {
+        let Some(_g) = state_lock() else {
+            return stopped;
+        };
+        let Some((family, scopes)) = prepare() else {
+            return stopped;
+        };
+        for (cg, _) in &scopes {
+            if !ops.set_frozen(cg, true) {
+                continue;
+            }
+            // Not recorded: thaw it back; could not thaw it either: at least
+            // track it with a second attempt.
+            let gen = ops.mark_scope(cg).or_else(|| (!ops.set_frozen(cg, false)).then(|| ops.mark_scope(cg)).flatten());
+            if let Some(g) = gen {
+                stopped.scopes.push(cg.clone());
+                stopped.scope_gen.insert(cg.clone(), g);
+            } else {
+                eprintln!("task-manager: could not record the freeze of {}; thawed it back", unit_of(cg));
+            }
+        }
+        let scoped: std::collections::BTreeSet<u64> =
+            stopped.scopes.clone().iter().flat_map(|cg| ops.members(cg)).collect();
         for p in &family {
-            if signal_member(*p, &c, sys::SIGSTOP) {
-                marker_add(*p);
-                if let Some(st) = start_time(*p) {
-                    stopped.pids.push((*p, st));
-                }
+            if scoped.contains(p) {
+                continue;
             }
-        }
-        return stopped;
-    }
-    for (cgpath, _) in &scopes {
-        if cg_write(cgpath, "cgroup.freeze", "1") {
-            marker_add_scope(cgpath);
-            stopped.scopes.push(cgpath.clone());
-        }
-        // Squeeze: let the kernel reclaim the frozen app's cold pages.
-        let cur = mem_current(cgpath);
-        if cur > 0 {
-            let target = (cur / 4).clamp(SQUEEZE_MIN_BYTES, SQUEEZE_MAX_BYTES);
-            set_memory_high(cgpath, &target.to_string());
-        }
-    }
-    // Family members living outside any app scope: signal-stop them too.
-    let scoped: Vec<u64> = scopes.iter().flat_map(|(cg, _)| unit_procs(cg)).collect();
-    for p in &family {
-        if !scoped.contains(p) && signal_member(*p, &c, sys::SIGSTOP) {
-            marker_add(*p);
-            if let Some(st) = start_time(*p) {
+            let Some(st) = ops.stop(*p, comm) else { continue };
+            let gen = ops.mark_pid(*p, st).or_else(|| (!ops.cont(*p, st)).then(|| ops.mark_pid(*p, st)).flatten());
+            if let Some(g) = gen {
                 stopped.pids.push((*p, st));
+                stopped.pid_gen.insert(*p, g);
+            } else {
+                eprintln!("task-manager: could not record the stop of pid {p}; resumed it");
             }
         }
+    }
+    let deadline = std::time::Instant::now() + FREEZE_DRAIN_DEADLINE;
+    for cg in &stopped.scopes {
+        ops.drain_and_squeeze(cg, deadline);
     }
     stopped
 }
 
-fn thaw_family(pid: u64) {
-    let c = comm(pid);
-    let family = comm_family(pid);
-    let scopes = family_scopes(&family);
-    for (cgpath, _) in &scopes {
-        // Restore headroom BEFORE resuming so the app can allocate.
-        set_memory_high(cgpath, "max");
-        cg_write(cgpath, "cgroup.freeze", "0");
-        marker_remove_scope(cgpath);
+/// Bounded drain loop for a frozen leaf: up to FREEZE_DRAIN_CHUNKS reclaim
+/// chunks while it holds more than `floor`, stopping at `deadline` or when
+/// a chunk frees nothing.
+fn drain_frozen(cgpath: &str, floor: u64, deadline: std::time::Instant) -> u64 {
+    let mut total = 0;
+    for _ in 0..FREEZE_DRAIN_CHUNKS {
+        let cur = mem_current(cgpath);
+        if cur <= floor || std::time::Instant::now() >= deadline {
+            break;
+        }
+        let freed = cg_reclaim(cgpath, (cur - floor).min(FREEZE_DRAIN_CHUNK), governor::SWAPPINESS_CRITICAL);
+        total += freed;
+        if freed == 0 {
+            break;
+        }
     }
+    total
+}
+
+/// Nothing frozen by us any more (scopes or stopped pids), after dropping
+/// marker entries the kernel contradicts. False when frozen.json cannot be
+/// read (only a confirmed missing/empty file means nothing is frozen).
+fn nothing_frozen() -> bool {
+    reconcile_markers();
+    matches!(marker_load(), Some(m) if m.scopes.is_empty() && m.pids.is_empty())
+}
+
+/// A scope the kernel reports thawed: gone, or freeze=0 with no
+/// `frozen 1` left in cgroup.events.
+fn scope_is_thawed(cg: &str) -> bool {
+    if cg_exists(cg) == Some(false) {
+        return true;
+    }
+    let freeze = read_trim(&format!("{CGROOT}{cg}/cgroup.freeze"));
+    let events = read_trim(&format!("{CGROOT}{cg}/cgroup.events"));
+    matches!((freeze.as_deref(), events), (Some("0"), Some(ev)) if !ev.lines().any(|l| l.trim() == "frozen 1"))
+        || cg_exists(cg) == Some(false)
+}
+
+/// One scope: our memory.high back (per `m`), freeze=0, then confirmed by
+/// the kernel. True only when BOTH the limit and the thaw are settled.
+fn thaw_scope_confirmed(cg: &str, m: &Marker) -> bool {
+    if cg_exists(cg) == Some(false) {
+        return true;
+    }
+    // The user's own memory.high back BEFORE resuming.
+    let high_ok = restore_scope_high(cg, m);
+    cg_write(cg, "cgroup.freeze", "0");
+    let thawed = (0..10).any(|i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        scope_is_thawed(cg)
+    });
+    high_ok && thawed
+}
+
+/// Thaw an app family. Under the state lock (none: nothing done): every
+/// scope of the family (and every marked scope holding a member) gets its
+/// memory.high back and is thawed; every marked pid of the family gets
+/// SIGCONT; frozen.json is re-read and loses only the entries confirmed
+/// thawed or gone. Unmarked stopped stragglers are resumed too.
+fn thaw_family(pid: u64) -> bool {
+    let c = fresh_comm(pid);
+    let family = comm_family(pid);
+    let Some(_g) = state_lock() else {
+        return false;
+    };
+    let Some(m) = marker_load() else {
+        return false;
+    };
+    let mut cgs: Vec<String> = family_scopes(&family).into_iter().map(|(cg, _)| cg).collect();
+    for p in &family {
+        if let Some((cg, _)) = proc_cgroup(*p) {
+            if let Some(owner) = m.scopes.iter().find(|s| cg == **s || cg.starts_with(&format!("{s}/"))) {
+                if !cgs.contains(owner) {
+                    cgs.push(owner.clone());
+                }
+            }
+        }
+    }
+    let done_scopes: Vec<String> = cgs.iter().filter(|cg| thaw_scope_confirmed(cg, &m)).cloned().collect();
+    let done_pids: Vec<(u64, u64)> = m
+        .pids
+        .iter()
+        .filter(|(p, _)| family.contains(p))
+        .filter(|(p, st)| cont_pid_confirmed(*p, *st))
+        .copied()
+        .collect();
     for p in &family {
         // CONT is a no-op for running processes; stopped stragglers (or a
         // scope-less family) resume.
-        if scopes.is_empty() || pid_stopped(*p) {
+        if !m.pids.iter().any(|(q, _)| q == p) && (cgs.is_empty() || pid_stopped(*p)) {
             signal_member(*p, &c, sys::SIGCONT);
         }
-        marker_remove(*p);
     }
+    let ok = done_scopes.len() == cgs.len() && done_pids.len() == m.pids.iter().filter(|(p, _)| family.contains(p)).count();
+    marker_update(|mm| {
+        mm.scopes.retain(|cg| !done_scopes.contains(cg));
+        mm.pids.retain(|x| !done_pids.contains(x));
+    })
+    .is_some()
+        && ok
 }
 
 fn cmd_freeze(t: Target) {
-    verify(t);
-    freeze_family(t.pid);
+    let (_pin, st) = verify(t);
+    refuse_protected(t.pid);
+    let c0 = fresh_comm(t.pid);
+    let mut changed = false;
+    let got = freeze_members(&mut LiveOps, &c0, || {
+        // The ANR dialog goes off BEFORE the app stops answering pings.
+        if !anr::suppress_once() {
+            eprintln!("task-manager: could not switch the ANR dialog off; freezing anyway");
+        }
+        // The IPC above took time: the pinned pid must still be the same
+        // (unprotected) process before its family is resolved or signalled.
+        if start_time(t.pid) != Some(st) || fresh_comm(t.pid) != c0 || is_protected_pid(t.pid) {
+            eprintln!("task-manager: pid {} changed while preparing; nothing done", t.pid);
+            changed = true;
+            return None;
+        }
+        let family = comm_family(t.pid);
+        let scopes = family_scopes(&family);
+        Some((family, scopes))
+    });
+    if got.scopes.is_empty() && got.pids.is_empty() {
+        // Aborted (lock, identity, rollback): never leave the ANR dialog off
+        // when no watchdog will put it back.
+        anr::restore_if_unwatched();
+        std::process::exit(if changed { 3 } else { 1 });
+    }
 }
 
 fn cmd_thaw(t: Target) {
-    verify(t);
-    thaw_family(t.pid);
+    let _ = verify(t);
+    let ok = thaw_family(t.pid);
+    anr::restore_if_unwatched();
+    if !ok {
+        eprintln!("task-manager: pid {} did not confirm thawed; kept recorded", t.pid);
+        std::process::exit(1);
+    }
 }
 
 fn cmd_focus(t: Target) {
-    verify(t);
+    let _ = verify(t);
     if let Some(w) = app_windows(t.pid).first() {
         if hypr::valid_address(&w.address) {
             hypr::dispatch(&format!(r#"hl.dsp.focus({{ window = "address:{}" }})"#, w.address));
@@ -1268,7 +2490,7 @@ fn cmd_focus(t: Target) {
 }
 
 fn cmd_kill(t: Target) {
-    verify(t);
+    let _ = verify(t);
     let c = comm(t.pid);
     // Pin every member BEFORE anything changes: the TERM/KILL below then go
     // to these exact processes, whatever pids the kernel hands out meanwhile.
@@ -1285,6 +2507,7 @@ fn cmd_kill(t: Target) {
         fd.signal(sys::SIGTERM);
     }
     kill_survivors(&pinned);
+    anr::restore_if_unwatched();
 }
 
 /// starttime (field 22) from the text of /proc/PID/stat; None for zombies.
@@ -1325,39 +2548,69 @@ fn kill_survivors(pinned: &[sys::Pidfd]) {
 
 /// Pause ONE subprocess (e.g. a hung browser tab/renderer).
 fn cmd_freeze_pid(t: Target) {
-    let st = verify(t);
+    let (pin, st) = verify(t);
+    refuse_protected(t.pid);
     if pid_stopped(t.pid) {
         return;
     }
-    if signal(t.pid, Some(st), sys::SIGSTOP) {
-        marker_add(t.pid);
+    let c0 = fresh_comm(t.pid);
+    // Suppression, re-verification, stop and marker in one locked step; a
+    // stop whose marker cannot be written is resumed at once.
+    let code = match state_lock() {
+        None => 1,
+        Some(_g) => {
+            if !anr::suppress_once() {
+                eprintln!("task-manager: could not switch the ANR dialog off; pausing anyway");
+            }
+            if start_time(t.pid) != Some(st) || fresh_comm(t.pid) != c0 || is_protected_pid(t.pid) {
+                eprintln!("task-manager: pid {} changed while preparing; nothing done", t.pid);
+                3
+            } else if !pin.signal(sys::SIGSTOP) {
+                1
+            } else if marker_add_pid(t.pid, st) {
+                0
+            } else {
+                pin.signal(sys::SIGCONT);
+                eprintln!("task-manager: could not record the pause of pid {}; resumed it", t.pid);
+                1
+            }
+        }
+    };
+    if code != 0 {
+        anr::restore_if_unwatched();
+        std::process::exit(code);
     }
 }
 
 /// Resume ONE subprocess paused with freeze-pid (or by anyone: CONT is a
-/// no-op for a running process).
+/// no-op for a running process). Its marker goes only once it is confirmed
+/// running (or gone).
 fn cmd_thaw_pid(t: Target) {
-    let st = verify(t);
-    signal(t.pid, Some(st), sys::SIGCONT);
-    marker_remove(t.pid);
+    let (_pin, st) = verify(t);
+    let ok = match state_lock() {
+        None => false,
+        Some(_g) => cont_pid_confirmed(t.pid, st) && marker_remove(t.pid),
+    };
+    anr::restore_if_unwatched();
+    if !ok {
+        std::process::exit(1);
+    }
 }
 
 /// Close ONE subprocess: CONT first (a stopped process cannot die cleanly),
 /// then SIGTERM (SIGKILL after a grace period). Killing a renderer shows the
 /// browser's per-tab crash page, which is what the user wants for a hung tab.
 fn cmd_kill_pid(t: Target) {
-    let Ok(fd) = sys::Pidfd::open(t.pid) else {
-        verify(t); // exits 3
-        return;
-    };
-    let st = verify(t);
+    let (fd, st) = verify(t);
     if start_time(t.pid) != Some(st) {
         return;
     }
     fd.signal(sys::SIGCONT);
-    marker_remove(t.pid);
     fd.signal(sys::SIGTERM);
     kill_survivors(&[fd]);
+    // Gone (or confirmed running) entries leave frozen.json.
+    reconcile_markers();
+    anr::restore_if_unwatched();
 }
 
 // ---------- live history (written by `watch`, read by state/history) ----------
@@ -1373,6 +2626,9 @@ const PREF_KEYS: &[(&str, &str)] = &[
     ("sparklines", "bool"),
     ("veils", "bool"),
     ("watchdog", "bool"),
+    // Open the full card on a memory emergency (off: a 2x EGL window is the
+    // last thing an OOM collapse needs).
+    ("autoOpenOnPressure", "bool"),
     ("barMode", "mode"),
     ("cardW", "px"),
     ("cardH", "px"),
@@ -1616,7 +2872,7 @@ fn now_from_history() -> Option<(f32, f32)> {
 /// Per-process rows for the tree view: the WHOLE family (same comm), so
 /// background scope-mates appear inside the app's tree.
 fn cmd_procs(t: Target) {
-    verify(t);
+    let _ = verify(t);
     let pid = t.pid;
     let members = comm_family(pid);
     // Hierarchy beats raw size: the browser main process first, then
@@ -1683,14 +2939,9 @@ fn cmd_pref(key: &str, value: &str) {
         return;
     };
     let Some(d) = state_dir() else { return };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let _lock = loop {
-        match d.try_lock("prefs.lock") {
-            Ok(Some(fd)) => break fd,
-            Ok(None) if std::time::Instant::now() < deadline =>
-                std::thread::sleep(std::time::Duration::from_millis(10)),
-            _ => { eprintln!("task-manager: preferences lock unavailable"); return; }
-        }
+    let Some(_lock) = lock_wait(&d, "prefs.lock", LOCK_WAIT) else {
+        eprintln!("task-manager: preferences lock unavailable");
+        return;
     };
     // Same lock as Python: protect the whole read/modify/replace operation.
     let mut v = read_prefs();
@@ -1710,9 +2961,61 @@ fn cmd_history() {
     }
 }
 
-fn focused_pid() -> Option<u64> {
-    hypr::query("activewindow")?.get("pid")?.as_u64()
+/// What has the keyboard focus. `Empty` (the compositor answered: no window
+/// on this workspace) and `Unknown` (no answer at all) must never be
+/// confused: an IPC failure is not permission to touch the foreground app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusState {
+    Window(u64),
+    Empty,
+    Unknown,
 }
+
+impl FocusState {
+    pub fn pid(self) -> Option<u64> {
+        match self {
+            FocusState::Window(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// `j/activewindow`: None (IPC failed) or not an object = Unknown; a valid
+/// pid = Window; a focused window (non-empty address) whose pid is missing
+/// `j/activewindow`: pid > 0 = Window; ONLY genuinely empty forms (`{}` or an
+/// object whose keys are all known empty-window keys with empty/null/0 values)
+/// = Empty; partial window objects (e.g. `{"class":"app"}`, or address with
+/// missing/0 pid) and IPC failures = Unknown.
+fn parse_focus(v: Option<&Value>) -> FocusState {
+    let Some(obj) = v.and_then(Value::as_object) else {
+        return FocusState::Unknown;
+    };
+    let pid = obj.get("pid").and_then(Value::as_i64);
+    if let Some(p) = pid.filter(|p| *p > 0) {
+        return FocusState::Window(p as u64);
+    }
+    if obj.is_empty() {
+        return FocusState::Empty;
+    }
+    // Only known empty-window sentinel fields (all empty/null/0) count as Empty.
+    let all_empty_sentinels = obj.iter().all(|(k, val)| match (k.as_str(), val) {
+        ("pid", Value::Null) => true,
+        ("pid", x) => x.as_i64() == Some(0),
+        ("address" | "class" | "title" | "initialClass" | "initialTitle", Value::Null) => true,
+        ("address" | "class" | "title" | "initialClass" | "initialTitle", Value::String(s)) => s.is_empty(),
+        _ => false,
+    });
+    if all_empty_sentinels {
+        FocusState::Empty
+    } else {
+        FocusState::Unknown
+    }
+}
+
+fn focus_state() -> FocusState {
+    parse_focus(hypr::query("activewindow").as_ref())
+}
+
 
 /// Wait for sustained recovery, and space out resumes to observe their impact.
 #[derive(Default)]
@@ -1774,107 +3077,393 @@ impl AutoPause {
             });
         }
     }
+    /// Still ours to resume? Entries confirmed resumed or gone (Cleared)
+    /// leave; still frozen (Active) or unreadable right now (Unknown, its
+    /// marker is kept too) stay, so a transient read failure never forgets
+    /// an app that is still paused.
     fn prune(&mut self) -> bool {
-        let m = marker_read();
-        self.owned.pids.retain(|(p, st)| {
-            m.pids.contains(&(*p, *st)) && start_time(*p) == Some(*st) && pid_stopped(*p)
-        });
-        self.owned.scopes.retain(|s| m.scopes.contains(s) && scope_frozen(s));
-        let active = !self.owned.pids.is_empty() || !self.owned.scopes.is_empty();
+        // Externally resumed or vanished entries leave frozen.json first.
+        reconcile_markers();
+        let active = prune_owned(&mut self.owned, marker_load().as_ref(), scope_seen, pid_seen);
         if !active { self.close_notification(); }
         active
     }
 
     fn resume(&mut self) -> bool {
-        // Resume only the exact stops we recorded, not the whole comm family.
-        self.owned.scopes.retain(|s| {
-            if cg_write(s, "memory.high", "max") && cg_write(s, "cgroup.freeze", "0") {
-                marker_remove_scope(s);
-                false
-            } else {
-                true
+        // Resume only the exact stops we still own (matching both presence and
+        // pause generation in the freshly loaded marker), giving each scope
+        // its own memory.high back first; under the state lock.
+        let Some(_g) = state_lock() else { return false };
+        let Some(m) = marker_load() else { return false };
+        let snap = self.owned.clone();
+        let (scopes, pids) = resume_owned(&mut self.owned, &m, |cg| thaw_scope_confirmed(cg, &m), cont_pid_confirmed);
+        if !scopes.is_empty() || !pids.is_empty() {
+            if marker_update(|mm| {
+                mm.scopes.retain(|cg| !(scopes.contains(cg) && mm.scope_gen.get(cg) == snap.scope_gen.get(cg)));
+                mm.pids.retain(|x| !(pids.contains(x) && mm.pid_gen.get(&x.0) == snap.pid_gen.get(&x.0)));
+            })
+            .is_none()
+            {
+                self.owned = snap;
+                return false;
             }
-        });
-        self.owned.pids.retain(|(p, st)| {
-            if signal(*p, Some(*st), sys::SIGCONT) {
-                marker_remove(*p);
-                false
-            } else {
-                true
-            }
-        });
+        }
         let done = self.owned.pids.is_empty() && self.owned.scopes.is_empty();
         if done { self.close_notification(); }
         done
     }
 }
 
-/// Biggest candidate, excluding focused, stopped and cooling-down apps.
-fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Option<AutoPause> {
+/// Intersect `owned` with the current `marker`: keep only entries still
+/// present in `marker` with the SAME pause generation (an entry already
+/// thawed, or thawed and later manually re-frozen with a newer generation,
+/// is dropped from `owned` without touching it).
+fn intersect_owned(owned: &mut Marker, current: &Marker) -> Marker {
+    owned.scopes.retain(|cg| {
+        current.scopes.contains(cg)
+            && match (owned.scope_gen.get(cg), current.scope_gen.get(cg)) {
+                (Some(og), Some(cg_gen)) => og == cg_gen,
+                (None, None) => true,
+                _ => false,
+            }
+    });
+    owned.pids.retain(|x| {
+        current.pids.contains(x)
+            && match (owned.pid_gen.get(&x.0), current.pid_gen.get(&x.0)) {
+                (Some(og), Some(pg)) => og == pg,
+                (None, None) => true,
+                _ => false,
+            }
+    });
+    owned.tidy();
+    owned.clone()
+}
+
+/// Auto-resume one AutoPause's owned entries under `state_lock`: intersects
+/// ownership against the freshly loaded marker (checking generation) BEFORE
+/// calling thaw/cont, so an entry already thawed or manually re-frozen is
+/// never touched.
+fn resume_owned(
+    owned: &mut Marker,
+    current: &Marker,
+    thaw: impl Fn(&str) -> bool,
+    cont: impl Fn(u64, u64) -> bool,
+) -> (Vec<String>, Vec<(u64, u64)>) {
+    let active = intersect_owned(owned, current);
+    let (scopes, pids) = release_marked(&active, thaw, cont);
+    owned.scopes.retain(|cg| !scopes.contains(cg));
+    owned.pids.retain(|x| !pids.contains(x));
+    owned.tidy();
+    (scopes, pids)
+}
+
+/// Drop from `owned` only what is Cleared: no longer in frozen.json,
+/// replaced by a newer pause generation, or the kernel confirms it gone /
+/// running. `marker` None (frozen.json could not be read) keeps everything.
+/// True while anything is kept.
+fn prune_owned(
+    owned: &mut Marker,
+    marker: Option<&Marker>,
+    scope: impl Fn(&str) -> Seen,
+    pid: impl Fn(u64, u64) -> Seen,
+) -> bool {
+    if let Some(m) = marker {
+        intersect_owned(owned, m);
+        owned
+            .pids
+            .retain(|x| matches!(pid(x.0, x.1), Seen::Stopped | Seen::Unknown));
+        owned.scopes.retain(|cg| matches!(scope(cg), Seen::Stopped | Seen::Unknown));
+        owned.tidy();
+    }
+    !owned.pids.is_empty() || !owned.scopes.is_empty()
+}
+
+/// Everything one auto-freeze would stop: the family plus every member of
+/// each scope it freezes. `complete` is false when some scope's members
+/// could not be read.
+#[derive(Debug, Default, PartialEq)]
+struct Affected {
+    pids: std::collections::BTreeSet<u64>,
+    scopes: Vec<String>,
+    complete: bool,
+}
+
+fn affected_set(family: &[u64], scopes: &[(String, Option<Vec<u64>>)]) -> Affected {
+    let mut a = Affected { complete: true, ..Default::default() };
+    a.pids.extend(family.iter().copied());
+    for (cg, procs) in scopes {
+        a.scopes.push(cg.clone());
+        match procs {
+            Some(p) => a.pids.extend(p.iter().copied()),
+            None => a.complete = false,
+        }
+    }
+    a
+}
+
+/// What the auto-freeze veto is decided on: focus, windows and markers.
+#[derive(Clone, Debug)]
+struct VetoFacts {
+    focus: FocusState,
+    focus_cg: Option<String>,
+    /// Complete set of mapped client pids; None when compositor IPC failed or was incomplete.
+    windowed: Option<std::collections::BTreeSet<u64>>,
+    /// False when frozen.json could not be read.
+    markers_ok: bool,
+    marked_pids: Vec<u64>,
+    marked_scopes: Vec<String>,
+}
+
+/// `cg` is `scope` or one of its sub-cgroups.
+fn cg_within(cg: &str, scope: &str) -> bool {
+    cg == scope || cg.strip_prefix(scope).is_some_and(|r| r.starts_with('/'))
+}
+
+/// True when two cgroup paths overlap (equal, ancestor, or descendant).
+fn cg_overlaps(a: &str, b: &str) -> bool {
+    cg_within(a, b) || cg_within(b, a)
+}
+
+/// Why this candidate must not be auto-frozen (None = it may be).
+#[allow(clippy::too_many_arguments)]
+fn candidate_veto(
+    cand_comm: &str,
+    aff: &Affected,
+    comm_of: impl Fn(u64) -> String,
+    shell_of: impl Fn(u64) -> bool,
+    cg_of: impl Fn(u64) -> Option<String>,
+    facts: &VetoFacts,
+    frozen_scope: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    if facts.focus == FocusState::Unknown {
+        return Some("focus unknown");
+    }
+    let Some(windowed) = facts.windowed.as_ref() else {
+        return Some("windows unknown");
+    };
+    if !facts.markers_ok {
+        return Some("markers unreadable");
+    }
+    if !aff.complete {
+        return Some("scope membership unreadable");
+    }
+    if facts.focus_cg.as_deref().is_some_and(|f| aff.scopes.iter().any(|cg| cg_within(f, cg))) {
+        return Some("holds the focused scope");
+    }
+    if facts.focus.pid().is_some_and(|f| aff.pids.contains(&f)) {
+        return Some("holds the focused window");
+    }
+    for p in &aff.pids {
+        let c = comm_of(*p);
+        if governor::PROTECT_COMMS.contains(&c.as_str()) || EXCLUDE_COMMS.contains(&c.as_str()) || shell_of(*p) {
+            return Some("holds a protected process");
+        }
+        if windowed.contains(p) && c != cand_comm {
+            return Some("shares a scope with another app's window");
+        }
+    }
+    let scope_already = |cg: &str| {
+        facts.marked_scopes.iter().any(|ms| cg_overlaps(cg, ms)) || frozen_scope(cg)
+    };
+    if aff.pids.iter().any(|p| facts.marked_pids.contains(p) || cg_of(*p).is_some_and(|cg| scope_already(&cg)))
+        || aff.scopes.iter().any(|cg| scope_already(cg))
+    {
+        return Some("already frozen");
+    }
+    None
+}
+
+/// Fresh facts straight from the compositor and frozen.json.
+fn live_veto_facts() -> VetoFacts {
+    let focus = focus_state();
+    let windowed = all_client_pids();
+    let loaded = marker_load();
+    let (markers_ok, marked_pids, marked_scopes) = match loaded {
+        Some(m) => (
+            true,
+            m.pids.iter().filter(|(p, st)| start_time(*p) == Some(*st)).map(|(p, _)| *p).collect(),
+            m.scopes,
+        ),
+        None => (false, Vec::new(), Vec::new()),
+    };
+    VetoFacts {
+        focus,
+        focus_cg: focus.pid().and_then(|p| proc_cgroup(p).map(|(cg, _)| cg)),
+        windowed,
+        markers_ok,
+        marked_pids,
+        marked_scopes,
+    }
+}
+
+/// The final veto, right before freezing (under the state lock, after the
+/// ANR IPC): every scope must still be safe on a fresh read of its whole
+/// subtree, and the full veto must pass on fresh facts.
+#[allow(clippy::too_many_arguments)]
+fn final_veto(
+    name: &str,
+    family: &[u64],
+    scopes: &[(String, String)],
+    facts: &VetoFacts,
+    safe: impl Fn(&str, &str) -> bool,
+    members: impl Fn(&str) -> Option<Vec<u64>>,
+    comm_of: impl Fn(u64) -> String,
+    shell_of: impl Fn(u64) -> bool,
+    cg_of: impl Fn(u64) -> Option<String>,
+    frozen_scope: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    if scopes.iter().any(|(cg, u)| !safe(cg, u)) {
+        return Some("scope no longer safe to freeze");
+    }
+    let with_procs: Vec<(String, Option<Vec<u64>>)> = scopes.iter().map(|(cg, _)| (cg.clone(), members(cg))).collect();
+    candidate_veto(name, &affected_set(family, &with_procs), comm_of, shell_of, cg_of, facts, frozen_scope)
+}
+
+enum Pick {
+    Paused(AutoPause),
+    Nothing,
+    /// The compositor did not say what has the focus: try again later.
+    Deferred,
+}
+
+/// Biggest candidate whose COMPLETE affected set (family + every process in
+/// every scope subtree it would freeze) holds no focused, protected,
+/// other-app or already-frozen process; cooling-down apps are skipped. The
+/// whole veto runs again on fresh facts after the ANR IPC, right before the
+/// freeze and under the state lock.
+fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
+    let focus = focus_state();
+    if focus == FocusState::Unknown {
+        return Pick::Deferred;
+    }
     let mons = monitors();
+    let Some(raw_clients) = hypr::query("clients") else {
+        return Pick::Deferred;
+    };
+    let Some(all_win_pids) = all_client_pids_from(&raw_clients) else {
+        return Pick::Deferred;
+    };
+    let Some(m_init) = marker_load() else {
+        return Pick::Deferred;
+    };
+    let wins = parse_wins(&raw_clients, &mons);
     let mut by_pid: BTreeMap<u64, Vec<Win>> = BTreeMap::new();
-    for w in clients(&mons) {
+    for w in wins {
         by_pid.entry(w.pid).or_default().push(w);
     }
-    let marks = marker_pids();
-    let marked_scopes = marker_read().scopes;
-    let focus = focused_pid();
-    let focus_unit = focus.and_then(|p| proc_cgroup(p).map(|(_, u)| u));
-
-    let mut best: Option<(u64, String, u64)> = None; // (pid, name, rss_mb)
-    let mut consider = |pid: u64, name: String, rss_kb: u64, unit: String, frozen: bool| {
-        if frozen || rss_kb < MIN_FREEZE_MB * 1024 {
-            return;
-        }
-        if skip.contains(&name) {
-            return;
-        }
-        if Some(pid) == focus {
-            return;
-        }
-        if !unit.is_empty() && Some(&unit) == focus_unit.as_ref() {
-            return;
-        }
-        let mb = rss_kb / 1024;
-        if best.as_ref().map(|b| mb > b.2).unwrap_or(true) {
-            best = Some((pid, name, mb));
-        }
+    let marks: Vec<u64> = m_init
+        .pids
+        .iter()
+        .filter(|(p, st)| start_time(*p) == Some(*st))
+        .map(|(p, _)| *p)
+        .collect();
+    let facts = VetoFacts {
+        focus,
+        focus_cg: focus.pid().and_then(|p| proc_cgroup(p).map(|(cg, _)| cg)),
+        windowed: Some(all_win_pids),
+        markers_ok: true,
+        marked_pids: marks.clone(),
+        marked_scopes: m_init.scopes,
     };
 
-    for (pid, _) in &by_pid {
+    struct Cand {
+        name: String,
+        mb: u64,
+        aff: std::collections::BTreeSet<u64>,
+        family: Vec<u64>,
+        scopes: Vec<(String, String)>,
+    }
+    let mut best: Option<Cand> = None;
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut consider = |name: String, family: Vec<u64>, need_scope: bool| {
+        if skip.contains(&name) || !seen.insert(name.clone()) {
+            return;
+        }
+        let kb: u64 = family.iter().map(|p| rss_kb(*p)).sum();
+        if kb < MIN_FREEZE_MB * 1024 || family.iter().any(|p| pid_stopped(*p)) {
+            return;
+        }
+        let scopes = family_scopes(&family);
+        if need_scope && scopes.is_empty() {
+            return;
+        }
+        let with_procs: Vec<(String, Option<Vec<u64>>)> =
+            scopes.iter().map(|(cg, _)| (cg.clone(), scope_all_procs(cg))).collect();
+        let aff = affected_set(&family, &with_procs);
+        if let Some(why) = candidate_veto(
+            &name,
+            &aff,
+            comm,
+            is_shell_process,
+            |p| proc_cgroup(p).map(|(cg, _)| cg),
+            &facts,
+            scope_frozen,
+        ) {
+            if kb >= 512 * 1024 {
+                eprintln!("watch: not auto-freezing {name}: {why}");
+            }
+            return;
+        }
+        let mb = kb / 1024;
+        if best.as_ref().is_none_or(|b| mb > b.mb) {
+            best = Some(Cand { name, mb, aff: aff.pids, family, scopes });
+        }
+    };
+    for pid in by_pid.keys() {
         let c = comm(*pid);
         if EXCLUDE_COMMS.contains(&c.as_str()) {
             continue;
         }
-        let family = comm_family(*pid);
-        let scopes = family_scopes(&family);
-        let total: u64 = family.iter().map(|p| rss_kb(*p)).sum();
-        let frozen = family.iter().any(|p| marks.contains(p) || pid_stopped(*p))
-            || scopes.iter().any(|(cg, _)| scope_frozen(cg) || marked_scopes.contains(cg));
-        let unit = scopes.first().map(|(_, u)| u.clone()).unwrap_or_default();
-        consider(*pid, c, total, unit, frozen);
+        consider(c, comm_family(*pid), false);
     }
     for bg in collect_background(&by_pid, &marks) {
         // Auto-freeze only via scope (atomic, reversible) — no signal stops.
         if bg.mechanism == "scope" {
-            let family = comm_family(bg.pid);
-            let paused = bg.frozen
-                || family.iter().any(|p| marks.contains(p) || pid_stopped(*p))
-                || family_scopes(&family).iter().any(|(cg, _)| {
-                    scope_frozen(cg) || marked_scopes.contains(cg)
-                });
-            consider(bg.pid, bg.name, bg.rss_mb * 1024, String::new(), paused);
+            consider(bg.name.clone(), comm_family(bg.pid), true);
         }
     }
 
-    let (pid, name, mb) = best?;
-    let before = marker_read();
-    let mut owned = freeze_family(pid);
-    owned.pids.retain(|p| !before.pids.contains(p));
-    owned.scopes.retain(|s| !before.scopes.contains(s));
-    if owned.pids.is_empty() && owned.scopes.is_empty() {
-        return None;
+    let Some(c) = best else { return Pick::Nothing };
+    // The focus may have moved onto the candidate meanwhile.
+    match focus_state() {
+        FocusState::Unknown => return Pick::Deferred,
+        FocusState::Window(f) if c.aff.contains(&f) => return Pick::Nothing,
+        _ => {}
     }
+    let (family, scopes, name) = (c.family, c.scopes, c.name.clone());
+    // freeze_members returns strictly what THIS call froze/stopped and marked
+    // under state_lock() (with its newly assigned pause generations), after
+    // final_veto already rejected anything still marked under the lock.
+    let owned = freeze_members(&mut LiveOps, &name, || {
+        if !anr::suppress_once() {
+            eprintln!("watch: could not switch the ANR dialog off before freezing {name}; the watchdog keeps retrying");
+        }
+        // The ANR IPC took time (the focus may have moved onto the app):
+        // re-run the whole veto on fresh facts before anything stops.
+        let facts = live_veto_facts();
+        if let Some(why) = final_veto(
+            &name,
+            &family,
+            &scopes,
+            &facts,
+            scope_safe_fresh,
+            scope_all_procs,
+            fresh_comm,
+            is_shell_process,
+            |p| proc_cgroup(p).map(|(cg, _)| cg),
+            scope_frozen,
+        ) {
+            eprintln!("watch: not auto-freezing {name} after all: {why}");
+            return None;
+        }
+        Some((family, scopes))
+    });
+    if owned.pids.is_empty() && owned.scopes.is_empty() {
+        // Nothing frozen: the dialog comes back unless a watchdog keeps it.
+        anr::restore_if_unwatched();
+        return Pick::Nothing;
+    }
+    let (name, mb) = (c.name, c.mb);
     // The user must KNOW an app was auto-paused, or it looks like a crash.
     let (title, body) = notify_autopause_text(&name, mb);
     // Both engines use the same bounded renderer and notification lifetime.
@@ -1887,7 +3476,7 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Option<AutoPause
         .args(["-I", "-S"]).arg(bin.join("pause-notification.py"))
         .args([&name, &cap_str(&title), &body])
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
-    Some(AutoPause { name, mb, owned, notification })
+    Pick::Paused(AutoPause { name, mb, owned, notification })
 }
 
 /// Localized auto-pause notification text (daemon has no i18n.json access).
@@ -2012,30 +3601,128 @@ fn sample_history(
     hist.write();
 }
 
-/// Undo everything this engine froze or limited: governor limits first
-/// (they skip scopes we froze), then every scope and pid in the marker.
+/// Thaw every marked scope and pid through `thaw_scope` / `cont_pid` (each
+/// true only when CONFIRMED thawed or gone). Returns what may leave the
+/// marker; anything else stays recorded for the next run.
+fn release_marked(
+    m: &Marker,
+    mut thaw_scope: impl FnMut(&str) -> bool,
+    mut cont_pid: impl FnMut(u64, u64) -> bool,
+) -> (Vec<String>, Vec<(u64, u64)>) {
+    let scopes = m.scopes.iter().filter(|cg| thaw_scope(cg)).cloned().collect();
+    let pids = m.pids.iter().filter(|(p, st)| cont_pid(*p, *st)).copied().collect();
+    (scopes, pids)
+}
+
+/// One pid: gone already, or SIGCONT delivered and no longer stopped.
+fn cont_pid_confirmed(pid: u64, st: u64) -> bool {
+    if pid_seen(pid, st) == Seen::Gone {
+        return true;
+    }
+    if !signal(pid, Some(st), sys::SIGCONT) {
+        return pid_seen(pid, st) == Seen::Gone;
+    }
+    for _ in 0..10 {
+        match pid_seen(pid, st) {
+            Seen::Gone | Seen::Running => return true,
+            _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    false
+}
+
+/// Undo everything this engine froze or limited: every marked scope and
+/// pid first (each dropped from frozen.json only once confirmed thawed or
+/// gone), then the governor's limits (a scope's own memory.high, restored
+/// by the thaw, may be the governor's value), and the ANR dialog only when
+/// nothing is left frozen.
 fn release_everything() {
+    // Thaw, memory.high restore, confirmation and the frozen.json update all
+    // under the state lock (no lock: nothing is thawed unlocked, everything
+    // stays recorded and the ANR dialog stays off).
+    let (scopes, pids, left, locked) = match state_lock() {
+        Some(_g) => match marker_load() {
+            Some(m) => {
+                let (scopes, pids) = release_marked(&m, |cg| thaw_scope_confirmed(cg, &m), cont_pid_confirmed);
+                // Re-read under the lock: entries another engine added before we
+                // took it must survive.
+                match marker_update(|mm| {
+                    mm.scopes.retain(|cg| !scopes.contains(cg));
+                    mm.pids.retain(|p| !pids.contains(p));
+                }) {
+                    Some(left) => (scopes, pids, left, true),
+                    None => (scopes, pids, m, false),
+                }
+            }
+            None => (Vec::new(), Vec::new(), Marker::default(), false),
+        },
+        None => (Vec::new(), Vec::new(), Marker::default(), false),
+    };
     let n = governor::release_all();
-    let m = marker_read();
-    for cg in &m.scopes {
-        set_memory_high(cg, "max");
-        cg_write(cg, "cgroup.freeze", "0");
+    // Restore ANR after thawing so no ping fires while scopes are still frozen.
+    let restored = locked && AnrRelease::decide(&left);
+    if restored {
+        anr::AnrGuard::new(anr::Live).restore_if(nothing_frozen);
     }
-    for (p, st) in &m.pids {
-        signal(*p, Some(*st), sys::SIGCONT);
-    }
-    marker_write(&Marker { pids: Vec::new(), scopes: Vec::new() });
     eprintln!(
-        "task-manager watch: released {n} limit(s), thawed {} scope(s) and {} process(es)",
-        m.scopes.len(),
-        m.pids.len()
+        "task-manager watch: released {n} limit(s), thawed {} scope(s) and {} process(es){}",
+        scopes.len(),
+        pids.len(),
+        if restored {
+            String::new()
+        } else {
+            format!(
+                "; kept {} scope(s) and {} process(es) that did not confirm (ANR dialog stays off)",
+                left.scopes.len(),
+                left.pids.len()
+            )
+        }
     );
+}
+
+struct AnrRelease;
+
+impl AnrRelease {
+    /// The ANR dialog comes back only when every marked entry is cleared.
+    fn decide(left: &Marker) -> bool {
+        left.scopes.is_empty() && left.pids.is_empty()
+    }
 }
 
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn stopping() -> bool {
     STOP.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// SIGTERM/SIGINT: just flag it (async-signal-safe); the loop releases
+/// everything and exits on its next step.
+extern "C" fn on_stop_signal(_sig: std::os::raw::c_int) {
+    STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// At most one emergency reclaim sweep at a time, off the watchdog loop: a
+/// slow kernel reclaim must never delay a freeze decision or a shutdown.
+static SWEEP_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn start_sweep(pct: f64) -> bool {
+    use std::sync::atomic::Ordering;
+    if SWEEP_RUNNING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let spawned = std::thread::Builder::new().name("tm-sweep".into()).spawn(move || {
+        let r = governor::reclaim_sweep(true);
+        eprintln!(
+            "watch: pressure critical ({pct:.1}% avail) — reclaim sweep freed {} MB (asked {} MB) from {} scope(s), {} -> {} MB available",
+            r.reclaimed_mb, r.requested_mb, r.scopes, r.avail_before_mb, r.avail_after_mb
+        );
+        SWEEP_RUNNING.store(false, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        SWEEP_RUNNING.store(false, Ordering::SeqCst);
+        return false;
+    }
+    true
 }
 
 /// Lifeline: the parent (the shell) holds our stdin open; EOF means it is
@@ -2086,6 +3773,11 @@ fn cmd_watch(lifeline: bool) {
     if lifeline {
         start_lifeline();
     }
+    for sig in [sys::SIGTERM, sys::SIGINT] {
+        if !sys::set_handler(sig, on_stop_signal) {
+            eprintln!("task-manager watch: cannot install the handler for signal {sig}");
+        }
+    }
     eprintln!(
         "task-manager watch: pid {} crit avail<{:.0}%, or avail<{:.0}% + psi_full>{:.0}, sustained 5s, recover>{:.0}%, max {} per episode",
         std::process::id(),
@@ -2109,6 +3801,10 @@ fn cmd_watch(lifeline: bool) {
     let mut recovery = Recovery::default();
     let mut no_candidates_since: Option<std::time::Instant> = None;
     let mut gov = governor::Governor::new();
+    let mut anr_guard = anr::AnrGuard::new(anr::Live);
+    let mut anr_policy = anr::AnrPolicy::default();
+    let mut reaper = anr::DialogReaper::default();
+    let mut last_sweep: Option<std::time::Instant> = None;
     let mut tick = 0u32;
     loop {
         if stopping() {
@@ -2117,6 +3813,7 @@ fn cmd_watch(lifeline: bool) {
         }
         let (total, avail, psi_some, psi_full, _, _) = mem_info();
         let (pct, mut crit) = pressure(total, avail, psi_some, psi_full);
+        let mem_crit = crit;
         // Governor every 2s: squeeze background work early so the freeze
         // below stays a last resort.
         if tick % 4 == 0 {
@@ -2145,6 +3842,46 @@ fn cmd_watch(lifeline: bool) {
             }
         }
         auto_paused.retain_mut(AutoPause::prune);
+        // Reclaim before freezing: 2 s into a memory emergency, push the
+        // cold pages of every unfocused app to zram. If that clears the
+        // pressure, nothing needs to be frozen at 5 s.
+        if mem_crit
+            && hits == 4
+            && last_sweep.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(15))
+            && start_sweep(pct)
+        {
+            last_sweep = Some(std::time::Instant::now());
+        }
+        // ANR dialog: off while pressure is high, the watchdog is tripped,
+        // anything is frozen, or within the grace period after; stale
+        // dialogs are dismissed meanwhile. While wanted off, the live option
+        // is verified every tick until it is off, then every 2 s (a config
+        // reload turns it back on).
+        let frozen_any = !auto_paused.is_empty() || !nothing_frozen();
+        let want_anr_off = anr_policy.want(anr::busy(gov.level(), crit, frozen_any), std::time::Instant::now());
+        if want_anr_off {
+            if !anr_guard.suppressed() || tick % 4 == 0 {
+                let was = anr_guard.suppressed();
+                let ok = anr_guard.suppress();
+                if ok && !was {
+                    eprintln!("watch: ANR dialog suppressed");
+                } else if !ok && (was || tick % 20 == 0) {
+                    eprintln!("watch: ANR dialog not verified off yet; retrying");
+                }
+            }
+        } else {
+            if tick % 4 == 0 {
+                anr_guard.resync();
+            }
+            if (anr_guard.suppressed() || (tick % 4 == 0 && anr_guard.has_saved()))
+                && anr_guard.restore_if(nothing_frozen)
+            {
+                eprintln!("watch: ANR dialog restored");
+            }
+        }
+        if anr_guard.suppressed() && tick % 4 == 0 {
+            reaper.sweep();
+        }
         let healthy = recovery_healthy(total, pct, psi_some, psi_full, cpu_now, cpu_max,
                                        crit_avail_pct(), recover_avail_pct());
         if recovery.ready(std::time::Instant::now(), healthy && !auto_paused.is_empty()) {
@@ -2169,7 +3906,7 @@ fn cmd_watch(lifeline: bool) {
                 .map(|(n, _)| n.clone())
                 .collect();
             match freeze_biggest(&skip) {
-                Some(paused) => {
+                Pick::Paused(paused) => {
                     eprintln!(
                         "watch: pressure critical ({pct:.1}% avail, psi_some {psi_some:.1}, psi_full {psi_full:.1}, cpu {cpu_now:.0}%/{cpu_max:.0}) — froze {} ({} MB)", paused.name, paused.mb
                     );
@@ -2181,7 +3918,13 @@ fn cmd_watch(lifeline: bool) {
                     nap(2000);
                     continue;
                 }
-                None => {
+                Pick::Deferred => {
+                    // Compositor IPC failed: the foreground app is unknown,
+                    // so nothing may be frozen. Re-evaluate in 5 s.
+                    eprintln!("watch: pressure critical but the focused window is unknown; deferring");
+                    hits = 0;
+                }
+                Pick::Nothing => {
                     // Log once, then stay out of this episode: the loop's
                     // guard blocks further freeze attempts until pressure
                     // clears (no_candidates_since resets on the else branch).
@@ -2202,26 +3945,36 @@ fn cmd_watch(lifeline: bool) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: task-manager <state [--brief]|freeze T|thaw T|focus T|kill T|freeze-pid T|thaw-pid T|kill-pid T|procs T|governor-explain|governor-release|pref K V|popup [0|1]|binds|veil-lock|shell-reset [force|list]|history|watch [--lifeline]|follow>  (T = PID or PID:START)"
+        "usage: task-manager <state [--brief]|freeze T|thaw T|focus T|kill T|freeze-pid T|thaw-pid T|kill-pid T|procs T|governor-explain|governor-release|reclaim|pref K V|popup [0|1]|binds|veil-lock|veil-sync [--force-z]|shell-reset [force|list]|history|watch [--lifeline]|follow>  (T = PID or PID:START)"
     );
     std::process::exit(1)
 }
 
+/// Socket2 events that can change a veil's geometry, workspace, visibility
+/// or stacking.
+const FOLLOW_EVENTS: &[&str] = &[
+    "activewindowv2>>",
+    "movewindowv2>>",
+    "closewindow>>",
+    "openwindow>>",
+    "workspace>>",
+    "workspacev2>>",
+    "focusedmon>>",
+    "focusedmonv2>>",
+    "changefloatingmode>>",
+    "fullscreen>>",
+    "activespecial>>",
+    "pin>>",
+];
+
 /// Stream compositor events (Hyprland socket2), one per line, so the QML
-/// veil layer can react INSTANTLY instead of polling: retop on focus,
-/// follow on workspace moves, cleanup on close. Only veil-relevant events
-/// are forwarded; lines are length-capped.
+/// veil layer can react INSTANTLY instead of polling (it runs veil-sync on
+/// each). Only veil-relevant events are forwarded; lines are length-capped.
 fn cmd_follow() {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
     hypr::events(|l| {
-        if l.starts_with("activewindowv2>>")
-            || l.starts_with("movewindowv2>>")
-            || l.starts_with("closewindow>>")
-            || l.starts_with("openwindow>>")
-            || l.starts_with("workspace>>")
-            || l.starts_with("changefloatingmode>>")
-        {
+        if FOLLOW_EVENTS.iter().any(|e| l.starts_with(e)) {
             // Consumer gone: stop.
             return writeln!(out, "{l}").is_ok() && out.flush().is_ok();
         }
@@ -2328,6 +4081,9 @@ fn main() {
             let n = governor::release_all();
             println!("released {n}");
         }
+        "reclaim" if args.len() == 2 => println!("{}", governor::reclaim_sweep(true).to_json()),
+        "veil-sync" if args.len() == 2 => veil::cmd_veil_sync(false),
+        "veil-sync" if args.len() == 3 && args[2] == "--force-z" => veil::cmd_veil_sync(true),
         "watch" => match args.get(2).map(String::as_str) {
             None => cmd_watch(false),
             Some("--lifeline") => cmd_watch(true),
@@ -2352,6 +4108,100 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{freeze_critical, parse_starttime, parse_target, pref_value, Target};
+    use super::{
+        affected_set, candidate_veto, classify_pid, final_veto, freeze_members, frozen_addrs_pure, high_plan,
+        high_restore_value, parse_focus, parse_monitors, parse_wins, protected_pure, prune_owned, reconcile_pure,
+        release_marked, squeeze_record, tree_procs, AnrRelease, FocusState, FreezeOps, HighPlan, Marker, Seen,
+        VetoFacts,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn reclaim_swappiness_and_fallback() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Only with free swap, a request, and kernel support; capped at 200.
+        assert_eq!(super::reclaim_swappiness(200, 4096, true), Some(200));
+        assert_eq!(super::reclaim_swappiness(250, 4096, true), Some(200));
+        assert_eq!(super::reclaim_swappiness(200, 64, true), None);
+        assert_eq!(super::reclaim_swappiness(0, 4096, true), None);
+        assert_eq!(super::reclaim_swappiness(200, 4096, false), None);
+        assert_eq!(super::reclaim_payload(268435456, Some(200)), "268435456 swappiness=200");
+        assert_eq!(super::reclaim_payload(1024, None), "1024");
+        // EINVAL: marked unsupported, retried plain at once.
+        let flag = AtomicBool::new(true);
+        let mut seen = Vec::new();
+        let ok = super::reclaim_with(
+            |v| {
+                seen.push(v.to_string());
+                if v.contains("swappiness") { Err(std::io::Error::from_raw_os_error(22)) } else { Ok(()) }
+            },
+            4096,
+            Some(180),
+            &flag,
+        );
+        assert!(ok);
+        assert_eq!(seen, vec!["4096 swappiness=180".to_string(), "4096".to_string()]);
+        assert!(!flag.load(Ordering::Relaxed));
+        // EAGAIN (partial reclaim) is normal: no retry, still supported.
+        let flag = AtomicBool::new(true);
+        let mut n = 0;
+        let ok = super::reclaim_with(
+            |_| {
+                n += 1;
+                Err(std::io::Error::from_raw_os_error(11))
+            },
+            4096,
+            Some(200),
+            &flag,
+        );
+        assert!(!ok);
+        assert_eq!(n, 1);
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn freezable_scopes() {
+        let root = super::user_root();
+        let s = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<String>>();
+        let app = format!("{root}/app.slice/app-com.google.Chrome-1.scope");
+        assert!(super::scope_safe_pure(&app, "app-com.google.Chrome-1.scope", &s(&["chrome"])));
+        let acp = format!("{root}/app.slice/t3code-acp-17.scope");
+        assert!(super::scope_safe_pure(&acp, "t3code-acp-17.scope", &s(&["claude", "node"])));
+        let svc = format!("{root}/app.slice/app-firefox@autostart.service");
+        assert!(super::scope_safe_pure(&svc, "app-firefox@autostart.service", &s(&["firefox"])));
+        // A terminal's scope (the shell and agent inside would stop too).
+        let term = format!("{root}/app.slice/app-xdg-terminal-exec-9.scope");
+        assert!(!super::scope_safe_pure(&term, "app-xdg-terminal-exec-9.scope", &s(&["ghostty", "nvim"])));
+        let dlg = format!("{root}/app.slice/app-hyprland-dialog-1.scope");
+        assert!(!super::scope_safe_pure(&dlg, "app-hyprland-dialog-1.scope", &s(&["hyprland-dialog"])));
+        let ses = format!("{root}/session.slice/app-x.scope");
+        assert!(!super::scope_safe_pure(&ses, "app-x.scope", &s(&["x"])));
+        let init = format!("{root}/init.scope");
+        assert!(!super::scope_safe_pure(&init, "init.scope", &s(&["systemd"])));
+        let us = format!("{root}/app.slice/omarchy-task-manager-1.scope");
+        assert!(!super::scope_safe_pure(&us, "omarchy-task-manager-1.scope", &s(&["x"])));
+        let slice = format!("{root}/app.slice");
+        assert!(!super::scope_safe_pure(&slice, "app.slice", &s(&["x"])));
+        assert!(!super::scope_safe_pure("/system.slice/x.scope", "x.scope", &s(&["x"])));
+        assert!(super::EXCLUDE_COMMS.contains(&"hyprland-dialog"));
+    }
+
+    #[test]
+    fn watchdog_threshold_follows_the_ram_profile() {
+        // Env wins, then the saved pref, then the RAM-adaptive default.
+        assert_eq!(super::crit_avail_from(Some(7.0), Some(80.0), 90), 7.0);
+        assert_eq!(super::crit_avail_from(None, Some(80.0), 90), 20.0);
+        assert_eq!(super::crit_avail_from(None, None, 90), 10.0);
+        assert_eq!(super::crit_avail_from(None, None, 94), 6.0);
+        assert_eq!(super::crit_avail_from(None, Some(100.0), 90), 1.0);
+    }
+
+    #[test]
+    fn follow_forwards_every_veil_event() {
+        for e in ["workspacev2>>", "focusedmonv2>>", "fullscreen>>", "activespecial>>", "pin>>", "activewindowv2>>"] {
+            assert!(super::FOLLOW_EVENTS.contains(&e), "{e}");
+        }
+    }
 
     #[test]
     fn recovery_waits_restarts_and_spaces_apps() {
@@ -2416,6 +4266,737 @@ mod tests {
         assert!(pref_value("px", "200").is_none());
         assert!(pref_value("ram", "100").is_none());
         assert!(pref_value("cpu", "0").is_some());
+        assert!(super::PREF_KEYS.contains(&("autoOpenOnPressure", "bool")));
+    }
+
+    #[test]
+    fn monitors_join_by_id_and_report_special_workspaces() {
+        let mons = parse_monitors(
+            &crate::json::from_str(
+                r#"[{"id":0,"name":"eDP-1","activeWorkspace":{"id":1},"specialWorkspace":{"id":0,"name":""}},
+                    {"id":3,"name":"HDMI-A-1","activeWorkspace":{"id":5},"specialWorkspace":{"id":-98,"name":"special:magic"}}]"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(mons.iter().map(|m| (m.id, m.special_ws)).collect::<Vec<_>>(), vec![(0, 0), (3, -98)]);
+        assert_eq!(mons[1].special_name, "special:magic");
+        let wins = parse_wins(
+            &crate::json::from_str(
+                r#"[{"pid":10,"address":"0xa","at":[0,0],"size":[1,1],"monitor":3,"fullscreen":1},
+                    {"pid":11,"address":"0xb","at":[0,0],"size":[1,1],"monitor":1,"fullscreen":2},
+                    {"pid":12,"address":"0xc","at":[0,0],"size":[1,1],"monitor":0}]"#,
+            )
+            .unwrap(),
+            &mons,
+        );
+        // Monitor 3 is the SECOND entry; there is no monitor with id 1.
+        assert_eq!(wins.iter().map(|w| w.monitor.as_str()).collect::<Vec<_>>(), vec!["HDMI-A-1", "", "eDP-1"]);
+        assert_eq!(wins.iter().map(|w| w.fullscreen).collect::<Vec<_>>(), vec![false, true, false]);
+    }
+
+    #[test]
+    fn focus_state_tells_empty_from_unknown() {
+        let v = |t: &str| crate::json::from_str(t).unwrap();
+        assert_eq!(parse_focus(Some(&v(r#"{"pid":42,"address":"0x1"}"#))), FocusState::Window(42));
+        assert_eq!(parse_focus(Some(&v("{}"))), FocusState::Empty);
+        assert_eq!(parse_focus(Some(&v(r#"{"pid":0}"#))), FocusState::Empty);
+        assert_eq!(parse_focus(Some(&v(r#"{"address":"","pid":0}"#))), FocusState::Empty);
+        assert_eq!(parse_focus(Some(&v("[]"))), FocusState::Unknown);
+        assert_eq!(parse_focus(None), FocusState::Unknown);
+        // A focused window exists (address) but its pid is missing or bad:
+        // never Empty, or the foreground app could be frozen.
+        assert_eq!(parse_focus(Some(&v(r#"{"address":"0x5"}"#))), FocusState::Unknown);
+        assert_eq!(parse_focus(Some(&v(r#"{"address":"0x5","pid":0}"#))), FocusState::Unknown);
+        assert_eq!(parse_focus(Some(&v(r#"{"address":"0x5","pid":-1}"#))), FocusState::Unknown);
+        assert_eq!(parse_focus(Some(&v(r#"{"address":"0x5","pid":"7"}"#))), FocusState::Unknown);
+        assert_eq!(parse_focus(Some(&v(r#"{"pid":-3}"#))), FocusState::Unknown);
+    }
+
+    #[test]
+    fn protected_targets_are_refused() {
+        let root = super::user_root();
+        let app = format!("{root}/app.slice/app-chrome-1.scope");
+        assert!(!protected_pure(500, true, "chrome", Some(&app)));
+        for c in ["hyprland-dialog", "Hyprland", "quickshell", "qs", "pipewire", "ghostty", "bash", "task-manager", "hyprlock"] {
+            assert!(protected_pure(500, true, c, Some(&app)), "{c}");
+        }
+        // `qs` (the shell started by its short name) is protected everywhere:
+        // never a freeze target, never inside a freezable scope.
+        assert!(super::EXCLUDE_COMMS.contains(&"qs") && crate::governor::PROTECT_COMMS.contains(&"qs"));
+        let s = |v: &[&str]| v.iter().map(|c| c.to_string()).collect::<Vec<String>>();
+        assert!(!super::scope_safe_pure(&app, "app-chrome-1.scope", &s(&["chrome", "qs"])));
+        assert!(super::is_shell_name("qs") && super::is_shell_name("quickshell") && !super::is_shell_name("qsx"));
+        assert!(protected_pure(1, true, "chrome", Some(&app)));
+        assert!(protected_pure(500, false, "chrome", Some(&app)), "not ours");
+        assert!(protected_pure(500, true, "chrome", None), "cgroup unknown");
+        assert!(protected_pure(500, true, "x", Some(&format!("{root}/session.slice/x.scope"))));
+        assert!(protected_pure(500, true, "x", Some(&format!("{root}/init.scope"))));
+        assert!(protected_pure(500, true, "x", Some(&format!("{root}/app.slice/omarchy-task-manager-1.scope"))));
+    }
+
+    fn comms<'a>(map: &'a [(u64, &'a str)]) -> impl Fn(u64) -> String + 'a {
+        move |p| map.iter().find(|(q, _)| *q == p).map(|(_, c)| c.to_string()).unwrap_or_else(|| "?".into())
+    }
+
+    fn facts(focus: FocusState, focus_cg: Option<&str>, windowed: &[u64]) -> VetoFacts {
+        VetoFacts {
+            focus,
+            focus_cg: focus_cg.map(str::to_string),
+            windowed: Some(windowed.iter().copied().collect()),
+            markers_ok: true,
+            marked_pids: Vec::new(),
+            marked_scopes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn auto_freeze_vetoes_the_whole_affected_set() {
+        let root = super::user_root();
+        let svc = format!("{root}/app.slice/app-editor@autostart.service");
+        let other = format!("{root}/app.slice/app-worker-2.scope");
+        let names = [(10, "worker"), (11, "worker"), (20, "editor"), (30, "chrome"), (40, "pipewire"), (50, "notqs")];
+        let veto = |aff: &super::Affected, focus: FocusState, focus_cg: Option<&str>| {
+            candidate_veto("worker", aff, comms(&names), |p| p == 50, |_| None, &facts(focus, focus_cg, &[20, 30]), |_| false)
+        };
+        // A shared .service holding the worker AND an editor window: never.
+        let aff = affected_set(&[10, 11], &[(svc.clone(), Some(vec![10, 20]))]);
+        assert_eq!(aff.pids, [10, 11, 20].into_iter().collect());
+        assert_eq!(veto(&aff, FocusState::Window(30), None), Some("shares a scope with another app's window"));
+        // Same, and the editor has the focus.
+        assert_eq!(veto(&aff, FocusState::Window(20), None), Some("holds the focused window"));
+        // Unreadable cgroup.procs: unsafe.
+        let aff = affected_set(&[10, 11], &[(svc.clone(), None)]);
+        assert!(!aff.complete);
+        assert_eq!(veto(&aff, FocusState::Empty, None), Some("scope membership unreadable"));
+        // Every scope of a multi-scope family is checked, not just the first.
+        let aff = affected_set(&[10, 11], &[(other.clone(), Some(vec![10])), (svc.clone(), Some(vec![11, 40]))]);
+        assert_eq!(veto(&aff, FocusState::Empty, None), Some("holds a protected process"));
+        // A shell process by executable (renamed comm) is protected too.
+        let aff = affected_set(&[10, 11], &[(svc.clone(), Some(vec![11, 50]))]);
+        assert_eq!(veto(&aff, FocusState::Empty, None), Some("holds a protected process"));
+        let aff = affected_set(&[10, 11], &[(other.clone(), Some(vec![10])), (svc.clone(), Some(vec![11]))]);
+        assert_eq!(veto(&aff, FocusState::Window(30), Some(&svc)), Some("holds the focused scope"));
+        // The focused window lives in a SUB-cgroup of a scope we would freeze.
+        assert_eq!(veto(&aff, FocusState::Window(30), Some(&format!("{svc}/sub"))), Some("holds the focused scope"));
+        assert_eq!(veto(&aff, FocusState::Window(30), Some(&format!("{svc}x"))), None);
+        assert_eq!(veto(&aff, FocusState::Window(30), None), None);
+        assert_eq!(veto(&aff, FocusState::Empty, None), None);
+        // IPC failure: nothing is frozen automatically.
+        assert_eq!(veto(&aff, FocusState::Unknown, None), Some("focus unknown"));
+        let mut f = facts(FocusState::Empty, None, &[]);
+        f.windowed = None;
+        assert_eq!(candidate_veto("worker", &aff, comms(&names), |_| false, |_| None, &f, |_| false), Some("windows unknown"));
+        // Anything already frozen or marked.
+        let mut f = facts(FocusState::Empty, None, &[20, 30]);
+        f.marked_pids = vec![11];
+        assert_eq!(candidate_veto("worker", &aff, comms(&names), |_| false, |_| None, &f, |_| false), Some("already frozen"));
+        let f = facts(FocusState::Empty, None, &[20, 30]);
+        assert_eq!(candidate_veto("worker", &aff, comms(&names), |_| false, |_| None, &f, |cg| cg == svc), Some("already frozen"));
+    }
+
+    #[test]
+    fn scope_membership_covers_every_sub_cgroup() {
+        let root = super::user_root();
+        let app = format!("{root}/app.slice/app-x-1.scope");
+        let sub = format!("{app}/helper");
+        let deep = format!("{sub}/deeper");
+        let kids = |cg: &str| -> Option<Vec<String>> {
+            Some(match cg {
+                c if c == app => vec!["helper".to_string()],
+                c if c == sub => vec!["deeper".to_string()],
+                _ => vec![],
+            })
+        };
+        let procs = |cg: &str| -> Option<Vec<u64>> {
+            Some(match cg {
+                c if c == app => vec![10, 11],
+                c if c == sub => vec![12],
+                c if c == deep => vec![40], // pipewire, two levels down
+                _ => vec![],
+            })
+        };
+        let all = tree_procs(&app, kids, procs).unwrap();
+        assert_eq!(all, vec![10, 11, 12, 40]);
+        // The protected child below the scope makes the whole scope unsafe.
+        let names = [(10, "x"), (11, "x"), (12, "x"), (40, "pipewire")];
+        let comms_of: Vec<String> = all.iter().map(|p| comms(&names)(*p)).collect();
+        assert!(!super::scope_safe_pure(&app, "app-x-1.scope", &comms_of));
+        // ANY unreadable membership (here the sub-cgroup) is None: unsafe.
+        let flaky = |cg: &str| -> Option<Vec<u64>> { if cg == sub { None } else { procs(cg) } };
+        assert_eq!(tree_procs(&app, kids, flaky), None);
+        let no_list = |cg: &str| -> Option<Vec<String>> { if cg == sub { None } else { kids(cg) } };
+        assert_eq!(tree_procs(&app, no_list, procs), None);
+        // Unbounded trees are refused.
+        let endless = |_: &str| -> Option<Vec<String>> { Some(vec!["a".to_string()]) };
+        assert_eq!(tree_procs(&app, endless, |_| Some(vec![])), None);
+        let f = facts(FocusState::Empty, None, &[]);
+        let aff = affected_set(&[10], &[(app.clone(), tree_procs(&app, kids, procs))]);
+        assert_eq!(candidate_veto("x", &aff, comms(&names), |_| false, |_| None, &f, |_| false), Some("holds a protected process"));
+    }
+
+    #[test]
+    fn final_veto_reruns_on_fresh_facts_after_the_anr_ipc() {
+        let root = super::user_root();
+        let app = format!("{root}/app.slice/app-x-1.scope");
+        let scopes = vec![(app.clone(), "app-x-1.scope".to_string())];
+        let names = [(10, "x"), (11, "x"), (30, "other")];
+        let members = |_: &str| Some(vec![10, 11]);
+        let run = |f: &VetoFacts, safe: bool| {
+            final_veto("x", &[10], &scopes, f, |_, _| safe, members, comms(&names), |_| false, |_| None, |_| false)
+        };
+        // Before the IPC the focus was elsewhere: fine.
+        assert_eq!(run(&facts(FocusState::Window(30), None, &[10, 30]), true), None);
+        // During the IPC the user focused the candidate: abort.
+        assert_eq!(run(&facts(FocusState::Window(11), None, &[10, 30]), true), Some("holds the focused window"));
+        assert_eq!(run(&facts(FocusState::Unknown, None, &[10, 30]), true), Some("focus unknown"));
+        // A protected process joined the scope meanwhile.
+        assert_eq!(run(&facts(FocusState::Empty, None, &[]), false), Some("scope no longer safe to freeze"));
+        // Membership now unreadable.
+        let f = facts(FocusState::Empty, None, &[]);
+        assert_eq!(
+            final_veto("x", &[10], &scopes, &f, |_, _| true, |_| None, comms(&names), |_| false, |_| None, |_| false),
+            Some("scope membership unreadable")
+        );
+        // Frozen by someone else meanwhile.
+        let mut f = facts(FocusState::Empty, None, &[]);
+        f.marked_scopes = vec![app.clone()];
+        assert_eq!(run(&f, true), Some("already frozen"));
+    }
+
+    #[derive(Default)]
+    struct FakeOps {
+        freeze_ok: BTreeMap<String, bool>,
+        members: BTreeMap<String, Vec<u64>>,
+        /// frozen.json cannot be written.
+        persist_fails: bool,
+        gen: u64,
+        log: Vec<String>,
+    }
+
+    impl FreezeOps for FakeOps {
+        fn set_frozen(&mut self, cg: &str, on: bool) -> bool {
+            self.log.push(format!("{} {cg}", if on { "freeze" } else { "thaw" }));
+            !on || *self.freeze_ok.get(cg).unwrap_or(&true)
+        }
+        fn mark_scope(&mut self, cg: &str) -> Option<u64> {
+            self.log.push(format!("mark {cg}"));
+            if self.persist_fails {
+                None
+            } else {
+                self.gen += 1;
+                Some(self.gen)
+            }
+        }
+        fn members(&mut self, cg: &str) -> Vec<u64> {
+            self.members.get(cg).cloned().unwrap_or_default()
+        }
+        fn stop(&mut self, pid: u64, _: &str) -> Option<u64> {
+            self.log.push(format!("stop {pid}"));
+            Some(pid * 10)
+        }
+        fn cont(&mut self, pid: u64, st: u64) -> bool {
+            self.log.push(format!("cont {pid}:{st}"));
+            true
+        }
+        fn mark_pid(&mut self, pid: u64, _: u64) -> Option<u64> {
+            self.log.push(format!("markpid {pid}"));
+            if self.persist_fails {
+                None
+            } else {
+                self.gen += 1;
+                Some(self.gen)
+            }
+        }
+        fn drain_and_squeeze(&mut self, cg: &str, _: std::time::Instant) {
+            self.log.push(format!("drain {cg}"));
+        }
+    }
+
+    #[test]
+    fn failed_freeze_neither_drains_nor_hides_members_from_sigstop() {
+        let root = super::user_root();
+        let (a, b) = (format!("{root}/app.slice/a.scope"), format!("{root}/app.slice/b.scope"));
+        let mut ops = FakeOps::default();
+        ops.freeze_ok.insert(b.clone(), false);
+        ops.members.insert(a.clone(), vec![1]);
+        ops.members.insert(b.clone(), vec![2]);
+        let m = freeze_members(&mut ops, "app", || {
+            Some((vec![1, 2, 3], vec![(a.clone(), "a.scope".into()), (b.clone(), "b.scope".into())]))
+        });
+        assert_eq!(m.scopes, vec![a.clone()]);
+        assert_eq!(m.pids, vec![(2, 20), (3, 30)], "b's member falls back to SIGSTOP");
+        assert_eq!(
+            ops.log,
+            vec![
+                format!("freeze {a}"),
+                format!("mark {a}"),
+                format!("freeze {b}"),
+                "stop 2".into(),
+                "markpid 2".into(),
+                "stop 3".into(),
+                "markpid 3".into(),
+                format!("drain {a}")
+            ]
+        );
+        // prepare() refusing (pid changed): nothing at all.
+        let mut ops = FakeOps::default();
+        let m = freeze_members(&mut ops, "app", || None);
+        assert_eq!((m, ops.log.len()), (Marker::default(), 0));
+    }
+
+    #[test]
+    fn unrecorded_freezes_and_stops_are_rolled_back() {
+        let root = super::user_root();
+        let a = format!("{root}/app.slice/a.scope");
+        let mut ops = FakeOps { persist_fails: true, ..Default::default() };
+        ops.members.insert(a.clone(), vec![1]);
+        let m = freeze_members(&mut ops, "app", || Some((vec![1, 2], vec![(a.clone(), "a.scope".into())])));
+        assert_eq!(m, Marker::default(), "nothing frozen without a record");
+        assert_eq!(
+            ops.log,
+            vec![
+                format!("freeze {a}"),
+                format!("mark {a}"),
+                format!("thaw {a}"),
+                "stop 1".into(),
+                "markpid 1".into(),
+                "cont 1:10".into(),
+                "stop 2".into(),
+                "markpid 2".into(),
+                "cont 2:20".into(),
+            ],
+            "the scope is thawed back and every stopped pid resumed; nothing is drained"
+        );
+    }
+
+    /// Hold state.lock of this test thread's private runtime dir from
+    /// another descriptor (exactly what another process would do).
+    fn hold_state_lock() -> std::os::fd::OwnedFd {
+        let d = crate::safefs::runtime().unwrap();
+        super::lock_wait(&d, "state.lock", std::time::Duration::from_secs(1)).unwrap()
+    }
+
+    #[test]
+    fn lock_contention_aborts_instead_of_running_unlocked() {
+        let held = hold_state_lock();
+        let t0 = std::time::Instant::now();
+        assert!(super::state_lock().is_none(), "no lock within LOCK_WAIT: None");
+        assert!(t0.elapsed() >= super::LOCK_WAIT);
+        let mut ran = false;
+        assert!(super::marker_update(|_| ran = true).is_none());
+        assert!(!ran, "the transition never runs unlocked");
+        assert!(!super::marker_add_pid(4242, 1));
+        // A freeze does nothing at all: prepare (ANR) never runs.
+        let mut ops = FakeOps::default();
+        let mut prepared = false;
+        let m = freeze_members(&mut ops, "app", || {
+            prepared = true;
+            Some((vec![1], vec![]))
+        });
+        assert!(!prepared && ops.log.is_empty() && m == Marker::default());
+        drop(held);
+        let g = super::state_lock();
+        assert!(g.is_some());
+        drop(g);
+        assert!(super::marker_add_pid(4242, 1));
+        assert_eq!(super::marker_read().pids, vec![(4242, 1)]);
+        assert!(super::marker_remove(4242));
+    }
+
+    #[test]
+    fn freeze_squeeze_keeps_and_restores_the_users_memory_high() {
+        let root = super::user_root();
+        let cg = format!("{root}/app.slice/a.scope");
+        let floor = 48 * 1024 * 1024;
+        let mut m = Marker { scopes: vec![cg.clone()], ..Default::default() };
+        // A finite user limit (1 GiB) is recorded before our write...
+        assert_eq!(squeeze_record(&mut m, &cg, Some("1073741824"), floor), Some(floor));
+        assert_eq!(m.high.get(&cg), Some(&("1073741824".to_string(), floor)));
+        // ...a second squeeze keeps the FIRST original...
+        assert_eq!(squeeze_record(&mut m, &cg, Some(&floor.to_string()), floor), Some(floor));
+        assert_eq!(m.high.get(&cg).unwrap().0, "1073741824");
+        // ...and the thaw writes it back while our value is still there.
+        let rec = m.high.get(&cg).cloned();
+        assert_eq!(high_restore_value(Some(&floor.to_string()), rec.as_ref(), false, floor).as_deref(), Some("1073741824"));
+        // Someone changed it since: theirs, untouched.
+        assert_eq!(high_restore_value(Some("2147483648"), rec.as_ref(), false, floor), None);
+        // Original unreadable, or already tighter, or scope not ours: no squeeze.
+        let mut m2 = Marker { scopes: vec![cg.clone()], ..Default::default() };
+        assert_eq!(squeeze_record(&mut m2, &cg, None, floor), None);
+        assert_eq!(squeeze_record(&mut m2, &cg, Some("1048576"), floor), None);
+        assert_eq!(squeeze_record(&mut Marker::default(), &cg, Some("max"), floor), None);
+        // "max" original; legacy v1 marker wrote a variable clamp(cur/4, 96M, 512M)
+        // without recording the original, so ambiguous v1 limits are preserved
+        // (never guessing "max" on a 48 MiB user limit or 256 MiB old squeeze).
+        assert_eq!(squeeze_record(&mut m2, &cg, Some("max"), floor), Some(floor));
+        assert_eq!(high_restore_value(Some(&floor.to_string()), None, true, floor), None);
+        assert_eq!(high_restore_value(Some(&(256 * 1024 * 1024u64).to_string()), None, true, floor), None);
+        // A v2 scope without a record was never touched: never "max".
+        assert_eq!(high_restore_value(Some(&floor.to_string()), None, false, floor), None);
+        assert_eq!(super::align_high(floor + 4096), floor);
+        // The record survives a marker round trip, and is dropped with its scope.
+        let back = super::marker_parse(&super::marker_json(&m));
+        assert_eq!(back, m);
+        let legacy = super::marker_parse(&crate::json::from_str(&format!(r#"{{"pids":[[5,6]],"scopes":["{cg}"]}}"#)).unwrap());
+        assert_eq!((legacy.pids.clone(), legacy.high.len(), legacy.legacy.clone()), (vec![(5, 6)], 0, vec![cg.clone()]));
+        // A v1 scope keeps its legacy status across a rewrite.
+        assert_eq!(super::marker_parse(&super::marker_json(&legacy)), legacy);
+        let orphan = format!(r#"{{"pids":[],"scopes":[],"high":{{"{cg}":{{"orig":"max","wrote":1}}}}}}"#);
+        assert!(super::marker_parse(&crate::json::from_str(&orphan).unwrap()).high.is_empty());
+        let bad = format!(r#"{{"scopes":["{cg}"],"high":{{"{cg}":{{"orig":"1;rm","wrote":1}}}}}}"#);
+        assert!(super::marker_parse(&crate::json::from_str(&bad).unwrap()).high.is_empty());
+    }
+
+    #[test]
+    fn memory_high_ownership_is_explicit() {
+        let root = super::user_root();
+        let cg = format!("{root}/app.slice/a.scope");
+        let floor = 48 * 1024 * 1024;
+        let fs = floor.to_string();
+        // The limit is already at (or below) the target: untouched, and NO
+        // ownership record, so the thaw never writes anything back.
+        for cur in [fs.as_str(), "1048576"] {
+            let mut m = Marker { scopes: vec![cg.clone()], ..Default::default() };
+            assert_eq!(squeeze_record(&mut m, &cg, Some(cur), floor), None, "{cur}");
+            assert!(m.high.is_empty());
+            assert_eq!(high_plan(Some(true), Some(cur), m.high.get(&cg), false, floor), HighPlan::Done);
+        }
+        // We lowered it: recorded (orig, wrote); the thaw restores orig while
+        // our value is still live, and leaves someone else's change alone.
+        let mut m = Marker { scopes: vec![cg.clone()], ..Default::default() };
+        assert_eq!(squeeze_record(&mut m, &cg, Some("max"), floor), Some(floor));
+        let rec = m.high.get(&cg).cloned();
+        assert_eq!(high_plan(Some(true), Some(&fs), rec.as_ref(), false, floor), HighPlan::Write("max".into()));
+        assert_eq!(high_plan(Some(true), Some("999"), rec.as_ref(), false, floor), HighPlan::Done);
+        // Gone, or unreadable.
+        assert_eq!(high_plan(Some(false), None, rec.as_ref(), false, floor), HighPlan::Done);
+        assert_eq!(high_plan(None, None, rec.as_ref(), false, floor), HighPlan::Fail);
+        assert_eq!(high_plan(Some(true), None, rec.as_ref(), false, floor), HighPlan::Fail);
+        // v2 file (has "high") without an entry: never touched, never "max".
+        let v2 = super::marker_parse(&crate::json::from_str(&format!(r#"{{"pids":[],"scopes":["{cg}"],"high":{{}}}}"#)).unwrap());
+        assert!(v2.legacy.is_empty() && v2.high.is_empty());
+        assert_eq!(high_plan(Some(true), Some(&fs), v2.high.get(&cg), v2.legacy.contains(&cg), floor), HighPlan::Done);
+        // Legacy v1 file (no "high" key): previous engine wrote clamp(cur/4, 96M, 512M),
+        // so both a 256 MiB old squeeze and a 48 MiB user limit are ambiguous and preserved.
+        let v1 = super::marker_parse(&crate::json::from_str(&format!(r#"{{"pids":[],"scopes":["{cg}"]}}"#)).unwrap());
+        let old_256 = (256 * 1024 * 1024u64).to_string();
+        assert_eq!(
+            high_plan(Some(true), Some(&fs), v1.high.get(&cg), v1.legacy.contains(&cg), floor),
+            HighPlan::AmbiguousLegacy(fs.clone())
+        );
+        assert_eq!(
+            high_plan(Some(true), Some(&old_256), v1.high.get(&cg), v1.legacy.contains(&cg), floor),
+            HighPlan::AmbiguousLegacy(old_256)
+        );
+        assert_eq!(high_plan(Some(true), Some("max"), None, true, floor), HighPlan::Done);
+    }
+
+    #[test]
+    fn unreadable_markers_capacity_recheck_and_resume_generation() {
+        let root = super::user_root();
+        let parent = format!("{root}/app.slice/app-parent.scope");
+        let child = format!("{parent}/sub.scope");
+        // H5/H8: corrupt/unreadable frozen.json aborts writes & reports NOT empty.
+        let rt = super::runtime().unwrap();
+        rt.write_atomic(super::MARKER, b"{not valid json").unwrap();
+        assert!(super::marker_load().is_none());
+        assert!(!super::nothing_frozen());
+        assert!(!super::marker_add_pid(999, 1));
+        assert!(rt.read_string(super::MARKER).unwrap().starts_with("{not valid"));
+        let _ = rt.remove(super::MARKER);
+        // H5: capacity enforced before accepting 4097th entry.
+        let mut full = Marker::default();
+        for i in 0..super::MARKER_CAP as u64 {
+            full.pids.push((10_000 + i, 1));
+            full.scopes.push(format!("{root}/app.slice/s-{i}.scope"));
+        }
+        assert!(super::marker_write(&full));
+        assert!(!super::marker_add_pid(99_999, 1));
+        assert!(!super::marker_add_scope(&format!("{root}/app.slice/s-extra.scope")));
+        let _ = rt.remove(super::MARKER);
+        // M9: SIGSTOP landing between stat1 (S) and status (State: T or stat2: T).
+        let stat = |st: char| format!("9 (a) {st} 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 1");
+        let status_t = "Name:\ta\nState:\tT (stopped)\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n";
+        let status_s = "Name:\ta\nState:\tS (sleeping)\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n";
+        assert_eq!(super::classify_pid_pair(Some(&stat('S')), false, Some(status_t), Some(&stat('S')), 777), Seen::Stopped);
+        assert_eq!(super::classify_pid_pair(Some(&stat('S')), false, Some(status_s), Some(&stat('T')), 777), Seen::Stopped);
+        assert_eq!(super::classify_pid_pair(Some(&stat('S')), false, Some(status_s), Some(&stat('S')), 777), Seen::Running);
+        // H8: resume_owned intersects with fresh marker and checks pause generation.
+        let mut owned = Marker {
+            scopes: vec![parent.clone()],
+            pids: vec![(55, 7)],
+            scope_gen: BTreeMap::from([(parent.clone(), 1)]),
+            pid_gen: BTreeMap::from([(55, 2)]),
+            ..Default::default()
+        };
+        let touched = std::cell::RefCell::new(Vec::new());
+        // Empty current marker: nothing touched!
+        let (sc, pd) = super::resume_owned(
+            &mut owned.clone(),
+            &Marker::default(),
+            |cg| { touched.borrow_mut().push(cg.to_string()); true },
+            |p, _| { touched.borrow_mut().push(p.to_string()); true },
+        );
+        assert!(sc.is_empty() && pd.is_empty() && touched.borrow().is_empty());
+        // Manual re-freeze bumped generation (1 -> 3): auto-resume leaves it alone!
+        let refrozen = Marker {
+            scopes: vec![parent.clone()],
+            pids: vec![(55, 7)],
+            scope_gen: BTreeMap::from([(parent.clone(), 3)]),
+            pid_gen: BTreeMap::from([(55, 2)]),
+            ..Default::default()
+        };
+        let (sc, pd) = super::resume_owned(&mut owned, &refrozen, |cg| { touched.borrow_mut().push(cg.to_string()); true }, |_, _| true);
+        assert!(sc.is_empty() && pd == vec![(55, 7)] && touched.borrow().is_empty());
+        // H2: ancestor/descendant scope overlap, SIGSTOP pid inside a marked scope's subgroup,
+        // and >1024 clients in all_client_pids_from.
+        let mut f = facts(FocusState::Empty, None, &[]);
+        f.marked_scopes = vec![child.clone()];
+        let aff = affected_set(&[10], &[(parent.clone(), Some(vec![10]))]);
+        assert_eq!(candidate_veto("x", &aff, comms(&[(10, "x")]), |_| false, |_| None, &f, |_| false), Some("already frozen"));
+        // Windowed PID selected for SIGSTOP (no candidate scope) living inside marked parent/worker.
+        let mut f_sub = facts(FocusState::Empty, None, &[10]);
+        f_sub.marked_scopes = vec![parent.clone()];
+        let aff_pid = affected_set(&[10], &[]);
+        assert_eq!(
+            candidate_veto("x", &aff_pid, comms(&[(10, "x")]), |_| false, |_| Some(child.clone()), &f_sub, |_| false),
+            Some("already frozen")
+        );
+        // H5/H8: structurally corrupt or referentially broken JSON objects must fail marker_parse_strict.
+        let dangling_scope = format!(
+            r#"{{"pids":[],"high":{{"{parent}":{{"orig":"max","wrote":1}}}},"scope_gen":{{"{parent}":1}}}}"#
+        );
+        let orphan_scope = format!(
+            r#"{{"pids":[],"scopes":[],"high":{{"{parent}":{{"orig":"max","wrote":1}}}},"scope_gen":{{"{parent}":1}}}}"#
+        );
+        for bad in [
+            r#"{"pids":{"bad":1},"scopes":{"bad":1}}"#,
+            r#"{"pids":["oops"],"scopes":[]}"#,
+            r#"{"pids":[],"scopes":[123]}"#,
+            r#"{"pids":[],"scopes":[],"high":[]}"#,
+            r#"{"pids":[]}"#,
+            r#"{"scopes":[]}"#,
+            dangling_scope.as_str(),
+            orphan_scope.as_str(),
+        ] {
+            let v = crate::json::from_str(bad).unwrap();
+            assert!(super::marker_parse_strict(&v).is_none(), "{bad}");
+        }
+        // H1: read_kernel_exact rejects files exceeding cap instead of silently truncating.
+        let tmp_dir = temp_runtime();
+        let over_path = format!("{tmp_dir}/cmdline");
+        std::fs::write(&over_path, vec![b'x'; 128]).unwrap();
+        assert!(crate::safefs::read_kernel_exact(&over_path, 128).is_some());
+        assert!(crate::safefs::read_kernel_exact(&over_path, 127).is_none());
+        let _ = std::fs::remove_file(&over_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+        // H5: oversized serialized marker (> READ_CAP) is rejected by marker_write.
+        let mut huge = Marker::default();
+        let pad = "a".repeat(380);
+        for i in 0..2600usize {
+            huge.scopes.push(format!("{root}/app.slice/s-{i:04}-{pad}.scope"));
+        }
+        assert!(super::marker_json(&huge).to_string().len() as u64 > crate::safefs::READ_CAP);
+        assert!(!super::marker_write(&huge));
+        // H7/M11: pid_fully_stopped_stat requires actual T/t state (not S with pending SIGSTOP).
+        let stat_s = "9 (a b) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 1";
+        let stat_t = "9 (a b) T 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 1";
+        assert!(!super::pid_fully_stopped_stat(Some(stat_s), 777));
+        assert!(super::pid_fully_stopped_stat(Some(stat_t), 777));
+        assert!(!super::pid_fully_stopped_stat(Some(stat_t), 778));
+        let mut many = Vec::new();
+        for i in 1..=1100u64 {
+            many.push(json!({"mapped": true, "pid": i}));
+        }
+        let pids = super::all_client_pids_from(&super::Value::Array(many)).unwrap();
+        assert_eq!(pids.len(), 1100);
+        assert!(pids.contains(&1100));
+        // M15: partial focus reply {"class":"app"} is Unknown, not Empty.
+        assert_eq!(super::parse_focus(Some(&json!({"class": "app"}))), FocusState::Unknown);
+        assert_eq!(super::parse_focus(Some(&json!({}))), FocusState::Empty);
+        assert_eq!(super::parse_focus(Some(&json!({"address": "", "pid": 0}))), FocusState::Empty);
+    }
+
+    #[test]
+    fn pending_sigstop_and_unreadable_pids_are_kept() {
+        let stat = |st: char| format!("9 (a b) {st} 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 1");
+        let status = |pnd: &str, shd: &str| format!("Name:\tx\nSigPnd:\t{pnd}\nShdPnd:\t{shd}\n");
+        let none = status("0000000000000000", "0000000000000000");
+        let stop_pnd = status("0000000000040000", "0000000000000000");
+        let stop_shd = status("0000000000000000", "0000000000040000");
+        assert_eq!(classify_pid(Some(&stat('S')), false, Some(&none), 777), Seen::Running);
+        // SIGSTOP sent but not acted on yet: about to stop, never pruned.
+        assert_eq!(classify_pid(Some(&stat('S')), false, Some(&stop_pnd), 777), Seen::Stopped);
+        assert_eq!(classify_pid(Some(&stat('R')), false, Some(&stop_shd), 777), Seen::Stopped);
+        assert_eq!(classify_pid(Some(&stat('T')), false, None, 777), Seen::Stopped);
+        assert_eq!(classify_pid(Some(&stat('t')), false, None, 777), Seen::Stopped);
+        // Other pending signals (SIGTERM = bit 14) are not a stop.
+        assert_eq!(classify_pid(Some(&stat('S')), false, Some(&status("0000000000004000", "0")), 777), Seen::Running);
+        // Unreadable stat or status (but the process exists): Unknown.
+        assert_eq!(classify_pid(None, false, None, 777), Seen::Unknown);
+        assert_eq!(classify_pid(Some(&stat('S')), false, None, 777), Seen::Unknown);
+        assert_eq!(classify_pid(None, true, None, 777), Seen::Gone);
+        assert_eq!(classify_pid(Some(&stat('S')), false, Some(&none), 778), Seen::Gone, "reused pid");
+        assert_eq!(classify_pid(Some(&stat('Z')), false, Some(&none), 777), Seen::Gone);
+        // Reconciliation keeps a pid whose SIGSTOP is still pending.
+        let m = Marker { pids: vec![(9, 777)], ..Default::default() };
+        let (next, _) = reconcile_pure(&m, |_| Seen::Stopped, |_, st| classify_pid(Some(&stat('S')), false, Some(&stop_pnd), st));
+        assert_eq!(next.pids, vec![(9, 777)]);
+    }
+
+    #[test]
+    fn auto_pause_prune_keeps_unknown_entries() {
+        let root = super::user_root();
+        let (a, b, c) = (
+            format!("{root}/app.slice/a.scope"),
+            format!("{root}/app.slice/b.scope"),
+            format!("{root}/app.slice/c.scope"),
+        );
+        let marker = Marker { pids: vec![(1, 1), (2, 2), (3, 3)], scopes: vec![a.clone(), b.clone(), c.clone()], ..Default::default() };
+        let mut owned = marker.clone();
+        let seen_scope = |cg: &str| if cg == a { Seen::Stopped } else if cg == b { Seen::Unknown } else { Seen::Running };
+        let seen_pid = |p: u64, _: u64| [Seen::Stopped, Seen::Unknown, Seen::Gone][p as usize - 1];
+        assert!(prune_owned(&mut owned, Some(&marker), seen_scope, seen_pid));
+        assert_eq!(owned.scopes, vec![a.clone(), b.clone()], "Active and Unknown stay");
+        assert_eq!(owned.pids, vec![(1, 1), (2, 2)]);
+        // frozen.json unreadable: nothing is forgotten.
+        let mut kept = marker.clone();
+        assert!(prune_owned(&mut kept, None, |_| Seen::Running, |_, _| Seen::Gone));
+        assert_eq!(kept, marker);
+        // Only Unknown left: still an active auto-pause (stays in the list).
+        let mut only = Marker { scopes: vec![b.clone()], ..Default::default() };
+        assert!(prune_owned(&mut only, Some(&marker), seen_scope, seen_pid));
+        // Entries that left frozen.json (thawed elsewhere) are Cleared.
+        let mut gone = Marker { scopes: vec![a.clone()], ..Default::default() };
+        assert!(!prune_owned(&mut gone, Some(&Marker::default()), seen_scope, seen_pid));
+    }
+
+    #[test]
+    fn veil_targets_must_be_live_frozen() {
+        let root = super::user_root();
+        let (a, b) = (format!("{root}/app.slice/a.scope"), format!("{root}/app.slice/b.scope"));
+        let m = Marker { pids: vec![(5, 50), (6, 60)], scopes: vec![a.clone(), b.clone()], ..Default::default() };
+        let wins: Vec<(u64, String)> =
+            vec![(5, "0x5".into()), (6, "0x6".into()), (7, "0x7".into()), (8, "0x8".into()), (9, "0x9".into())];
+        let cg_of = |p: u64| match p {
+            7 => Some(a.clone()),
+            8 => Some(format!("{b}/sub")),
+            9 => Some(format!("{a}x")),
+            _ => None,
+        };
+        // pid 6 was resumed externally; scope b was thawed externally.
+        let got = frozen_addrs_pure(&wins, &m, |p, _| p == 5, cg_of, |cg| cg == a);
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), vec!["0x5".to_string(), "0x7".to_string()]);
+        // Both live: the window in b's SUB-cgroup counts too.
+        let got = frozen_addrs_pure(&wins, &m, |_, _| true, cg_of, |_| true);
+        assert_eq!(got.len(), 4);
+        assert!(!got.contains("0x9"));
+    }
+
+    #[test]
+    fn thaw_of_a_vanished_scope_is_confirmed() {
+        let root = super::user_root();
+        let cg = format!("{root}/app.slice/never-existed-{:x}.scope", crate::sys::random_u64());
+        assert!(super::scope_is_thawed(&cg));
+        assert!(super::thaw_scope_confirmed(&cg, &Marker::default()));
+    }
+
+    #[test]
+    fn reconcile_prunes_vanished_and_resumed_entries() {
+        let root = super::user_root();
+        let (gone, thawed, frozen, flaky) = (
+            format!("{root}/app.slice/gone.scope"),
+            format!("{root}/app.slice/thawed.scope"),
+            format!("{root}/app.slice/frozen.scope"),
+            format!("{root}/app.slice/flaky.scope"),
+        );
+        let mut m = Marker {
+            pids: vec![(1, 1), (2, 2), (3, 3), (4, 4)],
+            scopes: vec![gone.clone(), thawed.clone(), frozen.clone(), flaky.clone()],
+            ..Default::default()
+        };
+        m.high.insert(thawed.clone(), ("max".into(), 1));
+        m.high.insert(frozen.clone(), ("max".into(), 1));
+        let (next, resumed) = reconcile_pure(
+            &m,
+            |cg| match cg {
+                c if c == gone => Seen::Gone,
+                c if c == thawed => Seen::Running,
+                c if c == frozen => Seen::Stopped,
+                _ => Seen::Unknown,
+            },
+            |p, _| [Seen::Gone, Seen::Running, Seen::Stopped, Seen::Unknown][p as usize - 1],
+        );
+        assert_eq!(next.scopes, vec![frozen.clone(), flaky.clone()]);
+        assert_eq!(next.pids, vec![(3, 3), (4, 4)]);
+        assert_eq!(next.high.keys().cloned().collect::<Vec<_>>(), vec![frozen]);
+        assert_eq!(resumed, vec![thawed]);
+        assert_eq!(super::parse_state_start("9 (a b) T 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 1"), Some(('T', Some(777))));
+    }
+
+    #[test]
+    fn shutdown_keeps_what_did_not_thaw_and_the_anr_dialog_off() {
+        let root = super::user_root();
+        let (ok, stuck) = (format!("{root}/app.slice/ok.scope"), format!("{root}/app.slice/stuck.scope"));
+        let m = Marker { pids: vec![(10, 1), (11, 1)], scopes: vec![ok.clone(), stuck.clone()], ..Default::default() };
+        let (scopes, pids) = release_marked(&m, |cg| cg == ok, |p, _| p == 10);
+        assert_eq!((scopes.clone(), pids.clone()), (vec![ok.clone()], vec![(10, 1)]));
+        let mut left = m.clone();
+        left.scopes.retain(|c| !scopes.contains(c));
+        left.pids.retain(|p| !pids.contains(p));
+        assert_eq!((left.scopes.clone(), left.pids.clone()), (vec![stuck], vec![(11, 1)]));
+        assert!(!AnrRelease::decide(&left), "ANR stays off while anything is still frozen");
+        let (s2, p2) = release_marked(&left, |_| true, |_, _| true);
+        left.scopes.retain(|c| !s2.contains(c));
+        left.pids.retain(|p| !p2.contains(p));
+        assert!(AnrRelease::decide(&left));
+    }
+
+    fn temp_runtime() -> String {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = std::env::temp_dir().join(format!("tm-lock-test-{:016x}", crate::sys::random_u64()));
+        std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        base.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn state_lock_serializes_transitions_across_holders() {
+        let base = temp_runtime();
+        let d = crate::safefs::private_dir(&base).unwrap();
+        // Contention: a second holder waits, then times out.
+        let held = super::lock_wait(&d, "state.lock", std::time::Duration::from_secs(1)).unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(super::lock_wait(&d, "state.lock", std::time::Duration::from_millis(150)).is_none());
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(150));
+        drop(held);
+        assert!(super::lock_wait(&d, "state.lock", std::time::Duration::from_millis(150)).is_some());
+        // Serialization: read-modify-write under the lock never loses an update.
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    let d = crate::safefs::private_dir(&base).unwrap();
+                    for _ in 0..10 {
+                        let _g = super::lock_wait(&d, "state.lock", std::time::Duration::from_secs(5)).unwrap();
+                        let n: u64 = d.read_string("counter").and_then(|t| t.parse().ok()).unwrap_or(0);
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        d.write_atomic("counter", (n + 1).to_string().as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(d.read_string("counter").as_deref(), Some("80"));
+        // Only the files this test created, then the two empty directories
+        // (never a recursive delete).
+        for name in ["counter", "state.lock"] {
+            let _ = d.remove(name);
+        }
+        drop(d);
+        let _ = std::fs::remove_dir(format!("{base}/omarchy-task-manager"));
+        let _ = std::fs::remove_dir(&base);
     }
 
     #[test]

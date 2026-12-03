@@ -58,7 +58,12 @@
     "remove": "Remove",
     "applyRule": "Apply rule",
     "sugSleeper": "%1 has %2 MB asleep in swap; closing it frees that memory",
-    "sugGovernor": "Holding back %1 background process(es) to keep the desktop smooth: %2"
+    "sugGovernor": "Holding back %1 background process(es) to keep the desktop smooth: %2",
+    "freeRam": "Free RAM",
+    "freeRamDone": "−%1 MB",
+    "freeRamNone": "Nothing to free",
+    "freeRamError": "Reclaim failed",
+    "prefsAutoOpen": "Open this card automatically under critical memory pressure"
   },
   "es": {
     "title": "Administrador de tareas",
@@ -119,7 +124,12 @@
     "remove": "Quitar",
     "applyRule": "Aplicar regla",
     "sugSleeper": "%1 lleva %2 MB dormido en swap; cerrarlo libera esa memoria",
-    "sugGovernor": "Conteniendo %1 proceso(s) en segundo plano para que el escritorio siga fluido: %2"
+    "sugGovernor": "Conteniendo %1 proceso(s) en segundo plano para que el escritorio siga fluido: %2",
+    "freeRam": "Liberar RAM",
+    "freeRamDone": "−%1 MB",
+    "freeRamNone": "Nada que liberar",
+    "freeRamError": "Error al liberar",
+    "prefsAutoOpen": "Abrir esta tarjeta automáticamente con presión de memoria crítica"
   },
   "pt": {
     "title": "Gerenciador de tarefas",
@@ -180,7 +190,12 @@
     "remove": "Remover",
     "applyRule": "Aplicar regra",
     "sugSleeper": "%1 tem %2 MB parados no swap; fechá-lo libera essa memória",
-    "sugGovernor": "Contendo %1 processo(s) em segundo plano para manter a área de trabalho fluida: %2"
+    "sugGovernor": "Contendo %1 processo(s) em segundo plano para manter a área de trabalho fluida: %2",
+    "freeRam": "Liberar RAM",
+    "freeRamDone": "−%1 MB",
+    "freeRamNone": "Nada para liberar",
+    "freeRamError": "Falha ao liberar",
+    "prefsAutoOpen": "Abrir este cartão automaticamente sob pressão de memória crítica"
   },
   "fr": {
     "title": "Gestionnaire des tâches",
@@ -241,7 +256,12 @@
     "remove": "Retirer",
     "applyRule": "Appliquer la règle",
     "sugSleeper": "%1 dort avec %2 Mo dans le swap ; le fermer libère cette mémoire",
-    "sugGovernor": "Limitation de %1 processus en arrière-plan pour garder le bureau fluide : %2"
+    "sugGovernor": "Limitation de %1 processus en arrière-plan pour garder le bureau fluide : %2",
+    "freeRam": "Libérer la RAM",
+    "freeRamDone": "−%1 Mo",
+    "freeRamNone": "Rien à libérer",
+    "freeRamError": "Échec de libération",
+    "prefsAutoOpen": "Ouvrir cette carte automatiquement en cas de pression mémoire critique"
   },
   "de": {
     "title": "Task-Manager",
@@ -302,6 +322,11 @@
     "remove": "Entfernen",
     "applyRule": "Regel anwenden",
     "sugSleeper": "%1 hat %2 MB schlafend im Swap; Schließen gibt diesen Speicher frei",
-    "sugGovernor": "%1 Hintergrundprozess(e) werden gebremst, damit der Desktop flüssig bleibt: %2"
+    "sugGovernor": "%1 Hintergrundprozess(e) werden gebremst, damit der Desktop flüssig bleibt: %2",
+    "freeRam": "RAM freigeben",
+    "freeRamDone": "−%1 MB",
+    "freeRamNone": "Nichts freizugeben",
+    "freeRamError": "Freigabe fehlgeschlagen",
+    "prefsAutoOpen": "Diese Karte bei kritischem Speicherdruck automatisch öffnen"
   }
 }

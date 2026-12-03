@@ -17,6 +17,7 @@ extern "C" {
     fn syscall(n: c_long, ...) -> c_long;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn getrandom(buf: *mut c_void, len: usize, flags: c_uint) -> isize;
+    fn signal(sig: c_int, handler: usize) -> usize;
 }
 
 #[repr(C)]
@@ -53,6 +54,7 @@ const EEXIST: i32 = 17;
 const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
 const SYS_PIDFD_OPEN: c_long = 434;
 
+pub const SIGINT: i32 = 2;
 pub const SIGKILL: i32 = 9;
 pub const SIGTERM: i32 = 15;
 pub const SIGCONT: i32 = 18;
@@ -103,6 +105,13 @@ pub fn try_lock(fd: &OwnedFd) -> io::Result<bool> {
         Err(e) if e.raw_os_error() == Some(EWOULDBLOCK) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Install `handler` for `sig` (glibc signal(): BSD semantics, SA_RESTART).
+/// The handler must be async-signal-safe (an atomic store, nothing more).
+pub fn set_handler(sig: i32, handler: extern "C" fn(c_int)) -> bool {
+    const SIG_ERR: usize = usize::MAX;
+    unsafe { signal(sig as c_int, handler as usize) != SIG_ERR }
 }
 
 pub fn uid() -> u32 {

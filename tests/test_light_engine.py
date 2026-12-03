@@ -2,6 +2,7 @@
 Run: python3 -I tests/test_light_engine.py"""
 import importlib.util
 import os
+import tempfile
 import unittest
 from unittest.mock import patch
 from contextlib import ExitStack
@@ -12,6 +13,33 @@ _path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "t
 _spec = importlib.util.spec_from_file_location("tm_light", _path)
 tm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tm)
+
+
+# Never the user's real runtime dir: every test runs against a private
+# temporary one (frozen.json, anr.json, state.lock, ...).
+_RT = tempfile.mkdtemp(prefix="tm-test-rt-")
+tm._dirs["rt"] = tm._open_child(tm._open_base(_RT, True))
+# ...nor the real state dir (governor.json, prefs.json): the same private dir.
+tm._dirs["st"] = tm._dirs["rt"]
+
+
+def tearDownModule():
+    """Remove only the regular files this module created (no recursion, no
+    symlink following), then the two empty directories."""
+    tm._dirs.pop("st", None)
+    d = tm._dirs.pop("rt", None)
+    if d is not None:
+        for name in os.listdir(d.fd):
+            try:
+                os.unlink(name, dir_fd=d.fd)
+            except OSError:
+                pass
+        os.close(d.fd)
+    for p in (os.path.join(_RT, tm.DIR_NAME), _RT):
+        try:
+            os.rmdir(p)
+        except OSError:
+            pass
 
 
 class LightEngine(unittest.TestCase):
@@ -41,11 +69,23 @@ class LightEngine(unittest.TestCase):
             return (16000, 500 if critical else 8000, 0, 0, 0, 0)
 
         with ExitStack() as stack:
+            guard = unittest.mock.Mock()
+            guard.suppressed.return_value = False
+            sweeps = []
             for name, value in {"runtime": unittest.mock.Mock(), "Governor": unittest.mock.Mock(),
                                 "crit_avail_pct": lambda: 6.0, "crit_cpu_pct": lambda: 0.0,
                                 "mem_info": mem, "freeze_biggest": freeze,
                                 "sample_history": unittest.mock.Mock(),
-                                "release_everything": unittest.mock.Mock()}.items():
+                                "release_everything": unittest.mock.Mock(),
+                                "AnrGuard": lambda _: guard, "LiveAnr": unittest.mock.Mock(),
+                                "DialogReaper": unittest.mock.Mock(),
+                                "nothing_frozen": lambda: True,
+                                "reclaim_sweep": lambda aggressive: sweeps.append(clock[0]) or
+                                {"requested_mb": 0, "reclaimed_mb": 0, "avail_before_mb": 1,
+                                 "avail_after_mb": 1, "scopes": 0},
+                                # The sweep worker runs inline here.
+                                "run_background": lambda fn: fn(),
+                                }.items():
                 stack.enter_context(patch.object(tm, name, value))
             stack.enter_context(patch.dict(os.environ, {}, clear=True))
             stack.enter_context(patch.object(tm.signal, "signal", side_effect=lambda _, fn: handler.append(fn)))
@@ -55,6 +95,13 @@ class LightEngine(unittest.TestCase):
             tm.cmd_watch(False)
         self.assertEqual(len(freezes), 2)
         self.assertEqual(len(resumes), 2)
+        # Reclaim-before-freeze: one sweep 2 s into each episode, before the
+        # freeze at 5 s.
+        self.assertEqual(len(sweeps), 2)
+        self.assertLess(sweeps[0], freezes[0])
+        self.assertLess(sweeps[1], freezes[1])
+        # The ANR dialog was switched off while apps were frozen.
+        self.assertTrue(guard.suppress.called)
         self.assertGreaterEqual(resumes[0], 16)
         self.assertGreaterEqual(resumes[1], 38)
         self.assertLess(resumes[0], freezes[1])
@@ -74,16 +121,22 @@ class LightEngine(unittest.TestCase):
             self.assertTrue(tm.signal_pid(child.pid, st, tm.signal.SIGSTOP))
             wait_stopped(True)
             with patch.object(tm, "marker_remove"):
-                wrong = tm.AutoPause("child", 0, ([], []), ([(child.pid, st + 1)], []))
-                self.assertFalse(wrong.resume())
+                # A recorded start time that is not this process: that process
+                # is gone (cleared), and the live one is never signalled.
+                tm.marker_store(tm.marker_parse({}))
+                self.assertTrue(tm.marker_add_pid(child.pid, st + 1))
+                wrong = tm.AutoPause("child", 0, ([], []), ([(child.pid, st + 1)], []), tm.marker_load_opt())
+                self.assertTrue(wrong.resume())
                 self.assertTrue(tm.pid_stopped(child.pid))
-                correct = tm.AutoPause("child", 0, ([], []), ([(child.pid, st)], []))
+                self.assertTrue(tm.marker_add_pid(child.pid, st))
+                correct = tm.AutoPause("child", 0, ([], []), ([(child.pid, st)], []), tm.marker_load_opt())
                 self.assertTrue(correct.resume())
                 wait_stopped(False)
                 # The same process can be stopped and recovered a second time.
                 self.assertTrue(tm.signal_pid(child.pid, st, tm.signal.SIGSTOP))
                 wait_stopped(True)
-                again = tm.AutoPause("child", 0, ([], []), ([(child.pid, st)], []))
+                self.assertTrue(tm.marker_add_pid(child.pid, st))
+                again = tm.AutoPause("child", 0, ([], []), ([(child.pid, st)], []), tm.marker_load_opt())
                 self.assertTrue(again.resume())
                 wait_stopped(False)
         finally:
@@ -117,35 +170,59 @@ class LightEngine(unittest.TestCase):
         before = ([(10, 1)], ["manual"])
         after = ([(10, 1), (20, 2)], ["manual", "auto"])
         p = tm.AutoPause("browser", 100, before, after)
+        rec = ("1073741824", 48 * tm.MIB)
+        files = {"memory.high": str(48 * tm.MIB), "cgroup.freeze": "0", "cgroup.events": "populated 1\nfrozen 0"}
+        dropped = []
+
+        def update(fn):
+            m = {"pids": [(10, 1), (20, 2)], "scopes": ["manual", "auto"], "high": {}, "legacy": []}
+            fn(m)
+            dropped.append(m)
+            return m
         with patch.object(tm, "cg_write", return_value=True) as cg, \
-                patch.object(tm, "signal_pid", return_value=True) as sig, \
-                patch.object(tm, "marker_remove") as rm, \
-                patch.object(tm, "marker_remove_scope") as rms:
+                patch.object(tm, "marker_load_opt", return_value={"pids": [(10, 1), (20, 2)], "scopes": ["manual", "auto"],
+                                                                   "high": {"auto": rec}, "legacy": []}), \
+                patch.object(tm, "cg_exists", return_value=True), \
+                patch.object(tm, "read_trim", side_effect=lambda path, *a: files.get(path.rsplit("/", 1)[-1])), \
+                patch.object(tm, "cont_pid_confirmed", return_value=True) as cont, \
+                patch.object(tm, "marker_update", side_effect=update):
             self.assertTrue(p.resume())
-            self.assertEqual(cg.call_args_list, [unittest.mock.call("auto", "memory.high", "max"),
+            # The user's own memory.high comes back, not a blanket "max".
+            self.assertEqual(cg.call_args_list, [unittest.mock.call("auto", "memory.high", "1073741824"),
                                                unittest.mock.call("auto", "cgroup.freeze", "0")])
-            sig.assert_called_once_with(20, 2, tm.signal.SIGCONT)
-            rm.assert_called_once_with(20)
-            rms.assert_called_once_with("auto")
+            cont.assert_called_once_with(20, 2)
+            # Only the auto-pause's own entries leave frozen.json.
+            self.assertEqual((dropped[0]["pids"], dropped[0]["scopes"]), ([(10, 1)], ["manual"]))
 
     def test_auto_pause_drops_manual_thaw_and_reused_pid(self):
         p = tm.AutoPause("browser", 100, ([], []), ([(20, 2)], ["auto"]))
-        with patch.object(tm, "marker_read", return_value=([(20, 2)], [])), \
-                patch.object(tm, "start_time", return_value=3), \
+        with patch.object(tm, "reconcile_markers") as rec, \
+                patch.object(tm, "marker_load_opt", return_value={"pids": [(20, 2)], "scopes": [], "high": {},
+                                                                   "legacy": []}), \
+                patch.object(tm, "pid_seen", return_value=tm.SEEN_GONE), \
                 patch.object(tm, "signal_pid") as sig:
             self.assertFalse(p.prune())
+            rec.assert_called_once_with()       # stale entries leave frozen.json first
             self.assertTrue(p.resume())
             sig.assert_not_called()
 
     def test_auto_pause_retries_failed_thaw_without_signalling_reuse(self):
         p = tm.AutoPause("browser", 100, ([], []), ([(20, 2)], ["auto"]))
+        floor = tm.MemProfile.current().freeze_floor_bytes()
+        legacy = tm.marker_parse({"pids": [[20, 2]], "scopes": ["auto"]})
+        legacy["scopes"], legacy["legacy"] = ["auto"], ["auto"]     # cg_path_ok drops "auto"
         with patch.object(tm, "cg_write", return_value=False) as cg, \
+                patch.object(tm, "marker_load_opt", return_value=legacy), \
+                patch.object(tm, "cg_exists", return_value=True), \
+                patch.object(tm, "read_trim", return_value=str(tm.align_high(floor))), \
                 patch.object(tm, "signal_pid", return_value=False), \
-                patch.object(tm, "marker_remove") as rm:
+                patch.object(tm, "marker_update") as upd:
             self.assertFalse(p.resume())
-            cg.assert_called_once_with("auto", "memory.high", "max")
-            rm.assert_not_called()
+            # Ambiguous legacy v1 memory.high is preserved, and thaw is attempted on cgroup.freeze.
+            self.assertEqual(cg.call_args_list, [unittest.mock.call("auto", "cgroup.freeze", "0")])
             self.assertEqual(p.pids, [(20, 2)])
+            self.assertEqual(p.scopes, ["auto"])
+            upd.assert_not_called()
 
     def test_targets(self):
         self.assertEqual(tm.parse_target("1234"), (1234, None))
@@ -198,37 +275,30 @@ class LightEngine(unittest.TestCase):
 
     # Governor: mirrors the tests in bin/task-manager-rs/src/governor.rs.
     def test_gov_level_hysteresis(self):
-        L = tm.gov_level
+        p = tm.MemProfile.for_total_mb(16 * 1024)
+        L = lambda a, s, prev: tm.gov_level(p, a, s, prev)
         self.assertEqual(L(40.0, 0.0, "calm"), "calm")
         self.assertEqual(L(24.0, 0.0, "calm"), "elevated")
         self.assertEqual(L(30.0, 25.0, "calm"), "elevated")
         self.assertEqual(L(50.0, 80.0, "calm"), "calm")
         self.assertEqual(L(27.0, 0.0, "elevated"), "elevated")
         self.assertEqual(L(31.0, 0.0, "elevated"), "calm")
-        self.assertEqual(L(11.0, 0.0, "elevated"), "critical")
-        self.assertEqual(L(13.0, 0.0, "critical"), "critical")
-        self.assertEqual(L(16.0, 0.0, "critical"), "elevated")
-
-    def test_gov_classification(self):
-        C = tm.gov_classify
-        ses = "/user.slice/user-1001.slice/user@1001.service/session.slice/wayland-wm@hyprland.desktop.service"
-        self.assertEqual(C(ses, [], True, True), "protected")
-        self.assertEqual(C("/u/app.slice/hermes-gateway.service", ["hermes"], False, False), "protected")
-        chrome = "/u/app.slice/app-com.google.Chrome-1.scope"
-        self.assertEqual(C(chrome, [], True, True), "foreground")
-        self.assertEqual(C(chrome, [], False, True), "interactive")
-        agent = "/u/app.slice/app-t3code.slice/app-t3code-agents.slice/t3code-claude-1.scope"
-        self.assertEqual(C(agent, [], False, False), "batch")
-        self.assertEqual(C("/u/app.slice/t3code.service", [], False, False), "service")
-        self.assertEqual(C("/u/app.slice/omarchy-task-manager.service", [], False, False), "protected")
+        self.assertEqual(L(13.0, 0.0, "elevated"), "critical")
+        self.assertEqual(L(17.0, 0.0, "critical"), "critical")
+        self.assertEqual(L(19.0, 0.0, "critical"), "elevated")
+        big = tm.MemProfile.for_total_mb(64 * 1024)
+        self.assertEqual(tm.gov_level(big, 20.0, 0.0, "calm"), "calm")
+        self.assertEqual(tm.gov_level(big, 7.0, 0.0, "calm"), "critical")
 
     def test_gov_squeeze(self):
-        N, M, g = tm.gov_next_high, tm.MIB, 1024 * tm.MIB
+        p = tm.MemProfile.for_total_mb(16 * 1024)
+        N = lambda *a: tm.gov_next_high(*a, p)
+        M, g = tm.MIB, 1024 * tm.MIB
         a = N(4 * g, None, "elevated", True, 0.0, 0)
         self.assertEqual(a[0], "set")
         self.assertTrue(3 * g < a[1] < 4 * g)
         self.assertLess(N(4 * g, None, "critical", True, 0.0, 0)[1], a[1])
-        self.assertEqual(N(300 * M, tm.GOV_FLOOR, "critical", True, 0.0, 0), ("keep",))
+        self.assertEqual(N(250 * M, p.floor_bytes(), "critical", True, 0.0, 0), ("keep",))
         self.assertEqual(N(100 * M, None, "critical", True, 0.0, 0), ("keep",))
         self.assertEqual(N(g // 2, 2 * g, "critical", True, 0.0, 0), ("keep",))
         b = N(2 * g, 2 * g, "elevated", True, 0.0, 0)
@@ -241,11 +311,18 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(N(g, g, "calm", False, 0.0, 0), ("set", g + g // 4))
         self.assertEqual(N(g, g + 400 * M, "calm", False, 0.0, 0), ("release",))
         self.assertEqual(N(g, None, "calm", False, 0.0, 0), ("keep",))
+        p8 = tm.MemProfile.for_total_mb(8192)
+        v = tm.gov_next_high(200 * M, 200 * M, "critical", True, 0.0, 0, p8)
+        self.assertTrue(v[0] == "set" and p8.floor_bytes() <= v[1] < 200 * M)
 
     def test_gov_reclaim_chunks(self):
-        R, M = tm.gov_reclaim_chunk, tm.MIB
+        p = tm.MemProfile.for_total_mb(16 * 1024)
+        R, M = (lambda cur, psi, left, lvl="elevated", gentle=False:
+                tm.gov_reclaim_chunk(cur, psi, left, lvl, gentle, p)), tm.MIB
         self.assertEqual(R(100 * M, 0.0, 1024 * M), 0)
-        self.assertEqual(R(2048 * M, 0.0, 1024 * M), tm.RECLAIM_CHUNK_MAX)
+        self.assertEqual(R(2048 * M, 0.0, 1024 * M), tm.RECLAIM_CHUNK_ELEVATED)
+        self.assertEqual(R(4096 * M, 0.0, 1024 * M, "critical"), tm.RECLAIM_CHUNK_CRITICAL)
+        self.assertEqual(R(4096 * M, 0.0, 1024 * M, "critical", True), tm.RECLAIM_CHUNK_CRITICAL // 2)
         self.assertEqual(R(400 * M, 0.0, 1024 * M), 20 * M)
         self.assertEqual(R(2048 * M, 0.0, 10 * M), 10 * M)
         self.assertEqual(R(2048 * M, 30.0, 1024 * M), 0)

@@ -31,8 +31,16 @@ they come back like nothing happened.
 - **Unstick the shell.** The reset button runs `omarchy-restart-shell`.
   Hold `SUPER` (or press it just before clicking) and it turns into a red
   bolt: the forced reset, for a shell too wedged to answer its own restart.
-- **No fake "not responding" dialogs.** Hyprland's ANR popup is silenced
-  exactly while a pause is ours, and restored the moment nothing is frozen.
+- **No fake "not responding" dialogs.** The engine turns Hyprland's ANR
+  popup off at runtime *before* it pauses anything (never in your config
+  files), keeps it off while memory is under pressure or anything is
+  paused, and restores your original setting 30 s after things calm down.
+  Any `hyprland-dialog` that still appears meanwhile is dismissed.
+- **Free RAM on demand.** The card's **Free RAM** chip runs one bounded
+  sweep (`task-manager reclaim`) that pushes idle memory of background and
+  unfocused apps to zram/swap, never touching the focused one, and shows
+  how much it freed. Thresholds, budgets and the default auto-pause level
+  scale with the machine's RAM (8, 16, 32, 64 GB and up).
 - **Real numbers, live.** Bar pill (icon / numbers / numbers + graphs),
   per-row CPU sparklines on a fixed 0–100% scale whose bars take the CPU
   column's colours (so a past spike still shows), full CPU/RAM history with
@@ -195,9 +203,28 @@ does, using cgroup v2 knobs on the user's own delegated subtree (no root):
 
 | Level | When | What |
 |---|---|---|
-| calm | ≥ 30% RAM available | limits loosen gradually, then are removed |
-| elevated | < 25% available (or stalls with < 33%) | windowless scopes (agents, builds, test runners) get a `memory.high` a few % below their size each tick, so they reclaim their own pages and slow down instead of evicting your apps; windowed apps unfocused for 2+ min hand cold pages to zram in small `memory.reclaim` chunks |
-| critical | < 12% available | the same, harder; windowless services are limited too |
+| calm | above the profile's elevated threshold | limits loosen gradually, then are removed |
+| elevated | below the profile's elevated threshold (or stalling) | windowless scopes (agents, builds, test runners) get a `memory.high` a few % below their size each tick, so they reclaim their own pages and slow down instead of evicting your apps; windowed apps left unfocused past the profile's idle time hand cold pages to zram in small `memory.reclaim` chunks |
+| critical | below the profile's critical threshold | the same, harder; windowless services are limited too |
+
+The thresholds scale with installed RAM. A small machine needs more headroom
+than a large one, so each size gets its own profile (the RAM percentages are
+*available* memory):
+
+| RAM | Default max RAM (watchdog) | Elevated below | Critical below | Idle before reclaim (elevated / critical) | Reclaim budget per tick (elevated / critical) | Freeze floor | Emergency sweep budget |
+|---|---|---|---|---|---|---|---|
+| ≤ 8 GB | 88% | 28% | 16% | 45 s / 15 s | 256 / 512 MB | 32 MB | ¼ of RAM, at least 512 MB |
+| 9–20 GB | 90% | 25% | 14% | 60 s / 20 s | 384 / 768 MB | 48 MB | ¼ of RAM, at least 1 GB |
+| 21–40 GB | 92% | 20% | 11% | 90 s / 30 s | 512 / 1024 MB | 64 MB | ¼ of RAM, at least 2 GB |
+| > 40 GB | 94% | 15% | 8% | 120 s / 45 s | 768 / 1536 MB | 96 MB | ¼ of RAM, at most 12 GB |
+
+The watchdog freezes an app once available memory drops below 100% minus
+the max RAM setting (the gear panel overrides the default; the
+`TM_CRIT_AVAIL_PCT` environment variable overrides both). The freeze floor
+is the `memory.high` a frozen app is held at after its pages are pushed to
+zram; the app's own original `memory.high` is recorded and put back when it
+resumes. Run `task-manager governor-explain` to see the active profile and
+why each memory group is (or is not) being held back right now.
 
 Never touched: the session (Hyprland, the shell), audio, the focused app,
 anything frozen. A limited group that stalls on its own memory gets its

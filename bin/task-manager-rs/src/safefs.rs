@@ -76,18 +76,62 @@ fn open_base(path: &str, require_private: bool) -> io::Result<OwnedFd> {
     Ok(f.into())
 }
 
+/// The XDG_RUNTIME_DIR in use. Unit tests never see the user's real one
+/// (nor its Hyprland sockets): each test thread gets its own private 0700
+/// directory under the system temp dir.
+#[cfg(not(test))]
+fn runtime_base() -> io::Result<String> {
+    std::env::var("XDG_RUNTIME_DIR").map_err(|_| err("XDG_RUNTIME_DIR is not set"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn test_base() -> String {
+    use std::os::unix::fs::DirBuilderExt;
+    TEST_BASE.with(|b| {
+        b.borrow_mut()
+            .get_or_insert_with(|| {
+                let p = std::env::temp_dir().join(format!("tm-test-rt-{:016x}", sys::random_u64()));
+                std::fs::DirBuilder::new().mode(0o700).create(&p).expect("test runtime dir");
+                p.to_string_lossy().into_owned()
+            })
+            .clone()
+    })
+}
+
+#[cfg(test)]
+fn runtime_base() -> io::Result<String> {
+    Ok(test_base())
+}
+
 /// $XDG_RUNTIME_DIR, validated. Fails closed when unset or unsafe.
 pub fn xdg_runtime() -> io::Result<String> {
-    let rt = std::env::var("XDG_RUNTIME_DIR").map_err(|_| err("XDG_RUNTIME_DIR is not set"))?;
+    let rt = runtime_base()?;
     open_base(&rt, true)?;
     Ok(rt)
 }
 
 pub fn runtime() -> io::Result<Dir> {
-    let rt = std::env::var("XDG_RUNTIME_DIR").map_err(|_| err("XDG_RUNTIME_DIR is not set"))?;
-    open_child(&open_base(&rt, true)?)
+    open_child(&open_base(&runtime_base()?, true)?)
 }
 
+/// A private directory under an arbitrary absolute 0700 base (tests only).
+#[cfg(test)]
+pub fn private_dir(base: &str) -> io::Result<Dir> {
+    open_child(&open_base(base, true)?)
+}
+
+/// Tests: never the user's real state directory.
+#[cfg(test)]
+pub fn state() -> io::Result<Dir> {
+    private_dir(&test_base())
+}
+
+#[cfg(not(test))]
 pub fn state() -> io::Result<Dir> {
     let base = match std::env::var("XDG_STATE_HOME") {
         Ok(s) if s.starts_with('/') => s,
@@ -109,6 +153,7 @@ pub fn state() -> io::Result<Dir> {
     open_child(&open_base(&base, false)?)
 }
 
+#[cfg(not(test))]
 use std::os::unix::fs::DirBuilderExt;
 
 impl Dir {
@@ -168,6 +213,17 @@ impl Dir {
         res
     }
 
+    /// Remove one of our files (missing is fine).
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        if !valid_name(name) {
+            return Err(err("bad file name"));
+        }
+        match sys::unlink_at(self.fd.as_raw_fd(), name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+
     /// Open (creating 0600) a lock file and try to take it. Ok(None) = busy.
     /// The lock lives as long as the returned descriptor.
     pub fn try_lock(&self, name: &str) -> io::Result<Option<OwnedFd>> {
@@ -205,12 +261,34 @@ pub fn read_kernel(path: &str, cap: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Like `read_kernel`, but returns `None` when the file exceeds `cap` bytes
+/// (never silently truncates security-sensitive reads like /proc/PID/cmdline).
+pub fn read_kernel_exact(path: &str, cap: u64) -> Option<Vec<u8>> {
+    let fd = sys::open_at(
+        sys::AT_FDCWD,
+        path,
+        sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+        0,
+    )
+    .ok()?;
+    let mut buf = Vec::new();
+    File::from(fd).take(cap.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > cap {
+        return None;
+    }
+    Some(buf)
+}
+
 /// Write a cgroup control file (no symlink following).
 pub fn write_kernel(path: &str, value: &str) -> bool {
-    let Ok(fd) = sys::open_at(sys::AT_FDCWD, path, sys::O_WRONLY | sys::O_NOFOLLOW, 0) else {
-        return false;
-    };
-    File::from(fd).write_all(value.as_bytes()).is_ok()
+    write_kernel_io(path, value).is_ok()
+}
+
+/// Same, keeping the kernel's errno (memory.reclaim: EINVAL = unsupported
+/// argument, EAGAIN = partial reclaim).
+pub fn write_kernel_io(path: &str, value: &str) -> io::Result<()> {
+    let fd = sys::open_at(sys::AT_FDCWD, path, sys::O_WRONLY | sys::O_NOFOLLOW, 0)?;
+    File::from(fd).write_all(value.as_bytes())
 }
 
 #[cfg(test)]

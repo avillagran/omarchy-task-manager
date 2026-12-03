@@ -68,6 +68,13 @@ BarWidget {
     }
   }
   property var frozenWins: []
+  // Veil model: the ADDRESS list (stable strings, so Variants keeps each
+  // delegate across scans) plus addr -> window rect for the delegates.
+  property var frozenWinAddrs: []
+  property var frozenWinMap: ({})
+  // pressure.default_max_ram from the engine: the RAM-adaptive watchdog
+  // threshold used while the user has not set one.
+  property int defaultMaxRam: 94
   property var monitors: []
   property int frozenCount: 0
   property int memAvailMb: 0
@@ -789,9 +796,27 @@ BarWidget {
       // stale coords (screen center flash) or linger under the window when
       // it comes back. When the window returns to a visible ws, the scan
       // recreates the veil — a fresh map, so it lands ON TOP again.
+      // An open special workspace (scratchpad) is shown too.
       var activeWs = {}
-      for (var mi = 0; mi < root.monitors.length; mi++)
+      for (var mi = 0; mi < root.monitors.length; mi++) {
         activeWs[root.monitors[mi].active_ws] = true
+        if (Number.isInteger(root.monitors[mi].special_ws) && root.monitors[mi].special_ws !== 0)
+          activeWs[root.monitors[mi].special_ws] = true
+      }
+      // A fullscreen window covers its workspace: no veil there unless the
+      // fullscreen window is itself frozen (then its own veil covers it).
+      var frozenAddr = {}
+      for (var fi = 0; fi < root.allApps.length; fi++) {
+        if (!root.allApps[fi].frozen) continue
+        var fws = root.allApps[fi].wins || []
+        for (var fj = 0; fj < fws.length; fj++) frozenAddr[fws[fj].addr] = true
+      }
+      var coveredWs = {}
+      for (var mc = 0; mc < root.monitors.length; mc++) {
+        var mon = root.monitors[mc]
+        if (mon.fullscreen === true && !frozenAddr[mon.fs_addr])
+          coveredWs[mon.active_ws] = true
+      }
       var n = 0
       var fw = []
       for (var i = 0; i < root.allApps.length; i++) {
@@ -802,6 +827,8 @@ BarWidget {
           for (var j = 0; j < wins.length; j++) {
             var w = wins[j]
             if (!w.pinned && !activeWs[w.ws])
+              continue
+            if (coveredWs[w.ws] || root.safeAddr(w.addr) === "")
               continue
             fw.push({
               "addr": w.addr, "x": w.x, "y": w.y, "w": w.w, "h": w.h,
@@ -814,8 +841,19 @@ BarWidget {
       root.frozenCount = n
       // Assign only on real change: Variants rebuilds delegates when the
       // array identity flips, which would strobe every veil on each scan.
-      if (JSON.stringify(fw) !== JSON.stringify(root.frozenWins))
+      if (JSON.stringify(fw) !== JSON.stringify(root.frozenWins)) {
         root.frozenWins = fw
+        var addrs = [], map = {}
+        for (var k = 0; k < fw.length; k++) {
+          if (map[fw[k].addr]) continue
+          addrs.push(fw[k].addr)
+          map[fw[k].addr] = fw[k]
+        }
+        root.frozenWinMap = map
+        if (JSON.stringify(addrs) !== JSON.stringify(root.frozenWinAddrs))
+          root.frozenWinAddrs = addrs
+        root.requestVeilSync(false)
+      }
       if (data.mem) {
         root.memAvailMb = data.mem.avail_mb || 0
         root.memTotalMb = data.mem.total_mb || 0
@@ -827,7 +865,11 @@ BarWidget {
         root.zswapEnabled = !!data.zswap.enabled
         root.zramBacked = !!data.zswap.zram
       }
-      if (data.pressure) root.pressureCritical = !!data.pressure.critical
+      if (data.pressure) {
+        root.pressureCritical = !!data.pressure.critical
+        var dmr = data.pressure.default_max_ram
+        if (Number.isInteger(dmr) && dmr >= 50 && dmr <= 99) root.defaultMaxRam = dmr
+      }
       root.suggestions = data.suggestions || []
       root.prefs = data.prefs || {}
       root.memUsedPct = root.memTotalMb > 0 ? Math.round((root.memTotalMb - root.memAvailMb) * 100 / root.memTotalMb) : 0
@@ -843,9 +885,11 @@ BarWidget {
         if (root.expandedProcs[pid]) root.fetchProcs(parseInt(pid))
       }
 
-      // Out-of-memory dialog: auto-open while pressure is critical and
-      // something is frozen. Reopens after 60s if the user closed nothing.
-      if (root.pressureCritical && root.frozenCount > 0
+      // Out-of-memory dialog: opt-in (autoOpenOnPressure). Opening a large
+      // window at the worst moment adds pressure and steals focus, so by
+      // default the card stays closed. Reopens after 60s if dismissed.
+      if (root.pref("autoOpenOnPressure", false) === true
+          && root.pressureCritical && root.frozenCount > 0
           && (Date.now() - root.dismissedAt) > 60000) {
         root.writePopupState(true)
       }
@@ -853,6 +897,8 @@ BarWidget {
       root.allApps = []
       root.apps = []
       root.frozenWins = []
+      root.frozenWinAddrs = []
+      root.frozenWinMap = {}
       root.frozenCount = 0
     }
   }
@@ -903,14 +949,20 @@ BarWidget {
     // Live workspace tracking: Quickshell.Hyprland updates on the SAME
     // ipc event as the compositor, so the veil sticks to its workspace
     // instantly instead of waiting for the next state poll.
+    // An open special workspace on that monitor counts as visible too.
+    var m = monInfo(win.mon)
+    var special = m && Number.isInteger(m.special_ws) && m.special_ws !== 0 ? m.special_ws : null
     var ms = Hyprland.monitors.values
     for (var i = 0; i < ms.length; i++) {
-      if (ms[i].name === win.mon)
-        return ms[i].activeWorkspace && ms[i].activeWorkspace.id === win.ws
+      if (ms[i].name === win.mon) {
+        if (ms[i].activeWorkspace && ms[i].activeWorkspace.id === win.ws) return true
+        var ipc = ms[i].lastIpcObject
+        var sw = ipc && ipc.specialWorkspace ? ipc.specialWorkspace.id : special
+        return Number.isInteger(sw) && sw !== 0 && sw === win.ws
+      }
     }
-    var m = monInfo(win.mon)
     if (!m) return true
-    return win.ws === m.active_ws
+    return win.ws === m.active_ws || (special !== null && win.ws === special)
   }
 
   // --- emergency tools: stuck windows and a stuck shell --------------------
@@ -1132,40 +1184,10 @@ BarWidget {
     if (root.engineReady && !bindsProc.running) bindsProc.running = true
   }
 
-  // --- Hyprland "Application Not Responding" suppression -------------------
-  // Frozen apps cannot answer xdg-shell pings, so Hyprland pops its ANR
-  // dialog on windows WE paused. While any app is frozen, raise the ANR
-  // threshold at RUNTIME via `hyprctl eval hl.config(...)` — with lua configs
-  // `hyprctl keyword` is REFUSED ("can't work with non-legacy parsers"), and
-  // eval writes nothing to the user's files and dies with the compositor.
-  // The original value is restored the moment nothing is frozen anymore.
-  property int anrOriginal: -1
-  property bool anrSuppressed: false
-
-  Process {
-    id: anrProc
-    command: root.capped(root.capSmall, 2, ["hyprctl", "getoption", "misc:anr_missed_pings", "-j"])
-    running: true
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        try {
-          var v = JSON.parse(root.clip(text, root.capSmall)).int
-          if (Number.isInteger(v) && v > 0 && v <= 100000) root.anrOriginal = v
-        } catch (e) {}
-      }
-    }
-  }
-
-  onFrozenCountChanged: {
-    if (root.frozenCount > 0 && !root.anrSuppressed && root.anrOriginal > 0) {
-      root.anrSuppressed = true
-      Quickshell.execDetached(["hyprctl", "eval", "hl.config({ misc = { anr_missed_pings = 99999 } })"])
-    } else if (root.frozenCount === 0 && root.anrSuppressed) {
-      root.anrSuppressed = false
-      Quickshell.execDetached(["hyprctl", "eval", "hl.config({ misc = { anr_missed_pings = " + root.luaInt(root.anrOriginal) + " } })"])
-    }
-  }
+  // Hyprland's "Application Not Responding" dialog is handled by the engine
+  // (watch + freeze commands, anr.json): it is turned off synchronously
+  // BEFORE any freeze and restored once things are calm, so it is never
+  // raced from here.
 
   // --- owner election (in memory, Shared.js) -------------------------------
   // The shell preloads a second (ghost) BarWidget instance; without a guard
@@ -1210,6 +1232,7 @@ BarWidget {
     interval: 120
     repeat: true
     running: root.frozenCount > 0 && !root.popupOpen && root.veilOwner && root.veilsOn
+             && !root.pressureCritical
     onTriggered: if (!cursorPosProc.running) cursorPosProc.running = true
   }
   Process {
@@ -1230,25 +1253,75 @@ BarWidget {
 
   // --- Veils as REAL floating windows (compositor z-order, not a layer) ---
   // One FloatingWindow per frozen window, floated at open by the user's
-  // window rule (the veil rule from the gear panel; title matching fails at open, rules via
-  // hyprctl eval never apply). The compositor stacks veils naturally:
-  // windows opened or raised later simply paint OVER the veil — no clipping
-  // shapes. A slow poll follows workspace/geometry (dispatchers work on
-  // existing windows) and re-tops the veil if the frozen window got raised
-  // above it (hide+show re-stacks on top).
-  property string veilRetop: ""
+  // window rule (the veil rule from the gear panel). The compositor stacks
+  // veils naturally: windows opened or raised later paint OVER the veil.
+  // Placement, workspace/pin following, drag-gluing and z-order all live in
+  // the engine's `veil-sync`: it reads clients+monitors once, plans every
+  // move and alter_zorder (no focus change, so the bar/stack never flaps),
+  // sends ONE [[BATCH]] request and reports which veils sit on their window.
   // Veils need the window rule from the gear panel (Apply rule) in the
   // user's Hyprland config; without it they would open as tiled windows.
   // So they stay off until the user turns them on there.
   readonly property bool veilsOn: root.pref("veils", false) === true
+  // target addr -> veil addr for veils the last veil-sync confirmed at their
+  // window (same rect, workspace and pin). A result only counts for a veil
+  // delegate when that sync STARTED after the delegate was created: a
+  // stale result about a previous veil instance never fades a new one in.
+  property var veilPlaced: ({})
+  property int veilSyncGen: 0        // syncs started
+  property int veilPlacedGen: 0      // the start generation of the last result
+  property int veilSyncRunGen: 0     // the start generation of the running sync
+
+  // --- "Free RAM": one bounded reclaim sweep (engine `reclaim`) ----------
+  // Pushes idle memory of background/unfocused leaves to zram/swap; never
+  // touches the focused app. The result shows as a short "−N MB" toast.
+  property string freeRamToast: ""
+  property bool freeRamToastError: false
+  function freeRam() {
+    if (freeRamProc.running || !root.engineSettled) return
+    root.freeRamToast = ""
+    root.freeRamToastError = false
+    freeRamProc.running = true
+  }
+  Process {
+    id: freeRamProc
+    command: root.capped(root.capSmall, 10, [root.binPath, "reclaim"])
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var mb = -1
+        try {
+          var r = JSON.parse(root.clip(text, root.capSmall) || "{}")
+          if (Number.isInteger(r.reclaimed_mb) && r.reclaimed_mb >= 0) mb = r.reclaimed_mb
+        } catch (e) {}
+        // No valid answer (engine failed, malformed output) is an error,
+        // never "nothing to free".
+        root.freeRamToastError = mb < 0
+        root.freeRamToast = mb > 0 ? root.tr("freeRamDone").arg(Math.min(mb, 1048576))
+                          : mb === 0 ? root.tr("freeRamNone")
+                          : root.tr("freeRamError")
+        freeRamToastTimer.restart()
+        root.refresh()
+      }
+    }
+  }
+  Timer {
+    id: freeRamToastTimer
+    interval: 4000
+    onTriggered: root.freeRamToast = ""
+  }
 
   Variants {
-    model: (root.veilOwner && root.veilsOn) ? root.frozenWins : []
+    model: (root.veilOwner && root.veilsOn) ? root.frozenWinAddrs : []
     delegate: FloatingWindow {
       id: veilWin
       required property var modelData
-      property var win: modelData
-      title: "tm-veil:" + win.addr
+      // The model is the address; the rect comes from the map so a scan
+      // that only moves the window updates this delegate instead of
+      // recreating it (a recreated veil would flash).
+      property var win: root.frozenWinMap[modelData]
+                        || ({ "addr": String(modelData), "x": 0, "y": 0, "w": 1, "h": 1, "app": "", "pid": 0, "start": 0 })
+      title: "tm-veil:" + root.safeAddr(String(modelData))
       implicitWidth: Math.max(win.w, 1)
       implicitHeight: Math.max(win.h, 1)
       visible: true
@@ -1256,69 +1329,46 @@ BarWidget {
       // the content's opacity and would flash grey at screen center on map.
       color: "transparent"
 
-      // Born transparent; faded in only AFTER the compositor confirms the
-      // window sits at the frozen window's rect. A blind 90ms timer still
-      // flashed the window at screen center for a frame or two.
+      // Born transparent; faded in ONLY once a veil-sync run started after
+      // this instance was born reports it at the frozen window's rect (the
+      // engine lists only authenticated veils over windows still frozen).
+      // There is no blind failsafe: a bounded retry asks for fresh syncs
+      // until placement is confirmed (the regular sync timer keeps going
+      // afterwards), so an unconfirmed veil never flashes in the wrong place.
       property real showAlpha: 0
+      Behavior on showAlpha { NumberAnimation { duration: 120 } }
+      property int bornGen: 0
+      readonly property bool placedNow: root.veilPlacedGen > veilWin.bornGen
+                                        && typeof root.veilPlaced[win.addr] === "string"
+      onPlacedNowChanged: if (placedNow) veilWin.showAlpha = 1
+      property int placeTries: 0
       Timer {
-        id: veilPlace
-        interval: 70
+        id: veilPlaceRetry
+        interval: 150
         repeat: true
         onTriggered: {
-          var addr = root.safeAddr(win.addr)
-          if (addr === "") { stop(); return }
-          var sel = "title:^tm-veil:" + addr + "$"
-          Quickshell.execDetached(["hyprctl", "dispatch",
-            "hl.dsp.window.move({ x = " + root.luaInt(win.x) + ", y = " + root.luaInt(win.y) + ", window = \"" + sel + "\" })"])
-          Quickshell.execDetached(["hyprctl", "dispatch",
-            "hl.dsp.window.resize({ window = \"" + sel + "\", x = " + root.luaInt(win.w) + ", y = " + root.luaInt(win.h) + " })"])
-          if (!veilPlaceCheck.running) veilPlaceCheck.running = true
-        }
-      }
-      Process {
-        id: veilPlaceCheck
-        command: root.capped(root.capJson, 3, ["hyprctl", "clients", "-j"])
-        stdout: StdioCollector {
-          waitForEnd: true
-          onStreamFinished: {
-            try {
-              var cs = JSON.parse(root.clip(text, root.capJson))
-              for (var i = 0; i < cs.length; i++) {
-                if (cs[i].initialTitle === "tm-veil:" + win.addr
-                    && Math.abs(cs[i].at[0] - win.x) < 4
-                    && Math.abs(cs[i].at[1] - win.y) < 4
-                    && Math.abs(cs[i].size[0] - win.w) < 4
-                    && Math.abs(cs[i].size[1] - win.h) < 4) {
-                  veilPlace.stop()
-                  veilWin.showAlpha = 1
-                  return
-                }
-              }
-            } catch (e) {}
+          if (veilWin.placedNow || veilWin.placeTries >= 10) {
+            stop()
+            return
           }
+          veilWin.placeTries++
+          root.requestVeilSync(true)
         }
       }
-      // Failsafe: never stay invisible (e.g. compositor settles 1px off).
-      Timer {
-        id: veilShowFailsafe
-        interval: 1200
-        onTriggered: { veilPlace.stop(); veilWin.showAlpha = 1 }
-      }
-      Component.onCompleted: { veilPlace.restart(); veilShowFailsafe.restart() }
-      onVisibleChanged: if (visible) {
-        veilWin.showAlpha = 0
-        veilPlace.restart()
-        veilShowFailsafe.restart()
-      }
-
-      // Re-top: the frozen window was raised above us (user clicked through).
-      property string retop: root.veilRetop
-      onRetopChanged: {
-        if (retop.indexOf(win.addr + ":") === 0) {
-          veilWin.visible = false
-          Qt.callLater(function() { veilWin.visible = true })
+      Component.onCompleted: {
+        // Wait for a FRESH confirmation of this instance: forget whatever an
+        // earlier sync said about a previous veil for the same window.
+        veilWin.bornGen = root.veilSyncGen
+        if (root.veilPlaced[win.addr] !== undefined) {
+          var copy = {}
+          for (var k in root.veilPlaced) if (k !== win.addr) copy[k] = root.veilPlaced[k]
+          root.veilPlaced = copy
         }
+        root.requestVeilSync(true)
+        veilPlaceRetry.start()
       }
+      property bool hovered: false
+      Component.onDestruction: if (hovered) root.veilHoverCount = Math.max(0, root.veilHoverCount - 1)
 
       Rectangle {
         anchors.fill: parent
@@ -1329,20 +1379,26 @@ BarWidget {
         radius: Style.cornerRadius
 
         // Clicks on the veil forward focus to the frozen window (it cannot
-        // respond anyway — frozen); the poll re-tops the veil afterwards.
+        // respond anyway — frozen); veil-sync re-tops the veil afterwards.
         // Hover count boosts the sync cadence so drags track closely.
         MouseArea {
           anchors.fill: parent
           hoverEnabled: true
-          onEntered: root.veilHoverCount++
-          onExited: root.veilHoverCount = Math.max(0, root.veilHoverCount - 1)
+          onEntered: { veilWin.hovered = true; root.veilHoverCount++ }
+          onExited: {
+            veilWin.hovered = false
+            root.veilHoverCount = Math.max(0, root.veilHoverCount - 1)
+          }
           onPositionChanged: function(mouse) {
             root.cursorX = win.x + mouse.x
             root.cursorY = win.y + mouse.y
             root.cursorValid = true
           }
-          onClicked: if (root.safeAddr(win.addr) !== "") Quickshell.execDetached(["hyprctl", "dispatch",
-            "hl.dsp.focus({ window = \"address:" + root.safeAddr(win.addr) + "\" })"])
+          onClicked: if (root.safeAddr(win.addr) !== "") {
+            Quickshell.execDetached(["hyprctl", "dispatch",
+              "hl.dsp.focus({ window = \"address:" + root.safeAddr(win.addr) + "\" })"])
+            root.requestVeilSync(true)
+          }
         }
 
         Column {
@@ -1406,8 +1462,9 @@ BarWidget {
   }
 
   // Event-driven sync: the helper streams Hyprland socket2 events so veils
-  // react instantly (retop on focus of a frozen window, follow on workspace
-  // moves, cleanup on close) instead of waiting for the 400ms poll.
+  // react instantly (focus, workspace and monitor switches, fullscreen,
+  // floating, pin, special workspaces, open/close) instead of waiting for
+  // the periodic sync. Every event just requests one veil-sync.
   property bool veilEventsDead: false
   Process {
     id: veilEventsProc
@@ -1417,25 +1474,22 @@ BarWidget {
       onRead: data => {
         // The engine caps event lines; anything longer is not one of ours.
         if (data.length > 4096) return
-        if (data.startsWith("activewindowv2>>")) {
-          // Event addresses lack the 0x prefix clients JSON carries.
-          var addr = "0x" + data.substring(16).trim()
-          for (var i = 0; i < root.frozenWins.length; i++) {
-            if (root.frozenWins[i].addr === addr) {
-              root.veilRetop = addr + ":" + Date.now()
-              break
-            }
-          }
-        } else {
-          if (!veilSyncProc.running) veilSyncProc.running = true
-          // Workspace transitions change veil VISIBILITY (a frozen window
-          // leaving/entering a visible workspace), not just geometry — the
-          // scan rebuilds frozenWins fast instead of waiting 3s.
-          if ((data.startsWith("closewindow>>") || data.startsWith("movewindowv2>>")
-               || data.startsWith("workspace>>") || data.startsWith("openwindow>>"))
-              && !scanProc.running)
-            scanProc.running = true
-        }
+        // Focusing or raising an already-fhid=0 window above its veil leaves
+        // the z-signature unchanged, so force restacking on Z-order events.
+        var forceZ = data.startsWith("activewindowv2>>") || data.startsWith("openwindow>>")
+                     || data.startsWith("changefloatingmode>>") || data.startsWith("fullscreen>>")
+                     || data.startsWith("pin>>")
+        root.requestVeilSync(forceZ)
+        // These change veil VISIBILITY (a frozen window leaving/entering a
+        // visible workspace, a fullscreen window covering it), not just
+        // geometry: rescan so the veil set follows at once.
+        if ((data.startsWith("closewindow>>") || data.startsWith("movewindowv2>>")
+             || data.startsWith("workspace>>") || data.startsWith("workspacev2>>")
+             || data.startsWith("openwindow>>") || data.startsWith("fullscreen>>")
+             || data.startsWith("activespecial>>") || data.startsWith("focusedmon>>")
+             || data.startsWith("focusedmonv2>>"))
+            && !scanProc.running)
+          scanProc.running = true
       }
     }
     onExited: {
@@ -1449,107 +1503,65 @@ BarWidget {
     onTriggered: root.veilEventsDead = false
   }
 
-  // Glue the veil and its frozen window in BOTH directions: whichever one
-  // changed since the last sync wins, the other is moved/resized to match.
-  // (Hyprland has no window groups; resizing the veil with SUPER+drag
-  // otherwise resized only the veil, never the frozen app below it.)
-  // Steady cadence 400ms; while a veil is hovered (likely being dragged)
-  // tighten to 120ms so the frozen window tracks the drag closely.
+  // One veil-sync at a time; requests that arrive while one runs coalesce
+  // into a single follow-up (keeping --force-z if any asked for it).
+  // Cadence: 150ms while a veil is hovered (likely being dragged), 1500ms
+  // under critical pressure (spawning costs memory too), else 500ms.
   property int veilHoverCount: 0
-  property var veilSync: ({})
+  property bool veilSyncPending: false
+  property bool veilSyncPendingForce: false
+  function requestVeilSync(force) {
+    if (!root.veilOwner || !root.veilsOn || !root.engineSettled) return
+    if (veilSyncProc.running) {
+      root.veilSyncPending = true
+      root.veilSyncPendingForce = root.veilSyncPendingForce || force === true
+      return
+    }
+    veilSyncProc.command = root.capped(root.capSmall, 3,
+      force === true ? [root.binPath, "veil-sync", "--force-z"] : [root.binPath, "veil-sync"])
+    root.veilSyncGen = root.veilSyncGen + 1
+    root.veilSyncRunGen = root.veilSyncGen
+    veilSyncProc.running = true
+  }
   Timer {
-    interval: root.veilHoverCount > 0 ? 120 : 400
+    id: veilSyncTimer
+    interval: root.veilHoverCount > 0 ? 150 : (root.pressureCritical ? 1500 : 500)
     repeat: true
-    running: root.veilOwner && root.veilsOn && root.frozenCount > 0
-    onTriggered: if (!veilSyncProc.running) veilSyncProc.running = true
+    running: root.veilOwner && root.veilsOn && root.frozenWinAddrs.length > 0
+    onTriggered: root.requestVeilSync(false)
   }
   Process {
     id: veilSyncProc
-    command: root.capped(root.capJson, 3, ["hyprctl", "clients", "-j"])
+    command: root.capped(root.capSmall, 3, [root.binPath, "veil-sync"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         try {
-          var cs = JSON.parse(root.clip(text, root.capJson))
-          if (!Array.isArray(cs)) return
-          var sync = root.veilSync
-          for (var i = 0; i < root.frozenWins.length; i++) {
-            var w = root.frozenWins[i]
-            var rw = null, vw = null
-            for (var j = 0; j < cs.length; j++) {
-              if (cs[j].address === w.addr) rw = cs[j]
-              else if (cs[j].initialTitle === "tm-veil:" + w.addr) vw = cs[j]
-            }
-            if (!rw || !vw) continue
-            var last = sync[w.addr] || { x: w.x, y: w.y, w: w.w, h: w.h }
-            var rr = { x: rw.at[0], y: rw.at[1], w: rw.size[0], h: rw.size[1] }
-            var vr = { x: vw.at[0], y: vw.at[1], w: vw.size[0], h: vw.size[1] }
-            var eq = function(a, b) {
-              return Math.abs(a.x - b.x) < 3 && Math.abs(a.y - b.y) < 3
-                  && Math.abs(a.w - b.w) < 3 && Math.abs(a.h - b.h) < 3
-            }
-            var winChanged = !eq(rr, last)
-            var veilChanged = !eq(vr, last)
-            var addr = root.safeAddr(w.addr)
-            if (addr === "") continue
-            var vsel = "title:^tm-veil:" + addr + "$"
-            var wsel = "address:" + addr
-            if (veilChanged && !winChanged && rw.floating) {
-              // The user dragged/resized the VEIL: glue the real window to
-              // it. Only possible when the frozen window is FLOATING —
-              // tiled windows are owned by the layout, so there the veil
-              // just snaps back (else branch).
-              Quickshell.execDetached(["hyprctl", "dispatch",
-                "hl.dsp.window.move({ x = " + root.luaInt(vr.x) + ", y = " + root.luaInt(vr.y) + ", window = \"" + wsel + "\" })"])
-              Quickshell.execDetached(["hyprctl", "dispatch",
-                "hl.dsp.window.resize({ window = \"" + wsel + "\", x = " + root.luaInt(vr.w) + ", y = " + root.luaInt(vr.h) + " })"])
-              sync[w.addr] = vr
-            } else {
-              // Default: the veil follows the window (geometry + workspace).
-              if (winChanged || !eq(vr, rr)) {
-                Quickshell.execDetached(["hyprctl", "dispatch",
-                  "hl.dsp.window.move({ x = " + root.luaInt(rr.x) + ", y = " + root.luaInt(rr.y) + ", window = \"" + vsel + "\" })"])
-                Quickshell.execDetached(["hyprctl", "dispatch",
-                  "hl.dsp.window.resize({ window = \"" + vsel + "\", x = " + root.luaInt(rr.w) + ", y = " + root.luaInt(rr.h) + " })"])
-              }
-              if (!w.pinned && rw.workspace && vw.workspace
-                  && rw.workspace.id !== vw.workspace.id)
-                Quickshell.execDetached(["hyprctl", "dispatch",
-                  "hl.dsp.window.move({ workspace = \"" + root.luaInt(rw.workspace.id) + "\", follow = false, window = \"" + vsel + "\" })"])
-              sync[w.addr] = rr
-            }
+          var r = JSON.parse(root.clip(text, root.capSmall) || "{}")
+          var pv = r.placed_veils !== null && typeof r.placed_veils === "object" && !Array.isArray(r.placed_veils)
+                   ? r.placed_veils : {}
+          var placed = {}
+          var n = 0
+          for (var t in pv) {
+            if (n++ >= 256) break
+            var addr = root.safeAddr(t)
+            var veilAddr = root.safeAddr(pv[t])
+            if (addr !== "" && veilAddr !== "") placed[addr] = veilAddr
           }
-          root.veilSync = sync
-        } catch (e) {}
-        if (!veilActiveWinProc.running) veilActiveWinProc.running = true
-      }
-    }
-  }
-  Process {
-    id: veilActiveWinProc
-    command: root.capped(root.capSmall, 2, ["hyprctl", "activewindow", "-j"])
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        try {
-          var a = JSON.parse(root.clip(text, root.capSmall))
-          var addr = a.address || ""
-          // Fire only on the TRANSITION into focusing a frozen window;
-          // re-firing while it stays focused flaps the veil every poll.
-          if (addr !== root.veilLastActive) {
-            root.veilLastActive = addr
-            for (var i = 0; i < root.frozenWins.length; i++) {
-              if (root.frozenWins[i].addr === addr) {
-                root.veilRetop = addr + ":" + Date.now()
-                break
-              }
-            }
-          }
+          if (JSON.stringify(placed) !== JSON.stringify(root.veilPlaced))
+            root.veilPlaced = placed
+          root.veilPlacedGen = root.veilSyncRunGen
         } catch (e) {}
       }
     }
+    onExited: {
+      if (!root.veilSyncPending) return
+      var force = root.veilSyncPendingForce
+      root.veilSyncPending = false
+      root.veilSyncPendingForce = false
+      Qt.callLater(function() { root.requestVeilSync(force) })
+    }
   }
-  property string veilLastActive: ""
 
   // Native toplevel: the compositor owns moving/resizing across outputs.
   FloatingWindow {
@@ -1781,6 +1793,16 @@ BarWidget {
               visible: root.engineKind === "python"
               tint: Qt.darker(Color.popups.text, 1.3)
               label: root.tr("engineLightTag")
+            }
+            Pill {
+              visible: root.freeRamToast !== ""
+              tint: root.freeRamToastError ? "#f7768e" : "#9ece6a"
+              label: root.freeRamToast
+            }
+            Chip {
+              label: freeRamProc.running ? "…" : root.tr("freeRam")
+              active: freeRamProc.running
+              onClicked: root.freeRam()
             }
           }
           Rectangle {
@@ -2090,11 +2112,31 @@ BarWidget {
             }
           }
 
+          // Auto-open this card under critical pressure (off by default).
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.tr("prefsAutoOpen")
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Button {
+              iconText: root.pref("autoOpenOnPressure", false) === true ? root.tr("prefsOn") : root.tr("prefsOff")
+              bordered: true
+              onClicked: root.setPref("autoOpenOnPressure", root.pref("autoOpenOnPressure", false) !== true)
+            }
+          }
+
           // Watchdog: auto-pause the biggest apps when RAM used >= this.
           RowLayout {
             width: parent.width
             spacing: Style.space(8)
-            property int v: root.pref("watchMaxRam", 94)
+            property int v: root.pref("watchMaxRam", root.defaultMaxRam)
             Text {
               textFormat: Text.PlainText
               Layout.fillWidth: true
@@ -2322,7 +2364,7 @@ BarWidget {
             // object). Bind content to the reconciled data array instead —
             // reconcileApps() keeps model order == root.apps order, and the
             // binding re-evaluates on every poll without recreating rows.
-            property var app: (index < root.apps.length) ? root.apps[index] : ({})
+            property var app: (index >= 0 && index < root.apps.length && root.apps[index]) ? root.apps[index] : ({})
             width: listFlick.width
             spacing: 0
 
@@ -2475,8 +2517,9 @@ BarWidget {
                          ? (app.wins || []).filter(function(w) { return w.title && w.title !== "" }).slice(0, 64)
                          : []
                   Rectangle {
+                    id: winRow
                     required property var modelData
-                    width: parent.width - Style.space(20)
+                    width: parent ? parent.width - Style.space(20) : 0
                     x: Style.space(32)
                     height: Math.max(winText.implicitHeight, 16) + Style.space(2)
                     color: "transparent"
@@ -2484,7 +2527,7 @@ BarWidget {
                       textFormat: Text.PlainText
                       id: winText
                       width: parent.width
-                      text: "▸ " + parent.modelData.title
+                      text: "▸ " + ((winRow.modelData && winRow.modelData.title) || "")
                       color: Qt.darker(Color.popups.text, 1.15)
                       font.family: Style.font.family
                       font.pixelSize: Style.font.caption
@@ -2501,8 +2544,8 @@ BarWidget {
                   model: root.subRows(app.pid)
                   Rectangle {
                     required property var modelData
-                    property var proc: modelData
-                    width: parent.width - Style.space(20)
+                    property var proc: modelData || ({})
+                    width: parent ? parent.width - Style.space(20) : 0
                     x: Style.space(20)
                     height: subRow.implicitHeight + Style.space(4)
                     color: proc.state === "T"
@@ -2826,7 +2869,7 @@ BarWidget {
           visible: !root.pref("showGraphs", true)
           iconText: "▴  " + root.tr("activity")
           bordered: false
-          anchors.horizontalCenter: parent.horizontalCenter
+          Layout.alignment: Qt.AlignHCenter
           onClicked: root.setPref("showGraphs", true)
         }
 

@@ -12,16 +12,15 @@ pub const REPLY_CAP: usize = 4 * 1024 * 1024;
 /// Longest socket2 event line forwarded.
 pub const EVENT_LINE_CAP: usize = 4096;
 
-fn instance_dir(rt: &str) -> Option<String> {
+/// The live instance signature (the directory holding `.socket.sock`):
+/// `$HYPRLAND_INSTANCE_SIGNATURE` when it is live, else the first live one.
+fn instance_sig(rt: &str) -> Option<String> {
     let cur = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
     let ok = |sig: &str| {
-        !sig.is_empty()
-            && !sig.contains('/')
-            && sig != ".."
-            && Path::new(&format!("{rt}/hypr/{sig}/.socket.sock")).exists()
+        valid_signature(sig) && Path::new(&format!("{rt}/hypr/{sig}/.socket.sock")).exists()
     };
     if ok(&cur) {
-        return Some(format!("{rt}/hypr/{cur}"));
+        return Some(cur);
     }
     // Stale signature (compositor restarted under us): first live instance.
     let mut names: Vec<String> = std::fs::read_dir(format!("{rt}/hypr"))
@@ -29,7 +28,28 @@ fn instance_dir(rt: &str) -> Option<String> {
         .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
         .collect();
     names.sort();
-    names.into_iter().find(|n| ok(n)).map(|n| format!("{rt}/hypr/{n}"))
+    names.into_iter().find(|n| ok(n))
+}
+
+/// A signature as Hyprland names its runtime directory: one path component
+/// of printable ASCII.
+pub fn valid_signature(sig: &str) -> bool {
+    !sig.is_empty()
+        && sig.len() <= 128
+        && sig != "."
+        && sig != ".."
+        && sig.bytes().all(|b| b.is_ascii_graphic() && b != b'/')
+}
+
+fn instance_dir(rt: &str) -> Option<String> {
+    instance_sig(rt).map(|sig| format!("{rt}/hypr/{sig}"))
+}
+
+/// The compositor instance we talk to right now (None: no live compositor).
+/// A new session or a compositor restart has a new signature.
+pub fn instance_signature() -> Option<String> {
+    let rt = crate::safefs::xdg_runtime().ok()?;
+    instance_sig(&rt)
 }
 
 fn socket(name: &str) -> Option<UnixStream> {
@@ -86,6 +106,96 @@ pub fn dispatch(lua: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Option names as Hyprland prints them ("misc:enable_anr_dialog"): the only
+/// shape ever sent to `getoption`.
+pub fn valid_option(opt: &str) -> bool {
+    !opt.is_empty()
+        && opt.len() <= 64
+        && opt
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b':' | b'.' | b'-'))
+}
+
+fn get_option(opt: &str) -> Option<crate::json::Value> {
+    if !valid_option(opt) {
+        return None;
+    }
+    crate::json::from_str(&request_capped(&format!("j/getoption {opt}"), 4096)?).ok()
+}
+
+/// Boolean option: `.bool`, or `.int != 0` on builds that print ints.
+pub fn get_option_bool(opt: &str) -> Option<bool> {
+    let v = get_option(opt)?;
+    parse_option_bool(&v)
+}
+
+/// Integer option: `.int`.
+pub fn get_option_int(opt: &str) -> Option<i64> {
+    get_option(opt)?.get("int")?.as_i64()
+}
+
+pub fn parse_option_bool(v: &crate::json::Value) -> Option<bool> {
+    if let Some(b) = v.get("bool").and_then(crate::json::Value::as_bool) {
+        return Some(b);
+    }
+    v.get("int").and_then(crate::json::Value::as_i64).map(|n| n != 0)
+}
+
+/// Runtime Lua (`hl.config(...)`): never touches the user's files and dies
+/// with the compositor. Callers build `lua` from constants and plain ints.
+pub fn eval(lua: &str) -> bool {
+    if !safe_command(lua) {
+        return false;
+    }
+    request_capped(&format!("eval {lua}"), 4096)
+        .map(|r| r.trim() == "ok")
+        .unwrap_or(false)
+}
+
+/// One batch command: printable ASCII only, so no newline, `;` (the batch
+/// separator) or control character can split or extend it.
+pub fn safe_command(c: &str) -> bool {
+    !c.is_empty() && c.len() <= 1024 && c.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b';')
+}
+
+/// Most commands sent in one `[[BATCH]]` request.
+pub const BATCH_MAX: usize = 64;
+
+/// The `[[BATCH]]` request for `cmds`, or None when any command is unsafe.
+pub fn batch_request(cmds: &[String]) -> Option<String> {
+    if cmds.is_empty() || cmds.len() > BATCH_MAX || !cmds.iter().all(|c| safe_command(c)) {
+        return None;
+    }
+    Some(format!("[[BATCH]]{}", cmds.join(";")))
+}
+
+/// True when the batch answered exactly `expected` replies and every one
+/// is "ok" (replies are blank-line joined): a short reply means commands
+/// were dropped.
+pub fn batch_ok(reply: &str, expected: usize) -> bool {
+    let mut n = 0;
+    for tok in reply.split_whitespace() {
+        if tok != "ok" {
+            return false;
+        }
+        n += 1;
+    }
+    expected > 0 && n == expected
+}
+
+/// Several commands over ONE socket round trip (`[[BATCH]]a;b;c`), in
+/// chunks of BATCH_MAX. True when every command answered "ok".
+pub fn batch(cmds: &[String]) -> bool {
+    let mut all = true;
+    for chunk in cmds.chunks(BATCH_MAX) {
+        let Some(req) = batch_request(chunk) else {
+            return false;
+        };
+        all &= request_capped(&req, 64 * 1024).map(|r| batch_ok(&r, chunk.len())).unwrap_or(false);
+    }
+    all
+}
+
 /// Event stream (socket2), read line by line with a per-line cap: longer
 /// lines are dropped whole and reading continues at the next newline.
 pub fn events(mut on_line: impl FnMut(&str) -> bool) {
@@ -126,7 +236,35 @@ pub fn events(mut on_line: impl FnMut(&str) -> bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_address;
+    use super::*;
+
+    #[test]
+    fn options_and_batches() {
+        assert!(valid_option("misc:enable_anr_dialog"));
+        assert!(!valid_option("misc:x; dispatch exit"));
+        assert!(!valid_option(""));
+        let v = crate::json::from_str(r#"{"option": "misc:enable_anr_dialog", "bool": true, "set": false }"#).unwrap();
+        assert_eq!(parse_option_bool(&v), Some(true));
+        let v = crate::json::from_str(r#"{"option": "x", "int": 0}"#).unwrap();
+        assert_eq!(parse_option_bool(&v), Some(false));
+        let v = crate::json::from_str(r#"{"option": "x", "str": "y"}"#).unwrap();
+        assert_eq!(parse_option_bool(&v), None);
+        let ok = vec!["dispatch a".to_string(), "dispatch b".to_string()];
+        assert_eq!(batch_request(&ok).as_deref(), Some("[[BATCH]]dispatch a;dispatch b"));
+        for bad in ["dispatch a;dispatch exit", "dispatch a\ndispatch exit", "dispatch \u{7}", "dispatch é", ""] {
+            assert_eq!(batch_request(&[bad.to_string()]), None, "{bad:?}");
+        }
+        assert_eq!(batch_request(&[]), None);
+        assert_eq!(batch_request(&vec!["dispatch a".to_string(); BATCH_MAX + 1]), None);
+        assert!(batch_ok("ok\n\n\nok", 2));
+        assert!(!batch_ok("ok\n\n\nerror", 2));
+        assert!(!batch_ok("", 0));
+        assert!(!batch_ok("", 3));
+        // One "ok" for three commands: two were dropped.
+        assert!(!batch_ok("ok", 3));
+        assert!(!batch_ok("ok\n\nok\n\nok\n\nok", 3));
+        assert!(batch_ok("ok\n\nok\n\nok", 3));
+    }
 
     #[test]
     fn addresses() {
@@ -134,5 +272,9 @@ mod tests {
         assert!(!valid_address("0x"));
         assert!(!valid_address("0xzz"));
         assert!(!valid_address("0x1\" }) os.exit() --"));
+        assert!(valid_signature("4520b30d_1733150000_123456"));
+        for bad in ["", ".", "..", "a/b", "a b", "x\n"] {
+            assert!(!valid_signature(bad), "{bad:?}");
+        }
     }
 }

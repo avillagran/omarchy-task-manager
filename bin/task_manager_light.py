@@ -26,14 +26,17 @@ import select
 import signal
 import stat as st
 import sys
+import threading
 import time
 
 CGROOT = "/sys/fs/cgroup"
 DIR_NAME = "omarchy-task-manager"
 MIN_BG_RSS_KB = 30 * 1024
 MIN_FREEZE_MB = 100
-SQUEEZE_MIN = 96 * 1024 * 1024
-SQUEEZE_MAX = 512 * 1024 * 1024
+# Drain of a freshly frozen app: memory.reclaim chunks, how many, deadline.
+FREEZE_DRAIN_CHUNK = 256 * 1024 * 1024
+FREEZE_DRAIN_CHUNKS = 4
+FREEZE_DRAIN_DEADLINE = 1.5
 FIELD_CAP = 256
 MAX_APPS = 256
 MAX_CLIENTS = 1024
@@ -49,21 +52,28 @@ MARKER = "frozen.json"
 HISTORY = "history.json"
 PREFS = "prefs.json"
 GOV_STATE = "governor.json"
+ANR_STATE = "anr.json"
+VEIL_STATE = "veil-sync.json"
 EMPTY_HISTORY = '{"ts":[],"cpu":[],"mem":[],"gpu":null,"cores":[],"apps":{}}'
 UID = os.getuid()
 SELF = os.getpid()
 
 # Never touch the compositor, shell, audio stack, or terminals.
 EXCLUDE_COMMS = {
-    "Hyprland", "quickshell", "pipewire", "wireplumber", "waybar", "hyprpaper",
+    "Hyprland", "quickshell", "qs", "pipewire", "wireplumber", "waybar", "hyprpaper",
     "hypridle", "hyprlock", "uwsm", "dbus-broker", "hermes", "systemd", "foot",
     "alacritty", "kitty", "ghostty", "wezterm", "bash", "zsh", "fish",
     "task-manager",
+    # Hyprland's own dialogs (ANR, permissions): freezing one leaks its EGL
+    # memory and can cascade.
+    "hyprland-dialog",
 }
 
 PREF_KEYS = {
     "barStats": "bool", "showGraphs": "bool", "graphDetail": "bool",
     "sparklines": "bool", "veils": "bool", "watchdog": "bool",
+    # Open the full card on a memory emergency (off by default).
+    "autoOpenOnPressure": "bool",
     "barMode": "mode", "cardW": "px", "cardH": "px", "sortBy": "sort",
     "watchMaxRam": "ram", "watchMaxCpu": "cpu", "engine": "engine",
 }
@@ -104,6 +114,13 @@ def read_kernel(path, cap=CAP_DEFAULT):
         os.close(fd)
 
 
+def read_kernel_exact(path, cap=CAP_DEFAULT):
+    """Like read_kernel, but returns None when the file exceeds `cap` bytes
+    (never silently truncates security-sensitive reads like /proc/PID/cmdline)."""
+    b = read_kernel(path, cap + 1)
+    return None if b is None or len(b) > cap else b
+
+
 def read_trim(path, cap=CAP_DEFAULT):
     b = read_kernel(path, cap)
     return None if b is None else b.decode("utf-8", "replace").strip()
@@ -111,14 +128,18 @@ def read_trim(path, cap=CAP_DEFAULT):
 
 def write_kernel(path, value):
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        return False
-    try:
-        os.write(fd, value.encode())
+        write_kernel_io(path, value)
         return True
     except OSError:
         return False
+
+
+def write_kernel_io(path, value):
+    """Same, raising the kernel's OSError (memory.reclaim: EINVAL =
+    unsupported argument, EAGAIN = partial reclaim)."""
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.write(fd, value.encode())
     finally:
         os.close(fd)
 
@@ -187,6 +208,27 @@ class Dir:
             except OSError:
                 pass
             return False
+
+    def missing(self, name):
+        """True only when `name` positively does not exist."""
+        try:
+            os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    def remove(self, name):
+        if not _valid_name(name):
+            return False
+        try:
+            os.unlink(name, dir_fd=self.fd)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        return True
 
     def try_lock(self, name):
         """Lock fd, None when busy; raises OSError when unusable."""
@@ -327,11 +369,18 @@ def memo_reset():
     _memo.clear()
 
 
+_MISSING = object()
+
+
 def _memo_get(kind, pid, fn):
+    # Local value: the watch loop may clear the memo while the sweep worker
+    # thread is reading it.
     key = (kind, pid)
-    if key not in _memo:
-        _memo[key] = fn(pid)
-    return _memo[key]
+    v = _memo.get(key, _MISSING)
+    if v is _MISSING:
+        v = fn(pid)
+        _memo[key] = v
+    return v
 
 
 def comm(pid):
@@ -427,7 +476,8 @@ def owned_by_us(pid):
 
 def all_pids():
     """[(pid, uid)] for every process but us, one /proc pass per memo."""
-    if "all" not in _memo:
+    rows = _memo.get("all")
+    if rows is None:
         rows = []
         for name in os.listdir("/proc"):
             if name.isdigit():
@@ -437,17 +487,18 @@ def all_pids():
                     if u >= 0:
                         rows.append((pid, u))
         _memo["all"] = rows
-    return _memo["all"]
+    return rows
 
 
 def user_comms():
-    if "families" not in _memo:
+    m = _memo.get("families")
+    if m is None:
         m = {}
         for pid, u in all_pids():
             if u == UID:
                 m.setdefault(comm(pid), []).append(pid)
         _memo["families"] = m
-    return _memo["families"]
+    return m
 
 
 def comm_family(pid):
@@ -466,20 +517,120 @@ def unit_of(cgpath):
     return cgpath.rstrip("/").rsplit("/", 1)[-1]
 
 
-def is_app_scope(unit):
-    return unit.startswith("app-") and unit.endswith(".scope")
+def scope_safe_pure(cgpath, unit, comms):
+    """A delegated leaf the freezer may stop as a whole: a .scope or .service
+    of ours, outside the session, not our own daemon, and holding no process
+    that must never stop (a shared terminal scope with `ghostty` in it stays
+    safe; `app-*.scope` and agent scopes like `t3code-acp-*.scope` qualify)."""
+    return (cg_path_ok(cgpath) and (unit.endswith(".scope") or unit.endswith(".service"))
+            and "/session.slice/" not in cgpath and not cgpath.endswith("/init.scope")
+            and "omarchy-task-manager" not in cgpath
+            and not any(c in PROTECT_COMMS or c in EXCLUDE_COMMS for c in comms))
+
+
+def scope_safe_fresh(cgpath, unit):
+    """scope_safe_pure on the live cgroup, fresh (no memo): every process of
+    the scope AND of every sub-cgroup below it, plus the shell by executable.
+    Any unreadable membership is unsafe."""
+    procs = scope_all_procs(cgpath)
+    return (procs is not None and scope_safe_pure(cgpath, unit, [fresh_comm(p) for p in procs])
+            and not any(is_shell_process(p) for p in procs))
+
+
+def scope_safe_to_freeze(cgpath, unit):
+    if not cg_path_ok(cgpath):
+        return False
+
+    def check(cg):
+        procs = scope_all_procs(cg)
+        # Membership unknown anywhere in the subtree = never safe to freeze.
+        return (procs is not None and scope_safe_pure(cg, unit, [comm(p) for p in procs])
+                and not any(is_shell_process(p) for p in procs))
+    return _memo_get("safe", cgpath, check)
 
 
 def unit_procs(cgpath):
-    raw = read_trim("%s%s/cgroup.procs" % (CGROOT, cgpath)) or ""
+    return unit_procs_opt(cgpath) or []
+
+
+def unit_procs_opt(cgpath):
+    """Members of a cgroup; None when cgroup.procs cannot be read (as opposed
+    to [] for a cgroup that is really empty)."""
+    raw = read_trim("%s%s/cgroup.procs" % (CGROOT, cgpath))
+    if raw is None:
+        return None
     return [int(x) for x in raw.split() if x.isdigit()]
+
+
+TREE_MAX_CGROUPS = 1024
+TREE_MAX_DEPTH = 16
+
+
+def tree_procs(root, children, procs):
+    """Every process of `root` and all its descendant cgroups, through
+    children(cg) (sub-cgroup names) and procs(cg) (cgroup.procs). None on ANY
+    read error or past the bounds: failed membership reads are unsafe."""
+    out, stack, seen = set(), [(root, 0)], 0
+    while stack:
+        cg, depth = stack.pop()
+        seen += 1
+        if seen > TREE_MAX_CGROUPS or depth > TREE_MAX_DEPTH:
+            return None
+        p = procs(cg)
+        kids = children(cg) if p is not None else None
+        if p is None or kids is None:
+            return None
+        out.update(p)
+        stack.extend(("%s/%s" % (cg, k), depth + 1) for k in kids)
+    return sorted(out)
+
+
+def cg_children(cg):
+    """Sub-cgroup names of `cg` (directories only); None on any error."""
+    try:
+        out = []
+        with os.scandir(CGROOT + cg) as it:
+            for e in it:
+                if e.is_dir(follow_symlinks=False):
+                    if e.name in ("", ".", "..") or "/" in e.name:
+                        return None
+                    out.append(e.name)
+        return out
+    except OSError:
+        return None
+
+
+def scope_all_procs(cgpath):
+    """Every process a freeze of `cgpath` stops (its whole subtree); None
+    when any membership is unreadable."""
+    if not cg_path_ok(cgpath):
+        return None
+    return tree_procs(cgpath, cg_children, unit_procs_opt)
+
+
+def is_shell_name(n):
+    return n in ("quickshell", "qs")
+
+
+def is_shell_process(pid):
+    """The Omarchy shell by comm OR executable (a renamed comm cannot hide
+    it); an upgraded binary reads back as "<path> (deleted)"."""
+    if is_shell_name(read_trim("/proc/%d/comm" % pid) or ""):
+        return True
+    try:
+        exe = os.readlink("/proc/%d/exe" % pid)
+    except OSError:
+        return False
+    if exe.endswith(" (deleted)"):
+        exe = exe[:-len(" (deleted)")]
+    return is_shell_name(os.path.basename(exe))
 
 
 def family_scopes(family):
     seen = []
     for p in family:
         cg = proc_cgroup(p)
-        if cg and is_app_scope(cg[1]) and all(u != cg[1] for _, u in seen):
+        if cg and all(u != cg[1] for _, u in seen) and scope_safe_to_freeze(*cg):
             seen.append(cg)
     return seen
 
@@ -508,6 +659,73 @@ def cg_write(cgpath, name, value):
     return cg_path_ok(cgpath) and write_kernel("%s%s/%s" % (CGROOT, cgpath, name), value)
 
 
+# memory.reclaim's `swappiness=` argument (Linux 6.8+): cleared the first time
+# the kernel rejects it (EINVAL), never re-tried in this process.
+_SWAPPINESS = [True]
+
+
+def swappiness_supported():
+    return _SWAPPINESS[0]
+
+
+def reclaim_swappiness(requested, swap_free_mb, supported):
+    """The swappiness to pass, if any: only with free swap/zram, a non-zero
+    request, and a kernel that takes it."""
+    return min(requested, 200) if supported and requested > 0 and swap_free_mb > 64 else None
+
+
+def reclaim_payload(nbytes, swappiness):
+    return "%d swappiness=%d" % (nbytes, swappiness) if swappiness is not None else str(nbytes)
+
+
+def reclaim_with(write, nbytes, swappiness, supported):
+    """One memory.reclaim request through `write`: on EINVAL (old kernel) the
+    argument is marked unsupported and the request retried plain at once.
+    EAGAIN (partial reclaim) is normal and not retried."""
+    try:
+        write(reclaim_payload(nbytes, swappiness))
+        return True
+    except OSError as e:
+        if swappiness is None or e.errno != errno.EINVAL:
+            return False
+    supported[0] = False
+    try:
+        write(reclaim_payload(nbytes, None))
+        return True
+    except OSError:
+        return False
+
+
+def swap_free_mb():
+    m = mem_info()
+    return max(m[4] - m[5], 0)
+
+
+def cg_reclaim(cgpath, nbytes, swappiness):
+    """Ask the kernel to reclaim `nbytes` from one of our cgroups; returns
+    the bytes actually freed."""
+    if nbytes <= 0 or not cg_path_ok(cgpath):
+        return 0
+    before = mem_current(cgpath)
+    swp = reclaim_swappiness(swappiness, swap_free_mb(), _SWAPPINESS[0])
+    path = "%s%s/memory.reclaim" % (CGROOT, cgpath)
+    reclaim_with(lambda v: write_kernel_io(path, v), nbytes, swp, _SWAPPINESS)
+    return credited_drop(before, mem_current(cgpath), nbytes)
+
+
+def credited_drop(before, after, requested):
+    """Freed bytes, never credited above the request (processes exiting
+    meanwhile also shrink memory.current)."""
+    return min(max(before - after, 0), requested)
+
+
+def vm_swappiness():
+    try:
+        return int(read_trim("/proc/sys/vm/swappiness") or "")
+    except ValueError:
+        return -1
+
+
 def signal_member(pid, family_comm, sig):
     """Pin first, then re-check comm and owner, then signal."""
     fd = pin(pid)
@@ -529,23 +747,276 @@ def signal_pid(pid, start, sig):
 
 
 # ---------- marker: what WE froze ----------
+# frozen.json: {"pids": [[pid, start]], "scopes": [cgpath], "high": {cgpath:
+# {"orig": "max"|digits, "wrote": n}}}: per frozen scope, the memory.high our
+# freeze squeeze replaced and the value it wrote (same format as the Rust
+# engine). Every transition runs under the runtime state.lock, shared with
+# the Rust engine.
+
+STATE_LOCK = "state.lock"
+LOCK_WAIT = 2.0
+_lock_tls = threading.local()
+
+
+def lock_wait(d, name, wait):
+    """flock `name` in `d`, retrying for at most `wait` s; fd or None."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fd = d.try_lock(name)
+        except OSError:
+            return None
+        if fd is not None:
+            return fd
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(.01)
+
+
+class LockUnavailable(Exception):
+    """state.lock could not be taken within LOCK_WAIT: the transition is
+    aborted, never run unlocked."""
+
+
+class state_lock:
+    """Hold state.lock (re-entrant per thread, like the Rust StateGuard).
+    Raises LockUnavailable from __enter__ when it cannot be taken."""
+
+    def __enter__(self):
+        depth = getattr(_lock_tls, "depth", 0)
+        if depth == 0:
+            d = runtime()
+            fd = lock_wait(d, STATE_LOCK, LOCK_WAIT) if d else None
+            if fd is None:
+                warn("state lock unavailable; nothing done")
+                raise LockUnavailable()
+            _lock_tls.fd = fd
+        _lock_tls.depth = depth + 1
+        return self
+
+    def __exit__(self, *exc):
+        _lock_tls.depth -= 1
+        if _lock_tls.depth == 0 and getattr(_lock_tls, "fd", None) is not None:
+            os.close(_lock_tls.fd)
+            _lock_tls.fd = None
+        return False
+
+
+def valid_high(o):
+    """A memory.high value we may write back: "max" or a byte count."""
+    return isinstance(o, str) and (o == "max" or (o.isdigit() and o.isascii() and 0 < len(o) <= 20))
+
+
+MARKER_CAP = 4096
+
+
+def marker_tidy(m):
+    """Records only for scopes still marked."""
+    scopes = set(m["scopes"])
+    m["high"] = {k: r for k, r in m["high"].items() if k in scopes}
+    m["legacy"] = [cg for cg in m.get("legacy", []) if cg in scopes and cg not in m["high"]]
+    m["scope_gen"] = {k: g for k, g in m.get("scope_gen", {}).items() if k in scopes}
+    pids = {p for p, _ in m["pids"]}
+    m["pid_gen"] = {p: g for p, g in m.get("pid_gen", {}).items() if p in pids}
+    return m
+
+
+U64_MAX = (1 << 64) - 1
+
+
+def _is_u64(v):
+    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= U64_MAX
+
+
+def _parse_u64_str(s):
+    """Parse an ASCII decimal u64 without hitting Python's int-to-str digit
+    limit (4300 digits raises ValueError if unchecked before int())."""
+    if not (isinstance(s, str) and s and s.isascii() and s.isdigit()):
+        return None
+    stripped = s.lstrip("0") or "0"
+    if len(stripped) > 20:
+        return None
+    n = int(stripped)
+    return n if n <= U64_MAX else None
+
+
+def marker_parse(v):
+    """frozen.json. v2 (a "high" key): a scope without a record was never
+    squeezed and its memory.high is never written back. v1 (no "high" key at
+    all): ownership of memory.high is ambiguous and preserved on thaw."""
+    m = {"pids": [], "scopes": [], "high": {}, "legacy": [], "gen": 0, "scope_gen": {}, "pid_gen": {}}
+    if not isinstance(v, dict):
+        return m
+    for x in (v.get("pids") if isinstance(v.get("pids"), list) else [])[:MARKER_CAP]:
+        if isinstance(x, list) and len(x) == 2 and _is_u64(x[0]) and _is_u64(x[1]):
+            m["pids"].append((x[0], x[1]))
+    m["scopes"] = [s for s in (v.get("scopes") if isinstance(v.get("scopes"), list) else [])[:MARKER_CAP]
+                   if cg_path_ok(s)]
+    g0 = v.get("gen")
+    if _is_u64(g0):
+        m["gen"] = g0
+    sg = v.get("scope_gen")
+    if isinstance(sg, dict):
+        for cg, g in list(sg.items())[:MARKER_CAP]:
+            if cg in m["scopes"] and _is_u64(g):
+                m["scope_gen"][cg] = g
+                m["gen"] = max(m["gen"], g)
+    pg = v.get("pid_gen")
+    if isinstance(pg, dict):
+        pid_set = {p for p, _ in m["pids"]}
+        for ps, g in list(pg.items())[:MARKER_CAP]:
+            pid = ps if _is_u64(ps) else _parse_u64_str(ps)
+            if pid is not None and pid in pid_set and _is_u64(g):
+                m["pid_gen"][pid] = g
+                m["gen"] = max(m["gen"], g)
+    if "high" in v:
+        high = v.get("high")
+        for cg, rec in (list(high.items())[:MARKER_CAP] if isinstance(high, dict) else []):
+            if cg in m["scopes"] and isinstance(rec, dict) and valid_high(rec.get("orig")):
+                w = rec.get("wrote")
+                if _is_u64(w):
+                    m["high"][cg] = (rec["orig"], w)
+        leg = v.get("legacy")
+        m["legacy"] = [x for x in (leg if isinstance(leg, list) else [])[:MARKER_CAP] if isinstance(x, str)]
+    else:
+        m["legacy"] = list(m["scopes"])
+    return marker_tidy(m)
+
+
+def marker_json(m):
+    scopes = set(m["scopes"])
+    pids = {p for p, _ in m["pids"]}
+    return {"pids": [list(p) for p in m["pids"]], "scopes": list(m["scopes"]),
+            "high": {cg: {"orig": o, "wrote": w} for cg, (o, w) in m["high"].items() if cg in scopes},
+            "legacy": [cg for cg in m.get("legacy", []) if cg in scopes],
+            "gen": m.get("gen", 0),
+            "scope_gen": {cg: g for cg, g in m.get("scope_gen", {}).items() if cg in scopes},
+            "pid_gen": {str(p): g for p, g in m.get("pid_gen", {}).items() if p in pids}}
+
+
+def marker_parse_strict(v):
+    """Strict schema check for persisted frozen.json: requires both `pids`
+    and `scopes` arrays, validates every container/element type, cap, and u64
+    bound, and enforces referential integrity so dangling `high`/`scope_gen`/
+    `legacy`/`pid_gen` records can never be silently dropped as empty."""
+    if not isinstance(v, dict):
+        return None
+    if "pids" not in v or "scopes" not in v:
+        return None
+    pv = v["pids"]
+    if not isinstance(pv, list) or len(pv) > MARKER_CAP:
+        return None
+    pid_set = set()
+    for x in pv:
+        if not (isinstance(x, list) and len(x) == 2 and _is_u64(x[0]) and _is_u64(x[1])):
+            return None
+        pid_set.add(x[0])
+    sv = v["scopes"]
+    if not isinstance(sv, list) or len(sv) > MARKER_CAP:
+        return None
+    scope_set = set()
+    for x in sv:
+        if not isinstance(x, str) or not cg_path_ok(x):
+            return None
+        scope_set.add(x)
+    if "gen" in v and not _is_u64(v["gen"]):
+        return None
+    if "scope_gen" in v:
+        sg = v["scope_gen"]
+        if not isinstance(sg, dict) or len(sg) > MARKER_CAP:
+            return None
+        for cg, g in sg.items():
+            if not isinstance(cg, str) or not cg_path_ok(cg) or cg not in scope_set or not _is_u64(g):
+                return None
+    if "pid_gen" in v:
+        pg = v["pid_gen"]
+        if not isinstance(pg, dict) or len(pg) > MARKER_CAP:
+            return None
+        for ps, g in pg.items():
+            pid = _parse_u64_str(ps)
+            if pid is None or pid not in pid_set or not _is_u64(g):
+                return None
+    if "high" in v:
+        hv = v["high"]
+        if not isinstance(hv, dict) or len(hv) > MARKER_CAP:
+            return None
+        for cg, rec in hv.items():
+            if (not isinstance(cg, str) or not cg_path_ok(cg) or cg not in scope_set
+                    or not isinstance(rec, dict) or not valid_high(rec.get("orig"))
+                    or not _is_u64(rec.get("wrote"))):
+                return None
+    if "legacy" in v:
+        lv = v["legacy"]
+        if not isinstance(lv, list) or len(lv) > MARKER_CAP:
+            return None
+        for x in lv:
+            if not isinstance(x, str) or not cg_path_ok(x) or x not in scope_set:
+                return None
+    return marker_parse(v)
+
+
+def marker_load_opt():
+    """frozen.json, telling "no file" (empty marker) from "could not read or
+    parse it" (None)."""
+    d = runtime()
+    if not d:
+        return None
+    text = d.read_string(MARKER)
+    if text is None:
+        return marker_parse({}) if d.missing(MARKER) else None
+    try:
+        v = json.loads(text)
+    except ValueError:
+        return None
+    return marker_parse_strict(v)
+
+
+def marker_load():
+    m = marker_load_opt()
+    return m if m is not None else marker_parse({})
+
+
+def marker_store(m):
+    """Persist frozen.json; False when oversized (> READ_CAP) or write fails."""
+    d = runtime()
+    if not d:
+        return False
+    data = json.dumps(marker_json(m), separators=(",", ":")).encode()
+    if len(data) > READ_CAP:
+        return False
+    return bool(d.write_atomic(MARKER, data))
+
 
 def marker_read():
-    v = read_json(runtime(), MARKER)
-    pids, scopes = [], []
-    if isinstance(v, dict):
-        for x in (v.get("pids") or [])[:4096]:
-            if (isinstance(x, list) and len(x) == 2 and all(isinstance(n, int) for n in x)):
-                pids.append((x[0], x[1]))
-        scopes = [s for s in (v.get("scopes") or [])[:4096] if cg_path_ok(s)]
-    return pids, scopes
+    m = marker_load()
+    return m["pids"], m["scopes"]
 
 
-def marker_write(pids, scopes):
-    d = runtime()
-    if d:
-        d.write_atomic(MARKER, json.dumps({"pids": [list(p) for p in pids], "scopes": scopes},
-                                          separators=(",", ":")).encode())
+def marker_try_update(fn):
+    """Read-modify-write of frozen.json under the shared state lock. None when
+    the lock could not be taken, frozen.json could not be read, `fn` returned
+    False (e.g. capacity reached), or the write failed."""
+    try:
+        with state_lock():
+            m = marker_load_opt()
+            if m is None:
+                return None
+            before = marker_json(m)
+            if fn(m) is False:
+                return None
+            marker_tidy(m)
+            if marker_json(m) != before and not marker_store(m):
+                return None
+            return m
+    except LockUnavailable:
+        return None
+
+
+def marker_update(fn):
+    def wrap(m):
+        fn(m)
+        return True
+    return marker_try_update(wrap)
 
 
 def marker_pids():
@@ -558,46 +1029,427 @@ def marker_units():
 
 def marker_add(pid):
     s = start_time(pid)
-    if s is None:
-        return
-    pids, scopes = marker_read()
-    marker_write([p for p in pids if p[0] != pid] + [(pid, s)], scopes)
+    if s is not None:
+        marker_add_pid(pid, s)
+
+
+def marker_add_pid_gen(pid, start):
+    """Record a stopped pid (enforcing MARKER_CAP) and bump its generation."""
+    out = [None]
+
+    def f(m):
+        already = any(p == pid for p, _ in m["pids"])
+        if not already and len(m["pids"]) >= MARKER_CAP:
+            return False
+        m["pids"] = [p for p in m["pids"] if p[0] != pid] + [(pid, start)]
+        m["gen"] = min(m.get("gen", 0) + 1, U64_MAX)
+        m["pid_gen"][pid] = m["gen"]
+        out[0] = m["gen"]
+        return True
+    return out[0] if marker_try_update(f) is not None else None
+
+
+def marker_add_pid(pid, start):
+    """Record a stopped pid; False when frozen.json could not be updated."""
+    return marker_add_pid_gen(pid, start) is not None
 
 
 def marker_remove(pid):
-    pids, scopes = marker_read()
-    marker_write([p for p in pids if p[0] != pid], scopes)
+    def f(m):
+        m["pids"] = [p for p in m["pids"] if p[0] != pid]
+    return marker_update(f) is not None
+
+
+def marker_add_scope_gen(cgpath):
+    """Record a frozen scope (enforcing MARKER_CAP) and bump its generation."""
+    out = [None]
+
+    def f(m):
+        already = cgpath in m["scopes"]
+        if not already and len(m["scopes"]) >= MARKER_CAP:
+            return False
+        if not already:
+            m["scopes"].append(cgpath)
+        m["gen"] = min(m.get("gen", 0) + 1, U64_MAX)
+        m["scope_gen"][cgpath] = m["gen"]
+        out[0] = m["gen"]
+        return True
+    return out[0] if marker_try_update(f) is not None else None
 
 
 def marker_add_scope(cgpath):
-    pids, scopes = marker_read()
-    if cgpath not in scopes:
-        scopes.append(cgpath)
-    marker_write(pids, scopes)
+    """Record a frozen scope; False when frozen.json could not be updated."""
+    return marker_add_scope_gen(cgpath) is not None
 
 
-def marker_remove_scope(cgpath):
-    pids, scopes = marker_read()
-    marker_write(pids, [s for s in scopes if s != cgpath])
+# What the kernel says about a marked scope or pid.
+SEEN_GONE, SEEN_RUNNING, SEEN_STOPPED, SEEN_UNKNOWN = "gone", "running", "stopped", "unknown"
+
+
+def scope_seen(cg):
+    try:
+        os.stat(CGROOT + cg)
+    except FileNotFoundError:
+        return SEEN_GONE
+    except OSError:
+        return SEEN_UNKNOWN
+    freeze = read_trim("%s%s/cgroup.freeze" % (CGROOT, cg))
+    events = read_trim("%s%s/cgroup.events" % (CGROOT, cg))
+    if freeze is None or events is None:
+        return SEEN_UNKNOWN
+    if freeze == "0" and "frozen 1" not in events.splitlines():
+        return SEEN_RUNNING
+    return SEEN_STOPPED
+
+
+def parse_state_start(stat):
+    i = stat.rfind(")")
+    if i < 0:
+        return None
+    f = stat[i + 1:].split()
+    if not f:
+        return None
+    try:
+        start = int(f[19])
+    except (IndexError, ValueError):
+        start = None
+    return f[0][:1], start
+
+
+SIGSTOP_BIT = 1 << (19 - 1)
+
+
+def sigstop_pending(status):
+    """SIGSTOP pending in /proc/PID/status SigPnd:/ShdPnd: (delivered, not
+    acted on yet); None when neither mask can be read."""
+    seen = False
+    for line in (status or "").splitlines():
+        key, _, val = line.partition(":")
+        if key in ("SigPnd", "ShdPnd"):
+            try:
+                mask = int(val.strip(), 16)
+            except ValueError:
+                return None
+            seen = True
+            if mask & SIGSTOP_BIT:
+                return True
+    return False if seen else None
+
+
+def status_stopped(status):
+    for line in (status or "").splitlines():
+        if line.startswith("State:"):
+            v = line[6:].strip()
+            return bool(v) and v[0] in ("T", "t")
+    return False
+
+
+def classify_pid_pair(stat1, gone, status, stat2, start):
+    """What the kernel says about a marked pid, from stat1 before status,
+    whether /proc/PID is gone, status text, and stat2 re-read AFTER status
+    so a SIGSTOP landing between stat1 and status is never dropped."""
+    if stat1 is None:
+        return SEEN_GONE if gone else SEEN_UNKNOWN
+    r = parse_state_start(stat1)
+    if r is None:
+        return SEEN_UNKNOWN
+    state, st_ = r
+    if state in ("Z", "X") or (st_ is not None and st_ != start):
+        return SEEN_GONE
+    if st_ is None:
+        return SEEN_UNKNOWN
+    if state in ("T", "t") or status_stopped(status):
+        return SEEN_STOPPED
+    pnd = sigstop_pending(status)
+    if pnd is True:
+        return SEEN_STOPPED
+    if pnd is False:
+        if stat2 is None:
+            return SEEN_GONE if gone else SEEN_UNKNOWN
+        r2 = parse_state_start(stat2)
+        if r2 is None:
+            return SEEN_UNKNOWN
+        s2, st2 = r2
+        if s2 in ("Z", "X") or (st2 is not None and st2 != start):
+            return SEEN_GONE
+        if st2 is None:
+            return SEEN_UNKNOWN
+        return SEEN_STOPPED if s2 in ("T", "t") else SEEN_RUNNING
+    return SEEN_GONE if gone else SEEN_UNKNOWN
+
+
+def classify_pid(stat, gone, status, start):
+    return classify_pid_pair(stat, gone, status, stat, start)
+
+
+def proc_gone(pid):
+    try:
+        os.stat("/proc/%d" % pid)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def pid_seen(pid, start):
+    stat1 = read_trim("/proc/%d/stat" % pid, CAP_STATUS)
+    status = read_trim("/proc/%d/status" % pid, CAP_STATUS) if stat1 is not None else None
+    first = classify_pid(stat1, False, status, start)
+    stat2 = read_trim("/proc/%d/stat" % pid, CAP_STATUS) if first == SEEN_RUNNING else stat1
+    gone = (stat1 is None or status is None or stat2 is None) and proc_gone(pid)
+    return classify_pid_pair(stat1, gone, status, stat2, start)
+
+
+def reconcile_pure(m, scope, pid):
+    """Drop marker entries the kernel contradicts (vanished or externally
+    resumed scopes; pids gone, reused or running again); keep the ones we
+    cannot read now. Returns (next, thawed scopes that still exist)."""
+    nxt = {"pids": [], "scopes": [], "high": dict(m["high"]), "legacy": list(m.get("legacy", [])),
+           "gen": m.get("gen", 0), "scope_gen": dict(m.get("scope_gen", {})),
+           "pid_gen": dict(m.get("pid_gen", {}))}
+    thawed = []
+    for cg in m["scopes"]:
+        seen = scope(cg)
+        if seen == SEEN_RUNNING:
+            thawed.append(cg)
+        elif seen != SEEN_GONE:
+            nxt["scopes"].append(cg)
+    nxt["pids"] = [(p, s) for p, s in m["pids"] if pid(p, s) in (SEEN_STOPPED, SEEN_UNKNOWN)]
+    return marker_tidy(nxt), thawed
+
+
+def reconcile_markers():
+    """Reconcile frozen.json with the kernel (under the state lock), so a
+    stale entry can never keep the ANR dialog off forever."""
+    try:
+        with state_lock():
+            m = marker_load_opt()
+            if m is None or (not m["scopes"] and not m["pids"]):
+                return
+            nxt, thawed = reconcile_pure(m, scope_seen, pid_seen)
+            for cg in thawed:
+                # Resumed by someone else: our squeeze must not starve it. A
+                # limit we could not put back keeps its record for later.
+                if not restore_scope_high(cg, m):
+                    nxt["scopes"].append(cg)
+                    if cg in m["high"]:
+                        nxt["high"][cg] = m["high"][cg]
+                    if cg in m.get("legacy", []):
+                        nxt["legacy"].append(cg)
+                    if cg in m.get("scope_gen", {}):
+                        nxt["scope_gen"][cg] = m["scope_gen"][cg]
+            if marker_json(nxt) != marker_json(m):
+                marker_store(nxt)
+    except LockUnavailable:
+        return
+
+
+HIGH_ALIGN = 64 * 1024
+
+
+def align_high(v):
+    """memory.high is page-granular; 64 KiB-aligned values read back exactly
+    on 4K/16K/64K pages, which is how our own value is recognised."""
+    return v & ~(HIGH_ALIGN - 1)
+
+
+def high_restore_value(cur, rec, legacy, legacy_floor):
+    """What a thaw writes back to memory.high, if anything: the recorded
+    original while the live value is still ours. A legacy v1 marker wrote a
+    variable clamp(cur/4, 96M, 512M) without recording the original, so
+    ambiguous v1 limits are preserved rather than guessing "max". A v2 scope
+    without a record was never touched: nothing."""
+    try:
+        cur = int(cur)
+    except (TypeError, ValueError):
+        return None
+    if rec is not None:
+        return rec[0] if cur == rec[1] else None
+    return None
+
+
+HIGH_DONE, HIGH_FAIL, HIGH_AMBIGUOUS = "done", "fail", "ambiguous"
+
+
+def high_plan(exists, cur, rec, legacy, floor):
+    """HIGH_DONE (nothing of ours left), HIGH_AMBIGUOUS (legacy v1 finite
+    limit preserved), HIGH_FAIL (cannot tell now: keep the record) or the
+    value to write. `exists` False = vanished, None = unreadable."""
+    if rec is None and not legacy:
+        return HIGH_DONE
+    if exists is False:
+        return HIGH_DONE
+    if exists is None or cur is None:
+        return HIGH_FAIL
+    if rec is None and legacy:
+        return HIGH_AMBIGUOUS if cur.isdigit() else HIGH_DONE
+    v = high_restore_value(cur, rec, legacy, floor)
+    return HIGH_DONE if v is None else v
+
+
+def cg_exists(cg):
+    try:
+        os.stat(CGROOT + cg)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def restore_scope_high(cg, m):
+    """Undo our freeze squeeze on `cg` (per `m`'s record). True only when
+    nothing of ours is left: not ours, vanished, changed since, ambiguous
+    legacy limit preserved, or the original was written back."""
+    cur = read_trim("%s%s/memory.high" % (CGROOT, cg))
+    plan = high_plan(cg_exists(cg), cur, m["high"].get(cg),
+                     cg in m.get("legacy", []), MemProfile.current().freeze_floor_bytes())
+    if plan == HIGH_DONE:
+        return True
+    if plan == HIGH_AMBIGUOUS:
+        warn("preserving memory.high=%s on legacy frozen scope %s (pre-v2 marker has no recorded original limit)"
+             % (cur, unit_of(cg)))
+        return True
+    if plan == HIGH_FAIL:
+        return cg_exists(cg) is False
+    return cg_write(cg, "memory.high", plan) or cg_exists(cg) is False
+
+
+def squeeze_record(m, cg, cur, v):
+    """Record (orig, wrote) for a squeeze of `cg` to `v`; the value to write,
+    or None (not ours any more, original unknown, already as tight)."""
+    if cg not in m["scopes"] or not valid_high(cur):
+        return None
+    rec = m["high"].get(cg)
+    if rec is not None and cur.isdigit() and int(cur) == rec[1]:
+        orig = rec[0]       # re-squeeze: keep the first original
+    else:
+        if cur.isdigit() and int(cur) <= v:
+            return None
+        orig = cur
+    m["high"][cg] = (orig, v)
+    return v
+
+
+def squeeze_high(cg, floor):
+    """Lower memory.high of a scope we froze, all under the state lock: the
+    scope must still be marked AND live-frozen, what the write replaces is
+    recorded BEFORE the write, and a failed write drops the record again. A
+    limit already at or below the target is left alone, never recorded."""
+    try:
+        with state_lock():
+            if not scope_frozen(cg):
+                return False        # thawed meanwhile
+            v = align_high(floor)
+            cur = read_trim("%s%s/memory.high" % (CGROOT, cg))
+            m = marker_load_opt()
+            if m is None:
+                return False
+            before = marker_json(m)
+            w = squeeze_record(m, cg, cur, v)
+            if w is None:
+                return True         # untouched
+            changed = marker_json(m) != before
+            if changed and not marker_store(m):
+                return False
+            if cg_write(cg, "memory.high", str(w)):
+                return True
+            if changed:
+                marker_store(marker_parse(before))
+            return False
+    except LockUnavailable:
+        return False
+
+
+def cg_within(cg, scope):
+    """`cg` is `scope` or one of its sub-cgroups."""
+    return cg == scope or cg.startswith(scope + "/")
+
+
+def cg_overlaps(a, b):
+    """True when two cgroup paths overlap (equal, ancestor, or descendant)."""
+    return cg_within(a, b) or cg_within(b, a)
+
+
+def scope_fully_frozen(cgpath):
+    """True only once cgroup.freeze=1 AND cgroup.events confirms `frozen 1`."""
+    if not scope_frozen(cgpath):
+        return False
+    ev = read_trim("%s%s/cgroup.events" % (CGROOT, cgpath)) or ""
+    return any(l.strip() == "frozen 1" for l in ev.splitlines())
+
+
+def frozen_addrs_pure(wins, m, pid_live, cgroup_of, scope_live):
+    """Addresses (of (pid, address) pairs) whose process WE froze AND that are
+    still frozen right now: a marked, live-stopped pid, or a pid inside a
+    marked scope whose freeze completed (`frozen 1`)."""
+    live_scopes = [cg for cg in m["scopes"] if scope_live(cg)]
+    out = set()
+    for pid, addr in wins:
+        if any(p == pid and pid_live(p, s) for p, s in m["pids"]):
+            out.add(addr)
+            continue
+        cg = cgroup_of(pid)
+        if cg and any(cg_within(cg, s) for s in live_scopes):
+            out.add(addr)
+    return out
+
+
+def pid_fully_stopped_stat(stat, start):
+    """True only when /proc/<pid>/stat confirms the same process is ACTUALLY
+    stopped ('T'/'t'), not merely queued with a pending SIGSTOP."""
+    r = parse_state_start(stat) if stat is not None else None
+    return r is not None and r[0] in ("T", "t") and r[1] == start
+
+
+def pid_fully_stopped(pid, start):
+    return pid_fully_stopped_stat(read_trim("/proc/%d/stat" % pid, CAP_STATUS), start)
+
+
+def frozen_window_addrs(wins):
+    m = marker_load_opt()
+    if m is None:
+        return set()
+    return frozen_addrs_pure(wins, m, pid_fully_stopped,
+                             lambda p: (proc_cgroup(p) or (None,))[0], scope_fully_frozen)
 
 
 # ---------- Hyprland ----------
 
-def _instance_dir(rt):
+def valid_signature(sig):
+    """One path component of printable ASCII (Hyprland's runtime dir name)."""
+    return (isinstance(sig, str) and 0 < len(sig) <= 128 and sig not in (".", "..")
+            and all(0x21 <= ord(c) < 0x7F and c != "/" for c in sig))
+
+
+def _instance_sig(rt):
     def ok(sig):
-        return (sig and "/" not in sig and sig != ".."
-                and os.path.exists("%s/hypr/%s/.socket.sock" % (rt, sig)))
+        return valid_signature(sig) and os.path.exists("%s/hypr/%s/.socket.sock" % (rt, sig))
     cur = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
     if ok(cur):
-        return "%s/hypr/%s" % (rt, cur)
+        return cur
     try:
         names = sorted(os.listdir(rt + "/hypr"))
     except OSError:
         return None
     for n in names:
         if ok(n):
-            return "%s/hypr/%s" % (rt, n)
+            return n
     return None
+
+
+def _instance_dir(rt):
+    sig = _instance_sig(rt)
+    return "%s/hypr/%s" % (rt, sig) if sig else None
+
+
+def instance_signature():
+    """The compositor instance we talk to (None: no live compositor)."""
+    try:
+        return _instance_sig(xdg_runtime())
+    except OSError:
+        return None
 
 
 def _socket(name):
@@ -662,20 +1514,105 @@ def hypr_dispatch(lua):
     return bool(r) and r.strip() == "ok"
 
 
+def valid_option(opt):
+    """Option names as Hyprland prints them: the only shape sent to getoption."""
+    return (isinstance(opt, str) and 0 < len(opt) <= 64
+            and all(c in "abcdefghijklmnopqrstuvwxyz0123456789_:.-" for c in opt))
+
+
+def _get_option(opt):
+    if not valid_option(opt):
+        return None
+    r = hypr_request("j/getoption " + opt, 4096)
+    try:
+        v = json.loads(r) if r else None
+    except ValueError:
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def parse_option_bool(v):
+    if isinstance(v.get("bool"), bool):
+        return v["bool"]
+    n = v.get("int")
+    return n != 0 if isinstance(n, int) and not isinstance(n, bool) else None
+
+
+def hypr_get_option_bool(opt):
+    v = _get_option(opt)
+    return parse_option_bool(v) if v else None
+
+
+def hypr_get_option_int(opt):
+    v = _get_option(opt)
+    n = v.get("int") if v else None
+    return n if isinstance(n, int) and not isinstance(n, bool) else None
+
+
+def safe_command(c):
+    """One batch command: printable ASCII only, so no newline, `;` (the batch
+    separator) or control character can split or extend it."""
+    return (isinstance(c, str) and 0 < len(c) <= 1024
+            and all(0x20 <= ord(ch) < 0x7F and ch != ";" for ch in c))
+
+
+def hypr_eval(lua):
+    """Runtime Lua (hl.config): never touches the user's files."""
+    if not safe_command(lua):
+        return False
+    r = hypr_request("eval " + lua, 4096)
+    return bool(r) and r.strip() == "ok"
+
+
+BATCH_MAX = 64
+
+
+def batch_request(cmds):
+    if not cmds or len(cmds) > BATCH_MAX or not all(safe_command(c) for c in cmds):
+        return None
+    return "[[BATCH]]" + ";".join(cmds)
+
+
+def batch_ok(reply, expected):
+    """Exactly `expected` replies, every one "ok" (a short reply means
+    commands were dropped)."""
+    toks = (reply or "").split()
+    return expected > 0 and len(toks) == expected and all(t == "ok" for t in toks)
+
+
+def hypr_batch(cmds):
+    """Several commands per socket round trip, in chunks of BATCH_MAX."""
+    ok = True
+    for i in range(0, len(cmds), BATCH_MAX):
+        req = batch_request(cmds[i:i + BATCH_MAX])
+        if req is None:
+            return False
+        r = hypr_request(req, 64 * 1024)
+        ok = ok and bool(r) and batch_ok(r, len(cmds[i:i + BATCH_MAX]))
+    return ok
+
+
 def _i(v):
     return v if isinstance(v, int) and not isinstance(v, bool) else 0
 
 
-def monitors():
-    arr = hypr_query("monitors")
+def parse_monitors(arr):
+    """j/monitors. `client.monitor` is the monitor `id` (NOT the array index:
+    ids are not contiguous after a hotplug)."""
     mons = []
     for m in (arr if isinstance(arr, list) else [])[:64]:
         if not isinstance(m, dict) or not isinstance(m.get("name"), str):
             continue
-        ws = m.get("activeWorkspace")
+        ws, sp = m.get("activeWorkspace"), m.get("specialWorkspace")
+        special = _i(sp.get("id")) if isinstance(sp, dict) else 0
+        sname = sp.get("name") if isinstance(sp, dict) and isinstance(sp.get("name"), str) else ""
+        mid = m.get("id")
         mons.append({
+            "id": mid if isinstance(mid, int) and not isinstance(mid, bool) else -1,
             "name": cap_str(m["name"]),
             "active_ws": _i(ws.get("id")) if isinstance(ws, dict) else 0,
+            "special_ws": special,
+            "special_name": cap_str(sname) if special else "",
             "x": _i(m.get("x")), "y": _i(m.get("y")),
             "focused": m.get("focused") is True,
             "w": _i(m.get("width")), "h": _i(m.get("height")),
@@ -683,8 +1620,16 @@ def monitors():
     return mons
 
 
+def monitors():
+    return parse_monitors(hypr_query("monitors"))
+
+
 def clients(mons):
-    arr = hypr_query("clients")
+    return parse_wins(hypr_query("clients"), mons)
+
+
+def parse_wins(arr, mons):
+    by_id = {m["id"]: m["name"] for m in mons}
     wins = []
     for c in (arr if isinstance(arr, list) else [])[:MAX_CLIENTS]:
         if not isinstance(c, dict) or c.get("mapped") is False:
@@ -694,7 +1639,7 @@ def clients(mons):
         if not (isinstance(at, list) and isinstance(size, list) and _i(pid) > 0
                 and valid_address(addr)):
             continue
-        mi = _i(c.get("monitor")) if c.get("monitor") is not None else -1
+        mid = c.get("monitor")
         ws = c.get("workspace")
         title = c.get("title") if isinstance(c.get("title"), str) else ""
         cls = c.get("class") if isinstance(c.get("class"), str) else ""
@@ -703,23 +1648,91 @@ def clients(mons):
             "x": _i(at[0]) if at else 0, "y": _i(at[1]) if len(at) > 1 else 0,
             "w": _i(size[0]) if size else 0, "h": _i(size[1]) if len(size) > 1 else 0,
             "ws": _i(ws.get("id")) if isinstance(ws, dict) else 0,
-            "mon": mons[mi]["name"] if 0 <= mi < len(mons) else "",
+            "mon": by_id.get(mid, "") if isinstance(mid, int) and not isinstance(mid, bool) else "",
             "pinned": c.get("pinned") is True,
             "title": title[:60], "class": cls[:128], "_pid": pid,
+            "_fs": fs_covering(c.get("fullscreen")),
         })
     return wins
 
 
-def windows_by_pid(mons):
+def _flag(v):
+    if isinstance(v, bool):
+        return v
+    return isinstance(v, int) and v > 0
+
+
+def fs_covering(v):
+    """Hyprland's `fullscreen` field: 0 none, 1 maximized, 2 fullscreen, 3
+    both (older builds: a bool). Only real fullscreen covers the workspace."""
+    if isinstance(v, bool):
+        return v
+    return isinstance(v, int) and v >= 2
+
+
+def group_by_pid(wins):
     by = {}
-    for w in clients(mons):
+    for w in wins:
+        w.pop("_fs", None)
         by.setdefault(w.pop("_pid"), []).append(w)
     return by
 
 
+def windows_by_pid(mons):
+    return group_by_pid(clients(mons))
+
+
+FOCUS_UNKNOWN, FOCUS_EMPTY = None, 0
+
+
+def all_client_pids_from(raw):
+    """Complete set of mapped client pids (no MAX_CLIENTS cap, for safety
+    checks). None if the reply is not a list or any mapped client lacks a
+    valid positive integer pid."""
+    if not isinstance(raw, list):
+        return None
+    out = set()
+    for c in raw:
+        if not isinstance(c, dict):
+            return None
+        if c.get("mapped") is False:
+            continue
+        p = c.get("pid")
+        if not (isinstance(p, int) and not isinstance(p, bool) and p > 0):
+            return None
+        out.add(p)
+    return out
+
+
+def parse_focus(v):
+    """j/activewindow -> pid (> 0), FOCUS_EMPTY (genuinely empty workspace
+    reply) or FOCUS_UNKNOWN (partial window object or IPC failure)."""
+    if not isinstance(v, dict):
+        return FOCUS_UNKNOWN
+    p = v.get("pid")
+    if isinstance(p, int) and not isinstance(p, bool) and p > 0:
+        return p
+    if not v:
+        return FOCUS_EMPTY
+    empty_keys = {"address", "class", "title", "initialClass", "initialTitle"}
+    for k, val in v.items():
+        if k == "pid":
+            if val is not None and not (isinstance(val, int) and not isinstance(val, bool) and val == 0):
+                return FOCUS_UNKNOWN
+        elif k in empty_keys:
+            if val is not None and val != "":
+                return FOCUS_UNKNOWN
+        else:
+            return FOCUS_UNKNOWN
+    return FOCUS_EMPTY
+
+
+def focus_state():
+    return parse_focus(hypr_query("activewindow"))
+
+
 def focused_pid():
-    v = hypr_query("activewindow")
-    return v.get("pid") if isinstance(v, dict) and _i(v.get("pid")) > 0 else None
+    return focus_state() or None
 
 
 # ---------- memory and pressure ----------
@@ -813,8 +1826,21 @@ def _env_num(name, dflt):
 
 
 def crit_avail_pct():
-    v = _env_num("TM_CRIT_AVAIL_PCT", None)
-    return v if v is not None else 100.0 - min(max(pref_num("watchMaxRam", 94.0), 50.0), 99.0)
+    """Free-RAM % under which the watchdog trips: env, else the saved
+    watchMaxRam, else the RAM-adaptive default (MemProfile)."""
+    env = _env_num("TM_CRIT_AVAIL_PCT", None)
+    if env is not None:
+        return env      # never touches prefs.json
+    saved = read_prefs().get("watchMaxRam")
+    return crit_avail_from(None, float(saved) if isinstance(saved, int) else None,
+                           MemProfile.current().default_max_ram_pct)
+
+
+def crit_avail_from(env, saved_max_ram, default_max_ram):
+    if env is not None:
+        return env
+    v = saved_max_ram if saved_max_ram is not None else float(default_max_ram)
+    return 100.0 - min(max(v, 50.0), 99.0)
 
 
 def crit_cpu_pct():
@@ -889,7 +1915,7 @@ def collect_background(by_pid, marks):
     for name, (rkb, skb, pids) in groups.items():
         biggest = max(pids, key=rss_kb)
         cg = proc_cgroup(biggest)
-        if cg and is_app_scope(cg[1]):
+        if cg and scope_safe_to_freeze(*cg):
             mech, unit, frozen = "scope", cg[1], scope_frozen(cg[0]) or cg[1] in units
         else:
             mech, unit, frozen = "signal", "", biggest in marks and pid_stopped(biggest)
@@ -962,7 +1988,14 @@ def cmd_state(brief=False):
     """`state --brief`: what the bar and the veils need while the card is
     closed (windowed apps and their frozen state), without walking /proc."""
     mons = monitors()
-    by_pid = windows_by_pid(mons)
+    wins = clients(mons)
+    # A fullscreen window on a monitor's active workspace covers it: the
+    # card hides veils there unless that window is itself frozen.
+    for m in mons:
+        fs = next((w["addr"] for w in wins if w["_fs"] and w["ws"] == m["active_ws"]
+                   and w["mon"] == m["name"]), "")
+        m["fullscreen"], m["fs_addr"] = bool(fs), fs
+    by_pid = group_by_pid(wins)
     apps, marks = app_rows(by_pid, brief)
     background = [] if brief else collect_background(by_pid, marks)
     system = [] if brief else collect_system(by_pid)
@@ -993,8 +2026,10 @@ def cmd_state(brief=False):
     out({
         "engine": "python",
         "mem": {"total_mb": total, "avail_mb": avail, "psi_some10": round(psi, 2),
-                "swap_total_mb": swap_total, "swap_used_mb": swap_used},
-        "pressure": {"avail_pct": round(avail_pct, 1), "critical": critical},
+                "swap_total_mb": swap_total, "swap_used_mb": swap_used,
+                "swappiness": vm_swappiness()},
+        "pressure": {"avail_pct": round(avail_pct, 1), "critical": critical,
+                     "default_max_ram": MemProfile.for_total_mb(total).default_max_ram_pct},
         "zswap": {"available": zs_avail, "enabled": zs_on, "zram": zram},
         "governor": gov,
         "now": now_from_history(),
@@ -1024,50 +2059,266 @@ def parse_target(arg):
 
 
 def verify(t):
+    """Pin the pid and compare its start time. Returns (pin, start): keep the
+    pin open while acting on the pid. Exits 3 when it is gone or reused."""
     pid, start = t
     fd = pin(pid)
     now = start_time(pid)
     if fd is None or now is None or (start is not None and start != now):
         warn("pid %d is gone or was reused; nothing done" % pid)
         sys.exit(3)
-    fd.close()
-    return now
+    return fd, now
+
+
+def fresh_comm(pid):
+    """comm straight from /proc (no memo): identity re-checks."""
+    return read_trim("/proc/%d/comm" % pid) or ""
+
+
+def protected_pure(pid, owned, comm_, cgpath):
+    """Never a freeze target: init, foreign pids, the compositor/shell/audio/
+    terminals, Hyprland's dialogs, the session, our own daemon. An unknown
+    cgroup fails closed."""
+    return (pid <= 1 or not owned or comm_ in EXCLUDE_COMMS or comm_ in PROTECT_COMMS
+            or cgpath is None or "/session.slice/" in cgpath or cgpath.endswith("/init.scope")
+            or "omarchy-task-manager" in cgpath)
+
+
+def is_protected_pid(pid):
+    cg = proc_cgroup(pid)
+    return (protected_pure(pid, owned_by_us(pid), fresh_comm(pid), cg[0] if cg else None)
+            or is_shell_process(pid))
+
+
+def refuse_protected(pid):
+    if is_protected_pid(pid):
+        warn("pid %d is protected; nothing done" % pid)
+        sys.exit(4)
+
+
+def _freeze_write(cg, on):
+    """cgroup.freeze; True only when the write took."""
+    return cg_write(cg, "cgroup.freeze", "1" if on else "0")
+
+
+def _mark_scope(cg):
+    return marker_add_scope_gen(cg)
+
+
+def _members(cg):
+    """Every process the scope's freeze covers (its whole subtree)."""
+    return scope_all_procs(cg) or []
+
+
+def _stop_member(pid, c):
+    """SIGSTOP one family member, pinned and re-verified: its start time."""
+    fd = pin(pid)
+    if not fd:
+        return None
+    try:
+        if fresh_comm(pid) != c or is_protected_pid(pid):
+            return None
+        st_ = start_time(pid)
+        if st_ is None or not fd.signal(signal.SIGSTOP):
+            return None
+        return st_
+    finally:
+        fd.close()
+
+
+def _cont_member(pid, st_):
+    return signal_pid(pid, st_, signal.SIGCONT)
+
+
+def _mark_pid(pid, st_):
+    return marker_add_pid_gen(pid, st_)
+
+
+def _drain_and_squeeze(cg, deadline):
+    # Drain: the frozen app's pages go to zram/swap NOW (swappiness=200
+    # ignores vm.swappiness=1), then memory.high holds it near the floor.
+    floor = MemProfile.current().freeze_floor_bytes()
+    freed = drain_frozen(cg, floor, deadline)
+    if freed:
+        sys.stderr.write("freeze: drained %d MB from %s\n" % (freed >> 20, unit_of(cg)))
+    if mem_current(cg) > 0:
+        squeeze_high(cg, floor)
+
+
+def freeze_members(c, prepare, gens_out=None):
+    """Freeze an app family (see the Rust freeze_members). Phase 1 under the
+    state lock (none within LOCK_WAIT: nothing at all): `prepare()` (ANR
+    suppression and re-verification; None aborts) and every freeze write
+    with its marker; a freeze or stop whose record cannot be written is
+    rolled back at once. Only scopes whose freeze write TOOK cover their
+    members: a scope that failed to freeze falls back to SIGSTOP. Phase 2
+    drains/squeezes only the frozen scopes. Returns (pids, scopes)."""
+    stopped_pids, stopped_scopes = [], []
+    try:
+        with state_lock():
+            got = prepare()
+            if got is None:
+                return stopped_pids, stopped_scopes
+            family, scopes = got
+            for cg, _ in scopes:
+                if not _freeze_write(cg, True):
+                    continue
+                g = _mark_scope(cg)
+                if not g and not _freeze_write(cg, False):
+                    g = _mark_scope(cg)
+                if g:
+                    stopped_scopes.append(cg)
+                    if gens_out is not None and isinstance(g, int) and not isinstance(g, bool):
+                        gens_out.setdefault("scope_gen", {})[cg] = g
+                else:
+                    warn("could not record the freeze of %s; thawed it back" % unit_of(cg))
+            scoped = {p for cg in stopped_scopes for p in _members(cg)}
+            for p in family:
+                if p in scoped:
+                    continue
+                st_ = _stop_member(p, c)
+                if st_ is None:
+                    continue
+                g = _mark_pid(p, st_)
+                if not g and not _cont_member(p, st_):
+                    g = _mark_pid(p, st_)
+                if g:
+                    stopped_pids.append((p, st_))
+                    if gens_out is not None and isinstance(g, int) and not isinstance(g, bool):
+                        gens_out.setdefault("pid_gen", {})[p] = g
+                else:
+                    warn("could not record the stop of pid %d; resumed it" % p)
+    except LockUnavailable:
+        return stopped_pids, stopped_scopes
+    deadline = time.monotonic() + FREEZE_DRAIN_DEADLINE
+    for cg in stopped_scopes:
+        _drain_and_squeeze(cg, deadline)
+    return stopped_pids, stopped_scopes
 
 
 def freeze_family(pid):
     c = comm(pid)
     family = comm_family(pid)
-    scopes = family_scopes(family)
-    stopped_pids, stopped_scopes = [], []
-    for cgpath, _ in scopes:
-        if cg_write(cgpath, "cgroup.freeze", "1"):
-            marker_add_scope(cgpath)
-            stopped_scopes.append(cgpath)
+    return freeze_members(c, lambda: (family, family_scopes(family)))
+
+
+def drain_frozen(cgpath, floor, deadline):
+    """Bounded drain loop for a frozen leaf (see the Rust engine)."""
+    total = 0
+    for _ in range(FREEZE_DRAIN_CHUNKS):
         cur = mem_current(cgpath)
-        if cur > 0:
-            cg_write(cgpath, "memory.high", str(min(max(cur // 4, SQUEEZE_MIN), SQUEEZE_MAX)))
-    scoped = {p for cg, _ in scopes for p in unit_procs(cg)}
-    for p in family:
-        if p not in scoped and signal_member(p, c, signal.SIGSTOP):
-            marker_add(p)
-            st = start_time(p)
-            if st is not None:
-                stopped_pids.append((p, st))
-    return stopped_pids, stopped_scopes
+        if cur <= floor or time.monotonic() >= deadline:
+            break
+        freed = cg_reclaim(cgpath, min(cur - floor, FREEZE_DRAIN_CHUNK), SWAPPINESS_CRITICAL)
+        total += freed
+        if not freed:
+            break
+    return total
+
+
+def nothing_frozen():
+    """Nothing frozen by us any more, after dropping marker entries the
+    kernel contradicts. False when frozen.json cannot be read."""
+    reconcile_markers()
+    m = marker_load_opt()
+    return m is not None and not m["scopes"] and not m["pids"]
+
+
+def cmd_freeze(t):
+    pinned, s = verify(t)
+    refuse_protected(t[0])
+    c0 = fresh_comm(t[0])
+    changed = []
+
+    def prepare():
+        # The ANR dialog goes off BEFORE the app stops answering pings.
+        if not anr_suppress_once():
+            warn("could not switch the ANR dialog off; freezing anyway")
+        # The IPC took time: the pinned pid must still be the same
+        # (unprotected) process.
+        if start_time(t[0]) != s or fresh_comm(t[0]) != c0 or is_protected_pid(t[0]):
+            warn("pid %d changed while preparing; nothing done" % t[0])
+            changed.append(True)
+            return None
+        family = comm_family(t[0])
+        return family, family_scopes(family)
+    try:
+        pids, scopes = freeze_members(c0, prepare)
+    finally:
+        pinned.close()
+    if not pids and not scopes:
+        # Aborted (lock, identity, rollback): never leave the ANR dialog off
+        # when no watchdog will put it back.
+        anr_restore_if_unwatched()
+        sys.exit(3 if changed else 1)
+
+
+def cmd_thaw(t):
+    verify(t)[0].close()
+    ok = thaw_family(t[0])
+    anr_restore_if_unwatched()
+    if not ok:
+        warn("pid %d did not confirm thawed; kept recorded" % t[0])
+        sys.exit(1)
+
+
+def scope_is_thawed(cg):
+    """Gone, or freeze=0 with no `frozen 1` left in cgroup.events."""
+    if cg_exists(cg) is False:
+        return True
+    freeze = read_trim("%s%s/cgroup.freeze" % (CGROOT, cg))
+    events = read_trim("%s%s/cgroup.events" % (CGROOT, cg))
+    if freeze == "0" and events is not None and "frozen 1" not in [l.strip() for l in events.splitlines()]:
+        return True
+    return cg_exists(cg) is False
+
+
+def thaw_scope_confirmed(cg, m):
+    """Our memory.high back (per `m`), freeze=0, then confirmed by the kernel;
+    True only when BOTH the limit and the thaw are settled."""
+    if cg_exists(cg) is False:
+        return True
+    high_ok = restore_scope_high(cg, m)
+    cg_write(cg, "cgroup.freeze", "0")
+    for i in range(10):
+        if i:
+            time.sleep(0.01)
+        if scope_is_thawed(cg):
+            return high_ok
+    return False
 
 
 def thaw_family(pid):
-    c = comm(pid)
+    """Thaw an app family under the state lock (none: nothing done); only
+    entries confirmed thawed or gone leave frozen.json (re-read)."""
+    c = fresh_comm(pid)
     family = comm_family(pid)
-    scopes = family_scopes(family)
-    for cgpath, _ in scopes:
-        cg_write(cgpath, "memory.high", "max")
-        cg_write(cgpath, "cgroup.freeze", "0")
-        marker_remove_scope(cgpath)
-    for p in family:
-        if not scopes or pid_stopped(p):
-            signal_member(p, c, signal.SIGCONT)
-        marker_remove(p)
+    try:
+        with state_lock():
+            m = marker_load_opt()
+            if m is None:
+                return False
+            cgs = [cg for cg, _ in family_scopes(family)]
+            for p in family:
+                cg = proc_cgroup(p)
+                owner = next((sc for sc in m["scopes"] if cg and cg_within(cg[0], sc)), None)
+                if owner and owner not in cgs:
+                    cgs.append(owner)
+            done_scopes = [cg for cg in cgs if thaw_scope_confirmed(cg, m)]
+            mine = [(p, st_) for p, st_ in m["pids"] if p in family]
+            done_pids = [x for x in mine if cont_pid_confirmed(*x)]
+            marked = {p for p, _ in m["pids"]}
+            for p in family:
+                if p not in marked and (not cgs or pid_stopped(p)):
+                    signal_member(p, c, signal.SIGCONT)
+
+            def drop(mm):
+                mm["scopes"] = [cg for cg in mm["scopes"] if cg not in done_scopes]
+                mm["pids"] = [x for x in mm["pids"] if x not in done_pids]
+            return (marker_update(drop) is not None and len(done_scopes) == len(cgs)
+                    and len(done_pids) == len(mine))
+    except LockUnavailable:
+        return False
 
 
 def kill_survivors(pinned):
@@ -1080,7 +2331,7 @@ def kill_survivors(pinned):
 
 
 def cmd_kill(t):
-    verify(t)
+    verify(t)[0].close()
     c = comm(t[0])
     pinned = []
     for p in comm_family(t[0]):
@@ -1091,12 +2342,13 @@ def cmd_kill(t):
     for fd in pinned:
         fd.signal(signal.SIGTERM)
     kill_survivors(pinned)
+    anr_restore_if_unwatched()
 
 
 def cmd_focus(t):
-    verify(t)
+    verify(t)[0].close()
     cg = proc_cgroup(t[0])
-    members = set(unit_procs(cg[0])) if cg and is_app_scope(cg[1]) else {t[0]}
+    members = set(scope_all_procs(cg[0]) or []) if cg and scope_safe_to_freeze(*cg) else {t[0]}
     for w in clients(monitors()):
         if w["_pid"] in members:
             hypr_dispatch('hl.dsp.focus({ window = "address:%s" })' % w["addr"])
@@ -1104,26 +2356,62 @@ def cmd_focus(t):
 
 
 def cmd_freeze_pid(t):
-    s = verify(t)
-    if not pid_stopped(t[0]) and signal_pid(t[0], s, signal.SIGSTOP):
-        marker_add(t[0])
+    pinned, s = verify(t)
+    code = 0
+    try:
+        refuse_protected(t[0])
+        if pid_stopped(t[0]):
+            return
+        c0 = fresh_comm(t[0])
+        # Suppression, re-verification, stop and marker in one locked step;
+        # a stop whose marker cannot be written is resumed at once.
+        try:
+            with state_lock():
+                if not anr_suppress_once():
+                    warn("could not switch the ANR dialog off; pausing anyway")
+                if start_time(t[0]) != s or fresh_comm(t[0]) != c0 or is_protected_pid(t[0]):
+                    warn("pid %d changed while preparing; nothing done" % t[0])
+                    code = 3
+                elif not pinned.signal(signal.SIGSTOP):
+                    code = 1
+                elif not marker_add_pid(t[0], s):
+                    pinned.signal(signal.SIGCONT)
+                    warn("could not record the pause of pid %d; resumed it" % t[0])
+                    code = 1
+        except LockUnavailable:
+            code = 1
+    finally:
+        pinned.close()
+    if code:
+        anr_restore_if_unwatched()
+        sys.exit(code)
 
 
 def cmd_thaw_pid(t):
-    s = verify(t)
-    signal_pid(t[0], s, signal.SIGCONT)
-    marker_remove(t[0])
+    """Resume ONE subprocess; its marker goes only once confirmed running
+    (or gone)."""
+    pinned, s = verify(t)
+    pinned.close()
+    try:
+        with state_lock():
+            ok = cont_pid_confirmed(t[0], s) and marker_remove(t[0])
+    except LockUnavailable:
+        ok = False
+    anr_restore_if_unwatched()
+    if not ok:
+        sys.exit(1)
 
 
 def cmd_kill_pid(t):
-    fd = pin(t[0])
-    s = verify(t)
-    if fd is None or start_time(t[0]) != s:
+    fd, s = verify(t)
+    if start_time(t[0]) != s:
         return
     fd.signal(signal.SIGCONT)
-    marker_remove(t[0])
     fd.signal(signal.SIGTERM)
     kill_survivors([fd])
+    # Gone (or confirmed running) entries leave frozen.json.
+    reconcile_markers()
+    anr_restore_if_unwatched()
 
 
 def proc_role(pid):
@@ -1147,7 +2435,7 @@ ROLE_RANK = {"browser": 0, "renderer": 1, "gpu": 2, "network": 3, "audio": 4,
 
 
 def cmd_procs(t):
-    verify(t)
+    verify(t)[0].close()
     rows = []
     for p in comm_family(t[0]):
         rows.append({"pid": p, "start": 0, "comm": cap_str(comm(p)),
@@ -1219,14 +2507,20 @@ def cmd_binds():
     out({"show": "Task Manager" in descs, "reset": "Force reset shell" in descs})
 
 
+# Socket2 events that can change a veil's geometry, workspace, visibility or
+# stacking (the card runs veil-sync on each).
+FOLLOW_EVENTS = ("activewindowv2>>", "movewindowv2>>", "closewindow>>", "openwindow>>",
+                 "workspace>>", "workspacev2>>", "focusedmon>>", "focusedmonv2>>",
+                 "changefloatingmode>>", "fullscreen>>", "activespecial>>", "pin>>")
+
+
 def cmd_follow():
     s = _socket(".socket2.sock")
     if not s:
         warn("follow: cannot connect to the Hyprland event socket")
         sys.exit(1)
     s.settimeout(None)
-    keep = ("activewindowv2>>", "movewindowv2>>", "closewindow>>", "openwindow>>",
-            "workspace>>", "changefloatingmode>>")
+    keep = FOLLOW_EVENTS
     line, overflow = bytearray(), False
     while True:
         try:
@@ -1283,6 +2577,719 @@ def cmd_veil_lock():
     wait_stdin_eof()
 
 
+# ---------- veil-sync ----------
+# Same as bin/task-manager-rs/src/veil.rs: glue every veil window
+# (tm-veil:<addr>) to its frozen window in ONE [[BATCH]] request: geometry
+# both ways, workspace and pin, and the exact Z-order per visible workspace
+# (re-sent only when the stacking signature changed, or with --force-z).
+# Only addresses and plain integers ever reach the Lua dispatches. A client
+# is a veil only when it is ALSO owned by our own shell process (quickshell,
+# same uid), and it is only glued to a window this engine froze.
+
+VEIL_PREFIX = "tm-veil:"
+VEIL_MAX_COMMANDS = 512
+VEIL_MAX = 256
+I64_MAX = 2 ** 63 - 1
+
+
+def _veil_target(c):
+    t = c["initial_title"]
+    if t.startswith(VEIL_PREFIX) and valid_address(t[len(VEIL_PREFIX):]):
+        return t[len(VEIL_PREFIX):]
+    return None
+
+
+def _veil_for(c, shell):
+    """The target when `c` is a REAL veil (owned by our shell)."""
+    return _veil_target(c) if c.get("pid") in shell else None
+
+
+def _vvisible(c):
+    return c["mapped"] and not c["hidden"]
+
+
+def _rect(c):
+    return [c["x"], c["y"], c["w"], c["h"]]
+
+
+_SPECIAL_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+
+def valid_special_ws(name):
+    """A special workspace name as Hyprland prints it ("special:magic"): the
+    only workspace name ever interpolated into a dispatch."""
+    return (isinstance(name, str) and len(name) <= 72 and name.startswith("special:")
+            and len(name) > len("special:") and all(c in _SPECIAL_CHARS for c in name[len("special:"):]))
+
+
+def parse_veil_clients(arr):
+    """j/clients, validated: entries without a well-formed address dropped."""
+    out = []
+    for c in (arr if isinstance(arr, list) else [])[:MAX_CLIENTS]:
+        if not isinstance(c, dict) or not valid_address(c.get("address")):
+            continue
+        at = c.get("at") if isinstance(c.get("at"), list) else []
+        size = c.get("size") if isinstance(c.get("size"), list) else []
+        ws = c.get("workspace")
+        title = c.get("initialTitle") if isinstance(c.get("initialTitle"), str) else ""
+        fh = c.get("focusHistoryID")
+        pid = c.get("pid")
+        out.append({
+            "address": c["address"], "initial_title": title[:64],
+            "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else 0,
+            "x": _i(at[0]) if at else 0, "y": _i(at[1]) if len(at) > 1 else 0,
+            "w": _i(size[0]) if size else 0, "h": _i(size[1]) if len(size) > 1 else 0,
+            "ws": _i(ws.get("id")) if isinstance(ws, dict) else 0,
+            "ws_name": ws["name"] if isinstance(ws, dict) and valid_special_ws(ws.get("name")) else "",
+            "floating": _flag(c.get("floating")), "pinned": _flag(c.get("pinned")),
+            "mapped": c.get("mapped") if isinstance(c.get("mapped"), bool) else True,
+            "hidden": _flag(c.get("hidden")),
+            "fhid": fh if isinstance(fh, int) and not isinstance(fh, bool) else I64_MAX,
+            "fullscreen": fs_covering(c.get("fullscreen")),
+        })
+    return out
+
+
+def parse_visible_ws(arr):
+    out = []
+    for m in (arr if isinstance(arr, list) else [])[:64]:
+        if not isinstance(m, dict):
+            continue
+        for key in ("activeWorkspace", "specialWorkspace"):
+            w = m.get(key)
+            wid = w.get("id") if isinstance(w, dict) else None
+            if isinstance(wid, int) and not isinstance(wid, bool) and wid != 0 and wid not in out:
+                out.append(wid)
+    return out
+
+
+def _int(n):
+    return isinstance(n, int) and not isinstance(n, bool)
+
+
+def veil_state_from_json(v):
+    """geo: target -> {"veil", "ws", "rect"}; legacy bare rects are dropped
+    (the first sync after an upgrade never drags anything)."""
+    st_ = {"geo": {}, "zsig": {}}
+    if not isinstance(v, dict):
+        return st_
+    geo = v.get("geo")
+    if isinstance(geo, dict):
+        for k, g in list(geo.items())[:VEIL_MAX]:
+            if not valid_address(k) or not isinstance(g, dict):
+                continue
+            r = g.get("rect")
+            if (valid_address(g.get("veil")) and _int(g.get("ws")) and isinstance(r, list)
+                    and len(r) == 4 and all(_int(n) for n in r)):
+                st_["geo"][k] = {"veil": g["veil"], "ws": g["ws"], "rect": list(r)}
+    z = v.get("zsig")
+    if isinstance(z, dict):
+        for k, sig in list(z.items())[:VEIL_MAX]:
+            try:
+                ws = int(k)
+            except ValueError:
+                continue
+            if isinstance(sig, str) and len(sig) <= 16 * 1024 and str(ws) == k:
+                st_["zsig"][ws] = sig
+    return st_
+
+
+def veil_state_to_json(st_):
+    return {"geo": {k: {"veil": g["veil"], "ws": g["ws"], "rect": list(g["rect"])}
+                    for k, g in st_["geo"].items()},
+            "zsig": {str(k): s for k, s in st_["zsig"].items()}}
+
+
+def _lua_int(n):
+    return min(max(n, -1000000), 1000000)
+
+
+def veil_cmd_move(addr, x, y):
+    return 'dispatch hl.dsp.window.move({ x = %d, y = %d, window = "address:%s" })' % (
+        _lua_int(x), _lua_int(y), addr)
+
+
+def veil_cmd_resize(addr, w, h):
+    return 'dispatch hl.dsp.window.resize({ window = "address:%s", x = %d, y = %d })' % (
+        addr, _lua_int(max(w, 1)), _lua_int(max(h, 1)))
+
+
+def veil_cmd_workspace(addr, ws):
+    return 'dispatch hl.dsp.window.move({ workspace = "%d", follow = false, window = "address:%s" })' % (
+        _lua_int(ws), addr)
+
+
+def veil_cmd_workspace_named(addr, name):
+    """Move to a special workspace (name validated); None when invalid."""
+    if not valid_special_ws(name):
+        return None
+    return 'dispatch hl.dsp.window.move({ workspace = "%s", follow = false, window = "address:%s" })' % (
+        name, addr)
+
+
+def veil_cmd_pin(addr):
+    return 'dispatch hl.dsp.window.pin({ window = "address:%s" })' % addr
+
+
+def veil_cmd_z(addr, mode):
+    return 'dispatch hl.dsp.window.alter_zorder({ mode = "%s", window = "address:%s" })' % (
+        "top" if mode == "top" else "bottom", addr)
+
+
+def _differs(a, b, px):
+    return any(abs(x - y) >= px for x, y in zip(a, b))
+
+
+def _same_place(v, rw):
+    return (rw["pinned"] and v["pinned"]) or (not rw["pinned"] and not v["pinned"] and v["ws"] == rw["ws"])
+
+
+def placed_veils(clients_, shell, frozen):
+    """target -> veil for real veils (our shell's) over a window we froze and
+    that is still frozen (`frozen`), covering it: rect within 4 px AND same
+    workspace / pin state. Unauthenticated veils or unfrozen targets never
+    appear."""
+    out = {}
+    for v in clients_:
+        t = _veil_for(v, shell) if _vvisible(v) else None
+        if t is None or t in out or t not in frozen:
+            continue
+        rw = next((c for c in clients_ if c["address"] == t and _veil_for(c, shell) is None), None)
+        if rw is not None and not _differs(_rect(v), _rect(rw), 4) and _same_place(v, rw):
+            out[t] = v["address"]
+    return out
+
+
+def plan_veil_sync(clients_, visible_ws, prev, force_z, shell, frozen):
+    """Pure planner: (commands, next state, placed target -> veil). `shell`:
+    pids of our own shell (the only veil owners); `frozen`: addresses of the
+    windows this engine froze (the only veil targets)."""
+    p = plan_veil_sync_full(clients_, visible_ws, prev, force_z, shell, frozen)
+    return p["cmds"], p["next"], p["placed"]
+
+
+def state_after_failed_batch(prev, restacked):
+    """After a FAILED batch: the previous glue points, minus the stacking
+    signature of every workspace a restack was attempted on (so even a
+    failed --force-z restack is retried by the very next normal sync)."""
+    return {"geo": dict(prev["geo"]),
+            "zsig": {ws: sig for ws, sig in prev["zsig"].items() if ws not in restacked}}
+
+
+def plan_veil_sync_full(clients_, visible_ws, prev, force_z, shell, frozen):
+    """The plan plus `restacked`: workspaces whose restack is in the commands."""
+    cmds, nxt = [], {"geo": {}, "zsig": {}}
+    real = {c["address"]: c for c in clients_ if _veil_for(c, shell) is None}
+    pairs = []
+    for v in clients_:
+        t = _veil_for(v, shell) if _vvisible(v) else None
+        rw = real.get(t) if t and t in frozen else None
+        if rw is None or not _vvisible(rw):
+            continue
+        if len(pairs) < VEIL_MAX and all(r["address"] != rw["address"] for _, r in pairs):
+            pairs.append((v, rw))
+    for vw, rw in pairs:
+        # Workspace and pin first (a workspace move can reposition a floating
+        # window on the destination monitor, so resize+move follow it).
+        # Regular workspaces by id, special ones by their validated name.
+        if not rw["pinned"] and rw["ws"] != vw["ws"]:
+            if rw["ws"] >= 1:
+                cmds.append(veil_cmd_workspace(vw["address"], rw["ws"]))
+            elif rw["ws"] < 0:
+                c = veil_cmd_workspace_named(vw["address"], rw.get("ws_name", ""))
+                if c:
+                    cmds.append(c)
+        if rw["pinned"] != vw["pinned"]:
+            cmds.append(veil_cmd_pin(vw["address"]))
+        rr, vr = _rect(rw), _rect(vw)
+        last = prev["geo"].get(rw["address"])
+        # A drag only for the SAME veil instance on the same workspace: a
+        # recreated veil or a migration never moves the real window.
+        if (last is not None and rw["floating"] and last["veil"] == vw["address"]
+                and last["ws"] == rw["ws"] and vw["ws"] == rw["ws"]
+                and _differs(vr, last["rect"], 3) and not _differs(rr, last["rect"], 3)):
+            # The user moved/resized the VEIL: glue the floating window to it.
+            cmds += [veil_cmd_resize(rw["address"], vr[2], vr[3]), veil_cmd_move(rw["address"], vr[0], vr[1])]
+            glued = vr
+        else:
+            if _differs(vr, rr, 2):
+                cmds += [veil_cmd_resize(vw["address"], rr[2], rr[3]),
+                         veil_cmd_move(vw["address"], rr[0], rr[1])]
+            glued = rr
+        nxt["geo"][rw["address"]] = {"veil": vw["address"], "ws": rw["ws"], "rect": glued}
+    veil_of = {r["address"]: v["address"] for v, r in pairs}
+    ws_end = []
+    for ws in sorted({r["ws"] for _, r in pairs if r["ws"] in visible_ws}):
+        on_ws = [c for c in real.values() if _vvisible(c) and c["ws"] == ws]
+        # A non-frozen fullscreen window covers the workspace: nothing to stack.
+        if any(c["fullscreen"] and c["address"] not in veil_of for c in on_ws):
+            continue
+        fs_frozen = sorted(v["address"] for v, r in pairs if r["ws"] == ws and r["fullscreen"])
+        tiled = sorted(v["address"] for v, r in pairs if r["ws"] == ws and not r["floating"] and not r["fullscreen"])
+        stack = sorted((c for c in on_ws if c["floating"] and not c["fullscreen"]),
+                       key=lambda c: (-c["fhid"], c["address"]))
+        sig = "fs:%s|t:%s|f:" % (",".join(fs_frozen), ",".join(tiled))
+        for c in stack:
+            sig += "%s:%d" % (c["address"], c["fhid"])
+            if c["address"] in veil_of:
+                sig += "=" + veil_of[c["address"]]
+            sig += ","
+        changed = prev["zsig"].get(ws) != sig
+        nxt["zsig"][ws] = sig
+        if not force_z and not changed:
+            continue
+        cmds += [veil_cmd_z(v, "bottom") for v in tiled]
+        i0 = next((i for i, c in enumerate(stack) if c["address"] in veil_of), None)
+        if i0 is not None:
+            for k, c in enumerate(stack[i0:]):
+                if k > 0:
+                    cmds.append(veil_cmd_z(c["address"], "top"))
+                if c["address"] in veil_of:
+                    cmds.append(veil_cmd_z(veil_of[c["address"]], "top"))
+        cmds += [veil_cmd_z(v, "top") for v in fs_frozen]
+        ws_end.append((ws, len(cmds)))
+    if len(cmds) > VEIL_MAX_COMMANDS:
+        # A restack that did not fit is NOT recorded as enforced: the next
+        # sync sees it as changed and sends it again.
+        for ws, end in ws_end:
+            if end > VEIL_MAX_COMMANDS:
+                nxt["zsig"].pop(ws, None)
+        cmds = cmds[:VEIL_MAX_COMMANDS]
+    # Placement only from authenticated pairs (shell veil, frozen target).
+    return {"cmds": cmds, "next": nxt, "placed": placed_veils(clients_, shell, frozen),
+            "restacked": [ws for ws, _ in ws_end]}
+
+
+def is_shell_veil_owner(pid):
+    """Our own shell: a quickshell/qs process of ours (comm or executable)."""
+    return isinstance(pid, int) and pid > 1 and owned_by_us(pid) and is_shell_process(pid)
+
+
+def shell_pids(clients_):
+    return {p for p in {c["pid"] for c in clients_ if _veil_target(c)} if is_shell_veil_owner(p)}
+
+
+def frozen_targets(clients_, shell):
+    wanted = {_veil_for(c, shell) for c in clients_} - {None}
+    return frozen_window_addrs([(c["pid"], c["address"]) for c in clients_
+                                if _veil_for(c, shell) is None and c["address"] in wanted])
+
+
+def _veil_result(placed, n):
+    return {"placed": sorted(placed), "placed_veils": dict(sorted(placed.items())), "commands": n}
+
+
+def cmd_veil_sync(force_z):
+    raw = hypr_query("clients")
+    visible = parse_visible_ws(hypr_query("monitors"))
+    if raw is None:
+        out(_veil_result({}, 0))
+        return
+    clients_ = parse_veil_clients(raw)
+    shell = shell_pids(clients_)
+    frozen = frozen_targets(clients_, shell)
+    prev = veil_state_from_json(read_json(runtime(), VEIL_STATE))
+    plan = plan_veil_sync_full(clients_, visible, prev, force_z, shell, frozen)
+    cmds, nxt, placed = plan["cmds"], plan["next"], plan["placed"]
+    if cmds:
+        if not hypr_batch(cmds):
+            # Nothing is known to have taken: keep the previous glue points
+            # and invalidate every attempted restack so it is retried.
+            nxt = state_after_failed_batch(prev, plan["restacked"])
+        # Confirm what the compositor now shows after ANY non-empty batch
+        # (geometry OR restack-only), recomputing shell owners and live
+        # frozen targets from the confirmation snapshot.
+        again = hypr_query("clients")
+        if again is not None:
+            after = parse_veil_clients(again)
+            after_shell = shell_pids(after)
+            after_frozen = frozen_targets(after, after_shell)
+            placed = placed_veils(after, after_shell, after_frozen)
+        else:
+            placed = {}
+    if nxt != prev:
+        d = runtime()
+        if d:
+            d.write_atomic(VEIL_STATE, json.dumps(veil_state_to_json(nxt), separators=(",", ":")).encode())
+    out(_veil_result(placed, len(cmds)))
+
+
+# ---------- ANR guard ----------
+# Same as bin/task-manager-rs/src/anr.rs: Hyprland's "Application Not
+# Responding" dialog is switched off at runtime (eval hl.config, nothing
+# written to the user's files) BEFORE anything is frozen, kept off while
+# pressure is high, something is frozen or for a grace period after, and the
+# user's own values (saved first in anr.json, tagged with the compositor
+# instance signature) are put back afterwards. anr.json is only the saved
+# original, never proof that the option is off: every suppression re-checks
+# the live option. Transitions run under the shared state.lock.
+
+ANR_GRACE = 30.0
+OPT_DIALOG = "misc:enable_anr_dialog"
+OPT_PINGS = "misc:anr_missed_pings"
+PINGS_SUPPRESSED = 99999
+
+
+def _valid_pings(n):
+    return isinstance(n, int) and not isinstance(n, bool) and 1 <= n < PINGS_SUPPRESSED
+
+
+def anr_saved_from_json(v):
+    """Re-validated originals; a pings value of ours is not the user's and a
+    malformed signature is ignored."""
+    if not isinstance(v, dict):
+        return None
+    sig = v.get("sig") if valid_signature(v.get("sig")) else None
+    dialog = v.get("dialog") if isinstance(v.get("dialog"), bool) else None
+    pings = v.get("pings") if _valid_pings(v.get("pings")) else None
+    if dialog is None and pings is None:
+        return None
+    return {"sig": sig, "dialog": dialog, "pings": pings}
+
+
+def dialog_lua(on):
+    return "hl.config({ misc = { enable_anr_dialog = %s } })" % ("true" if on else "false")
+
+
+def pings_lua(n):
+    return "hl.config({ misc = { anr_missed_pings = %d } })" % min(max(n, 1), PINGS_SUPPRESSED)
+
+
+class LiveAnr:
+    def get_bool(self, opt):
+        return hypr_get_option_bool(opt)
+
+    def get_int(self, opt):
+        return hypr_get_option_int(opt)
+
+    def eval(self, lua):
+        return hypr_eval(lua)
+
+    def load(self):
+        return anr_saved_from_json(read_json(runtime(), ANR_STATE))
+
+    def save(self, saved):
+        d = runtime()
+        return bool(d) and d.write_atomic(ANR_STATE, json.dumps(saved, separators=(",", ":")).encode())
+
+    def clear(self):
+        d = runtime()
+        if d:
+            d.remove(ANR_STATE)
+
+    def sig(self):
+        return instance_signature()
+
+    def lock(self):
+        return state_lock()
+
+
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+class AnrGuard:
+    def __init__(self, backend):
+        self.b = backend
+        # Last VERIFIED state of the live option (not "anr.json exists").
+        self._suppressed = False
+
+    def _lock(self):
+        """The backend's lock context; entering it raises LockUnavailable
+        when it cannot be taken (the transition is then aborted)."""
+        lk = getattr(self.b, "lock", None)
+        return (lk() if lk else None) or _NoLock()
+
+    def _sig(self):
+        f = getattr(self.b, "sig", None)
+        return f() if f else None
+
+    def suppressed(self):
+        return self._suppressed
+
+    def has_saved(self):
+        return self._load_current() is not None
+
+    def _load_current(self):
+        """anr.json for THIS compositor instance; a previous session's is
+        stale and discarded, never restored."""
+        s = self.b.load()
+        if s is None:
+            return None
+        old, cur = s.get("sig"), self._sig()
+        if old is not None and cur is not None and old != cur:
+            self.b.clear()
+            return None
+        return s
+
+    def is_live_suppressed(self, saved):
+        if saved.get("dialog") is not None:
+            on = self.b.get_bool(OPT_DIALOG)
+            return None if on is None else not on
+        if saved.get("pings") is not None:
+            n = self.b.get_int(OPT_PINGS)
+            return None if n is None else n >= PINGS_SUPPRESSED
+        return None
+
+    def resync(self):
+        s = self._load_current()
+        if s is None:
+            self._suppressed = False
+            return
+        off = self.is_live_suppressed(s)
+        if off is not None:
+            self._suppressed = off
+
+    def suppress(self):
+        try:
+            with self._lock():
+                return self._suppress_locked()
+        except LockUnavailable:
+            return False
+
+    def _suppress_locked(self):
+        saved = self._load_current()
+        if saved is not None:
+            if self.is_live_suppressed(saved) is True:
+                self._suppressed = True
+                return True
+        else:
+            pings = self.b.get_int(OPT_PINGS)
+            saved = {"sig": self._sig(), "dialog": self.b.get_bool(OPT_DIALOG),
+                     "pings": pings if _valid_pings(pings) else None}
+            if saved["dialog"] is None and saved["pings"] is None:
+                self._suppressed = False
+                return False
+            if not self.b.save(saved):
+                self._suppressed = False
+                return False        # never change what we could not record
+        if saved["dialog"] is not None:
+            ok = self.b.eval(dialog_lua(False))
+        elif saved["pings"] is not None:
+            ok = self.b.eval(pings_lua(PINGS_SUPPRESSED))
+        else:
+            ok = False
+        # Only an affirmative live read counts: an "ok" that did not
+        # take (a racing reload) or no answer afterwards is not success.
+        self._suppressed = bool(ok) and self.is_live_suppressed(saved) is True
+        return self._suppressed
+
+    def restore(self):
+        try:
+            with self._lock():
+                return self._restore_locked()
+        except LockUnavailable:
+            return False
+
+    def restore_if(self, idle):
+        """Restore only when idle() (checked under the state lock) says
+        nothing is frozen any more."""
+        try:
+            with self._lock():
+                if not idle():
+                    return False
+                return self._restore_locked()
+        except LockUnavailable:
+            return False
+
+    def _restore_locked(self):
+        saved = self._load_current()
+        if saved is None:
+            self._suppressed = False
+            return True
+        if saved["dialog"] is not None:
+            ok = self.b.eval(dialog_lua(saved["dialog"]))
+        elif saved["pings"] is not None:
+            ok = self.b.eval(pings_lua(saved["pings"]))
+        else:
+            ok = True
+        if ok:
+            self.b.clear()
+            self._suppressed = False
+        return bool(ok)
+
+
+def anr_suppress_once():
+    return AnrGuard(LiveAnr()).suppress()
+
+
+def anr_restore_if_unwatched():
+    """Restore now when no watch daemon (holder of watch.lock) will do it
+    later and nothing is left frozen (re-checked under the state lock)."""
+    d = runtime()
+    try:
+        lock = d.try_lock("watch.lock") if d else None
+    except OSError:
+        lock = None
+    if lock is None:
+        return
+    try:
+        AnrGuard(LiveAnr()).restore_if(nothing_frozen)
+    finally:
+        os.close(lock)
+
+
+def anr_busy(level, crit, frozen_any):
+    return level != "calm" or bool(crit) or bool(frozen_any)
+
+
+class AnrPolicy:
+    """Busy now, or busy within the last ANR_GRACE seconds."""
+    def __init__(self):
+        self.last_busy = None
+
+    def want(self, busy, now):
+        if busy:
+            self.last_busy = now
+            return True
+        return self.last_busy is not None and now - self.last_busy < ANR_GRACE
+
+
+DIALOG_COMM = "hyprland-dialog"
+DIALOG_RSS_KILL_KB = 128 * 1024
+DIALOG_TERM_GRACE = 2.0
+
+
+def select_dialogs(rows, uid):
+    """Our own hyprland-dialog processes among (pid, start, comm, uid, rss_kb)
+    rows, as (pid, start, rss_kb)."""
+    return [(p, s, r) for p, s, c, u, r in rows if p > 1 and s and c == DIALOG_COMM and u == uid]
+
+
+class DialogReaper:
+    def __init__(self):
+        self.termed = {}
+
+    def plan(self, dialogs, now):
+        """(dialog, signal) to send now: TERM first, KILL once TERM was
+        ignored for DIALOG_TERM_GRACE or at once over the RSS limit."""
+        keys = {(p, s) for p, s, _ in dialogs}
+        self.termed = {k: t for k, t in self.termed.items() if k in keys}
+        out = []
+        for d in dialogs:
+            key = (d[0], d[1])
+            if d[2] > DIALOG_RSS_KILL_KB:
+                out.append((d, signal.SIGKILL))
+            elif key not in self.termed:
+                self.termed[key] = now
+                out.append((d, signal.SIGTERM))
+            elif now - self.termed[key] >= DIALOG_TERM_GRACE:
+                out.append((d, signal.SIGKILL))
+        return out
+
+    def sweep(self):
+        """Only positively identified ANR dialogs of this compositor session
+        are candidates: a permission prompt or any other hyprland-dialog is
+        left alone whatever its size."""
+        rows = []
+        for p in user_comms().get(DIALOG_COMM, []):
+            if not is_anr_dialog(p):
+                continue
+            st_ = start_time(p)
+            if st_ is not None:
+                rows.append((p, st_, DIALOG_COMM, UID, rss_kb(p)))
+        n = 0
+        for d, sig in self.plan(select_dialogs(rows, UID), time.monotonic()):
+            if signal_dialog(d, sig):
+                n += 1
+                sys.stderr.write("watch: dismissed hyprland-dialog %d (%d MB) with %s\n"
+                                 % (d[0], d[2] // 1024, "SIGKILL" if sig == signal.SIGKILL else "SIGTERM"))
+        return n
+
+
+def parse_cmdline(raw):
+    """argv as the kernel stores it (NUL-separated)."""
+    v = [a.decode("utf-8", "replace") for a in (raw or b"").split(b"\0")]
+    if v and v[-1] == "":
+        v.pop()
+    return v
+
+
+ANR_TITLE = "Application Not Responding"
+
+
+def _flag_values(args, flag):
+    """All values for `flag` in `--flag value` or `--flag=value` form; None on
+    a dangling trailing flag (ambiguous)."""
+    prefix = flag + "="
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a == flag:
+            if i + 1 >= len(args):
+                return None
+            out.append(args[i + 1])
+            i += 2
+        elif a.startswith(prefix):
+            out.append(a[len(prefix):])
+            i += 1
+        else:
+            i += 1
+    return out
+
+
+def is_anr_dialog_cmdline(args):
+    """Hyprland's ANR dialog exactly as the compositor launches it: EVERY
+    supplied title (--title or --apptitle) EXACTLY "Application Not
+    Responding", EVERY --text containing "is not responding." and EVERY
+    --buttons equal to Wait + Terminate (no conflicting duplicate flags)."""
+    t1 = _flag_values(args, "--title")
+    t2 = _flag_values(args, "--apptitle")
+    texts = _flag_values(args, "--text")
+    btns = _flag_values(args, "--buttons")
+    if t1 is None or t2 is None or texts is None or btns is None:
+        return False
+    titles = t1 + t2
+    return (bool(titles) and all(t == ANR_TITLE for t in titles)
+            and bool(texts) and all("is not responding." in t for t in texts) and len(set(texts)) == 1
+            and bool(btns) and all(sorted(b.split(";")) == ["Terminate", "Wait"] for b in btns))
+
+
+def environ_has_sig(environ, sig):
+    want = ("HYPRLAND_INSTANCE_SIGNATURE=%s" % sig).encode()
+    return any(kv == want for kv in (environ or b"").split(b"\0"))
+
+
+def dialog_session_ok(environ, cur_sig):
+    """The session proof: the dialog's environment (None: unreadable) carries
+    the signature of the compositor we talk to (None: none live). A parent
+    named Hyprland proves nothing (two compositors of one user would
+    collide) and an unreadable environment is never enough."""
+    return environ is not None and valid_signature(cur_sig) and environ_has_sig(environ, cur_sig)
+
+
+def dialog_in_session(pid):
+    """Spawned by the compositor we talk to (its signature in the dialog's
+    environment)."""
+    return dialog_session_ok(read_kernel("/proc/%d/environ" % pid, CAP_CMDLINE), instance_signature())
+
+
+def is_anr_dialog(pid):
+    """A hyprland-dialog of ours that is positively this session's ANR dialog."""
+    if read_trim("/proc/%d/comm" % pid) != DIALOG_COMM or not owned_by_us(pid):
+        return False
+    raw = read_kernel_exact("/proc/%d/cmdline" % pid, CAP_CMDLINE)
+    return raw is not None and is_anr_dialog_cmdline(parse_cmdline(raw)) and dialog_in_session(pid)
+
+
+def signal_dialog(d, sig):
+    """Pin, then re-verify start time, comm, owner, the ANR command line and
+    the session on the pinned process before signalling."""
+    fd = pin(d[0])
+    if not fd:
+        return False
+    try:
+        if start_time(d[0]) != d[1] or not is_anr_dialog(d[0]):
+            return False
+        return fd.signal(sig)
+    finally:
+        fd.close()
+
+
 # ---------- memory governor ----------
 # Same policy as bin/task-manager-rs/src/governor.rs (kept in step with it):
 # squeeze windowless batch work early with memory.high so the desktop stays
@@ -1295,53 +3302,166 @@ def cmd_veil_lock():
 # all, only notes which app has the focus.
 
 MIB = 1024 * 1024
-GOV_FLOOR = 256 * MIB
-GOV_MIN_LEAF = 256 * MIB
-IDLE_AFTER = 120.0
-RECLAIM_CHUNK_MAX = 64 * MIB
-RECLAIM_BUDGET = {"calm": 0, "elevated": 192 * MIB, "critical": 384 * MIB}
 SELF_PSI_HOLD = 25.0
 SELF_PSI_NO_RECLAIM = 10.0
-RECLAIM_PER_IDLE_MAX = 512 * MIB
+RECLAIM_CHUNK_ELEVATED = 64 * MIB
+RECLAIM_CHUNK_CRITICAL = 128 * MIB
 PEAK_WINDOW = 120.0
+SWEEP_CHUNK = 256 * MIB
+SWEEP_DEADLINE = 1.5
+SWAPPINESS_ELEVATED = 180
+SWAPPINESS_CRITICAL = 200
 GENERIC_COMMS = {"bash", "sh", "dash", "zsh", "fish", "env", "nice", "timeout", "make",
                  "python", "python3", "node", "bun", "deno", "perl", "ruby", "java", "uwsm"}
-PROTECT_COMMS = {"Hyprland", "quickshell", "pipewire", "pipewire-pulse", "wireplumber",
+PROTECT_COMMS = {"Hyprland", "quickshell", "qs", "pipewire", "pipewire-pulse", "wireplumber",
                  "hyprlock", "hypridle", "uwsm", "dbus-broker", "dbus-daemon", "hermes",
-                 "task-manager"}
+                 "task-manager", "hyprland-dialog"}
+# Compilers, linkers, bundlers and coding agents: a windowless leaf running
+# one is batch work even when it shares a name with some window.
+BUILD_COMMS = {"rustc", "cargo", "cc1", "cc1plus", "clang", "clang++", "ld", "lld", "mold",
+               "cmake", "ninja", "javac", "gradle", "tsc", "esbuild", "webpack", "vite",
+               "claude", "codex", "gemini"}
 
 
-def gov_level(avail_pct, psi_some, prev):
-    """Pressure level with hysteresis: elevated under 25% available (or
-    stalls under 33%), critical under 12%."""
-    if avail_pct < (15.0 if prev == "critical" else 12.0):
+class MemProfile:
+    """Thresholds and budgets scaled to the machine's RAM (the same table as
+    governor.rs MemProfile::for_total_mb)."""
+    FIELDS = ("default_max_ram_pct", "elevated_enter", "elevated_exit", "critical_enter",
+              "critical_exit", "min_leaf_mb", "floor_mb", "idle_elevated_s", "idle_critical_s",
+              "budget_elevated_mb", "budget_critical_mb", "idle_cap_pct_elevated",
+              "idle_cap_pct_critical", "freeze_floor_mb")
+    TIERS = (
+        (8192, (88, 28.0, 34.0, 16.0, 20.0, 96, 128, 45, 15, 256, 512, 50, 80, 32), max, 512),
+        (20480, (90, 25.0, 30.0, 14.0, 18.0, 128, 192, 60, 20, 384, 768, 50, 80, 48), max, 1024),
+        (40960, (92, 20.0, 25.0, 11.0, 15.0, 256, 256, 90, 30, 512, 1024, 45, 75, 64), max, 2048),
+        (None, (94, 15.0, 20.0, 8.0, 11.0, 384, 256, 120, 45, 768, 1536, 40, 70, 96), min, 12288),
+    )
+    _current = None
+
+    def __init__(self, total_mb):
+        self.total_mb = total_mb
+        for limit, values, pick, sweep in self.TIERS:
+            if limit is None or total_mb <= limit:
+                break
+        for k, v in zip(self.FIELDS, values):
+            setattr(self, k, v)
+        self.sweep_budget_mb = pick(sweep, total_mb // 4)
+
+    @classmethod
+    def for_total_mb(cls, total_mb):
+        return cls(total_mb)
+
+    @classmethod
+    def current(cls):
+        if cls._current is None:
+            cls._current = cls(mem_info()[0])
+        return cls._current
+
+    def min_leaf_bytes(self):
+        return self.min_leaf_mb * MIB
+
+    def floor_bytes(self):
+        return self.floor_mb * MIB
+
+    def freeze_floor_bytes(self):
+        return self.freeze_floor_mb * MIB
+
+    def sweep_budget_bytes(self):
+        return self.sweep_budget_mb * MIB
+
+    def budget(self, level):
+        return {"calm": 0, "elevated": self.budget_elevated_mb * MIB,
+                "critical": self.budget_critical_mb * MIB}[level]
+
+    def idle_cap(self, cur, level):
+        pct = self.idle_cap_pct_critical if level == "critical" else self.idle_cap_pct_elevated
+        lo = self.min_leaf_bytes()
+        hi = max(self.sweep_budget_bytes(), lo)
+        return min(max(cur // 100 * pct, lo), hi)
+
+    def summary(self):
+        return ("profile: %d MB RAM, watchdog default %d%% used, elevated <%g%% (exit %g%%), "
+                "critical <%g%% (exit %g%%), leaf>=%d MB, floor %d MB, idle %ds/%ds, budget %d/%d MB, "
+                "idle cap %d%%/%d%%, freeze floor %d MB, sweep %d MB"
+                % (self.total_mb, self.default_max_ram_pct, self.elevated_enter, self.elevated_exit,
+                   self.critical_enter, self.critical_exit, self.min_leaf_mb, self.floor_mb,
+                   self.idle_elevated_s, self.idle_critical_s, self.budget_elevated_mb,
+                   self.budget_critical_mb, self.idle_cap_pct_elevated, self.idle_cap_pct_critical,
+                   self.freeze_floor_mb, self.sweep_budget_mb))
+
+
+def gov_level(p, avail_pct, psi_some, prev):
+    """Pressure level with hysteresis on the profile's thresholds; stalls
+    count only within 8 points of the elevated threshold."""
+    if avail_pct < (p.critical_exit if prev == "critical" else p.critical_enter):
         return "critical"
     if prev == "calm":
-        elevated = avail_pct < 25.0 or (avail_pct < 33.0 and psi_some >= 20.0)
+        elevated = avail_pct < p.elevated_enter or (avail_pct < p.elevated_enter + 8.0 and psi_some >= 20.0)
     else:
-        elevated = avail_pct < 30.0 or psi_some >= 10.0
+        elevated = avail_pct < p.elevated_exit or psi_some >= 10.0
     return "elevated" if elevated else "calm"
 
 
-def gov_classify(path, comms, focused, windowed):
+def _worker_unit(unit):
+    return "-acp-" in unit or "-agent" in unit or "worker" in unit
+
+
+def gov_classify(path, comms, focus_pid, win_pid, win_comm):
+    """focus_pid: the leaf holds the focused window's pid; win_pid: some
+    window's pid; win_comm: it shares a non-generic comm with a window
+    elsewhere (a browser's renderers)."""
     if ("/session.slice/" in path or path.endswith("/init.scope")
             or "omarchy-task-manager" in path or any(c in PROTECT_COMMS for c in comms)):
         return "protected"
-    if focused:
+    if focus_pid:
         return "foreground"
-    if windowed:
+    if win_pid:
         return "interactive"
-    return "service" if path.endswith(".service") else "batch"
+    unit = path.rsplit("/", 1)[-1]
+    if unit.endswith(".service"):
+        return "service"
+    if not win_comm or _worker_unit(unit) or any(c in BUILD_COMMS for c in comms):
+        return "batch"
+    return "helper"
 
 
-def gov_next_high(cur, high, level, squeeze, self_psi, peak):
+def _rp(swappiness, min_idle_s, gentle, per_idle_cap, prio):
+    return {"swappiness": swappiness, "min_idle_s": min_idle_s, "gentle": gentle,
+            "per_idle_cap": per_idle_cap, "prio": prio}
+
+
+def gov_policy(cls, level, app_focused, p):
+    """(squeeze, reclaim policy or None) for a leaf of `cls` at `level`."""
+    if level == "calm" or cls in ("protected", "foreground"):
+        return False, None
+    crit = level == "critical"
+    swp = SWAPPINESS_CRITICAL if crit else SWAPPINESS_ELEVATED
+    if cls == "batch":
+        return True, _rp(SWAPPINESS_ELEVATED, 0, False, False, 0)
+    if cls == "service":
+        return crit, _rp(SWAPPINESS_ELEVATED, 0, True, False, 1)
+    if cls == "helper":
+        if app_focused:
+            return False, (_rp(swp, 0, True, True, 0) if crit else None)
+        return False, _rp(swp, 0 if crit else p.idle_elevated_s // 2, False, True, 0)
+    # interactive
+    return False, _rp(swp, p.idle_critical_s if crit else p.idle_elevated_s, False, True, 2)
+
+
+def sweep_eligible(cls, aggressive):
+    if cls in ("protected", "foreground"):
+        return False
+    return aggressive if cls == "helper" else True
+
+
+def gov_next_high(cur, high, level, squeeze, self_psi, peak, p):
     """("keep",) | ("set", bytes) | ("release",). high None = unlimited."""
     if not squeeze:
         if high is None:
             return ("keep",)
         nxt = high + max(high // 4, 64 * MIB)
         return ("release",) if nxt >= cur + 512 * MIB else ("set", nxt)
-    if high is None and cur < GOV_MIN_LEAF:
+    if high is None and cur < p.min_leaf_bytes():
         return ("keep",)
     if self_psi >= SELF_PSI_HOLD:
         return ("set", high + high // 16) if high is not None else ("keep",)
@@ -1349,7 +3469,7 @@ def gov_next_high(cur, high, level, squeeze, self_psi, peak):
         return ("keep",)
     factor = 0.92 if level == "critical" else 0.97
     base = high if high is not None else cur
-    target = max(int(base * factor), max(GOV_FLOOR, max(peak, cur) // 2))
+    target = max(int(base * factor), max(p.floor_bytes(), max(peak, cur) // 2))
     if high is not None and target >= high:
         return ("keep",)
     if high is None and target >= cur:
@@ -1357,10 +3477,13 @@ def gov_next_high(cur, high, level, squeeze, self_psi, peak):
     return ("set", target)
 
 
-def gov_reclaim_chunk(cur, self_psi, budget_left):
-    if cur < GOV_MIN_LEAF or self_psi >= SELF_PSI_NO_RECLAIM:
+def gov_reclaim_chunk(cur, self_psi, budget_left, level, gentle, p):
+    if cur < p.min_leaf_bytes() or self_psi >= SELF_PSI_NO_RECLAIM:
         return 0
-    return min(cur // 20, RECLAIM_CHUNK_MAX, budget_left)
+    mx = RECLAIM_CHUNK_CRITICAL if level == "critical" else RECLAIM_CHUNK_ELEVATED
+    if gentle:
+        mx //= 2
+    return min(cur // 20, mx, budget_left)
 
 
 def gov_leaves():
@@ -1416,6 +3539,33 @@ def cg_frozen(rel):
 
 def gov_label(rel, pids):
     return comm(max(pids, key=rss_kb)) if pids else unit_of(rel)
+
+
+def desktop(focus=None, fcomm=None, have_focus=False):
+    """Window pids, their non-generic comms, and the focus (queried unless
+    given): blind = no compositor answer."""
+    mons = monitors()
+    windowed = {w["_pid"] for w in clients(mons)}
+    if not have_focus:
+        fstate = focus_state()
+        focus = fstate or None
+        fcomm = comm(focus) if focus else None
+    else:
+        fstate = focus if focus else FOCUS_UNKNOWN
+    if fcomm in GENERIC_COMMS:
+        fcomm = None
+    return {"blind": not mons or not windowed, "windowed": windowed,
+            "windowed_comms": {comm(p) for p in windowed} - GENERIC_COMMS,
+            "focus": focus, "fcomm": fcomm, "fstate": fstate}
+
+
+def leaf_facts(desk, rel, pids, comms):
+    """(class, focus pid here, app focused) of a leaf."""
+    focus_pid = desk["focus"] in pids
+    app_focused = focus_pid or (desk["fcomm"] is not None and desk["fcomm"] in comms)
+    win_pid = any(p in desk["windowed"] for p in pids)
+    win_comm = any(c in desk["windowed_comms"] for c in comms)
+    return gov_classify(rel, comms, focus_pid, win_pid, win_comm), focus_pid, app_focused
 
 
 def gov_state():
@@ -1478,9 +3628,11 @@ class Governor:
         n = governor_release()
         if n:
             sys.stderr.write("governor: restored %d memory.high limit(s) left by a previous run\n" % n)
+        self.profile = MemProfile.current()
+        sys.stderr.write("governor: %s\n" % self.profile.summary())
         self.level = "calm"
         self.saved = {}
-        self.last_focus = {}        # leaf -> time it last held the focus
+        self.last_focus = {}        # leaf -> time it (or its app) last held the focus
         self.focus_comm = {}        # comm -> time it last held the focus
         self.idle_reclaimed = {}
         self.recent_peak = {}
@@ -1531,7 +3683,8 @@ class Governor:
             self.write_status([], False)
             return
         forced = os.environ.get("TM_GOV_LEVEL")
-        lvl = forced if forced in ("calm", "elevated", "critical") else gov_level(avail_pct, psi_some, self.level)
+        lvl = (forced if forced in ("calm", "elevated", "critical")
+               else gov_level(self.profile, avail_pct, psi_some, self.level))
         if lvl != self.level:
             sys.stderr.write("governor: %s -> %s (%.1f%% avail, psi_some %.1f)\n"
                              % (self.level, lvl, avail_pct, psi_some))
@@ -1545,30 +3698,25 @@ class Governor:
         self.full_tick(lvl, now)
 
     def full_tick(self, lvl, now):
-        mons = monitors()
-        windowed = {w["_pid"] for w in clients(mons)}
-        blind = not mons or not windowed
-        windowed_comms = {comm(p) for p in windowed} - GENERIC_COMMS
+        p = self.profile
         focus, fcomm = self.note_focus(now)
-        if fcomm in GENERIC_COMMS:
-            fcomm = None
+        desk = desktop(focus, fcomm, True)
         ours_frozen = set(marker_units())
-        limited, idle, live = [], [], set()
-        budget = RECLAIM_BUDGET[lvl]
+        limited, cands, live = [], [], set()
+        budget = p.budget(lvl)
         for rel in gov_leaves():
             pids = unit_procs(rel)
             if not pids:
                 continue
             live.add(rel)
-            comms = [comm(p) for p in pids]
-            focused = (focus in pids) or (fcomm is not None and fcomm in comms)
-            if focused:
+            comms = [comm(x) for x in pids]
+            cls, _, app_focused = leaf_facts(desk, rel, pids, comms)
+            if app_focused:
                 self.last_focus[rel] = now
-                self.idle_reclaimed.pop(rel, None)
+                if not (cls == "helper" and lvl == "critical"):
+                    self.idle_reclaimed.pop(rel, None)
             if cg_frozen(rel) or unit_of(rel) in ours_frozen:
                 continue
-            has_win = any(p in windowed for p in pids) or any(c in windowed_comms for c in comms)
-            cls = gov_classify(rel, comms, focused, has_win)
             cur = cg_int(rel, "memory.current") or 0
             high = cg_int(rel, "memory.high")
             psi = cg_self_psi(rel)
@@ -1578,19 +3726,20 @@ class Governor:
                 self.persist()
             if high is not None and not ours:
                 continue        # a limit someone else set is theirs
-            squeeze = not blind and ((cls == "batch" and lvl != "calm")
-                                     or (cls == "service" and lvl == "critical"))
+            squeeze, rp = gov_policy(cls, lvl, app_focused, p)
+            if rp is not None and not desk["blind"]:
+                since = max([self.last_focus.get(rel, self.started)]
+                            + [self.focus_comm[c] for c in comms if c in self.focus_comm])
+                idle = now - since
+                if idle >= rp["min_idle_s"]:
+                    cands.append((rel, cur, psi, idle, rp))
+            squeeze = squeeze and not desk["blind"]
             if not squeeze and not ours:
-                if cls == "interactive" and lvl != "calm" and not blind:
-                    since = max([self.last_focus.get(rel, self.started)]
-                                + [self.focus_comm[c] for c in comms if c in self.focus_comm])
-                    if now - since >= IDLE_AFTER:
-                        idle.append((rel, cur, psi, now - since))
                 continue
-            if ours and cls in ("foreground", "interactive", "protected"):
+            if ours and cls in ("foreground", "interactive", "helper", "protected"):
                 action = ("release",)
             else:
-                action = gov_next_high(cur, high, lvl, squeeze, psi, self.peak(rel, cur, now))
+                action = gov_next_high(cur, high, lvl, squeeze, psi, self.peak(rel, cur, now), p)
             if action[0] == "keep":
                 if high is not None:
                     limited.append((unit_of(rel), gov_label(rel, pids), cur, high))
@@ -1613,43 +3762,141 @@ class Governor:
         for d in (self.saved, self.last_focus, self.idle_reclaimed, self.recent_peak):
             for k in [k for k in d if k not in live]:
                 del d[k]
-        # Proactive reclaim: longest idle first, then biggest.
-        idle.sort(key=lambda i: (-(int(i[3]) // 60), -i[1]))
-        for rel, cur, psi, _ in idle:
-            left = min(max(RECLAIM_PER_IDLE_MAX - self.idle_reclaimed.get(rel, 0), 0), budget)
-            chunk = gov_reclaim_chunk(cur, psi, left)
-            if not chunk:
-                continue
-            before = cg_int(rel, "memory.current") or 0
-            cg_write(rel, "memory.reclaim", str(chunk))   # EAGAIN is normal
-            self.reclaimed += max(before - (cg_int(rel, "memory.current") or 0), 0)
-            self.idle_reclaimed[rel] = self.idle_reclaimed.get(rel, 0) + chunk
-            budget -= chunk
+        # Proactive reclaim: batch work and helpers first, then idle apps;
+        # longest idle, then biggest.
+        cands.sort(key=lambda c: (c[4]["prio"], -(int(c[3]) // 60), -c[1]))
+        for rel, cur, psi, _, rp in cands:
             if budget <= 0:
                 break
+            done = self.idle_reclaimed.get(rel, 0)
+            left = min(max(p.idle_cap(cur, lvl) - done, 0), budget) if rp["per_idle_cap"] else budget
+            chunk = gov_reclaim_chunk(cur, psi, left, lvl, rp["gentle"], p)
+            if not chunk:
+                continue
+            self.reclaimed += cg_reclaim(rel, chunk, rp["swappiness"])   # EAGAIN is normal
+            if rp["per_idle_cap"]:
+                self.idle_reclaimed[rel] = done + chunk
+            budget -= chunk
         self.write_status(limited)
 
 
+def sweep_focus(fstate):
+    """What the sweep may touch given the focus: (True, pid) = everything but
+    that pid's leaf; (True, None) = empty workspace, nothing to exclude;
+    (False, None) = compositor unknown, touch nothing."""
+    if fstate is FOCUS_UNKNOWN:
+        return False, None
+    return True, (fstate or None)
+
+
+def sweep_passes(cands, budget, min_leaf, deadline, reclaim, clock=time.monotonic):
+    """Up to four passes over [rel, cur] candidates. The budget is charged
+    with each REQUESTED chunk, the bytes credited per chunk are capped at the
+    chunk, and the deadline is checked before every write. Returns
+    (requested, reclaimed, leaves touched)."""
+    requested = total = 0
+    touched = set()
+    stop = False
+    for _ in range(4):
+        progress = False
+        for c in cands:
+            if clock() >= deadline or budget <= 0:
+                stop = True
+                break
+            if c[1] < min_leaf:
+                continue
+            chunk = min(SWEEP_CHUNK, c[1] // 2, budget)
+            if chunk <= 0:
+                continue
+            budget = max(budget - chunk, 0)
+            requested += chunk
+            freed = min(reclaim(c[0], chunk) or 0, chunk)
+            if not freed:
+                c[1] = 0        # nothing left to give: skip it next pass
+                continue
+            progress = True
+            touched.add(c[0])
+            c[1] = max(c[1] - freed, 0)
+            total += freed
+        if stop or not progress:
+            break
+    return requested, total, len(touched)
+
+
+def reclaim_sweep(aggressive):
+    """Reclaim-before-freeze (see governor.rs reclaim_sweep): cold pages of
+    every unfocused leaf to zram now, largest first, bounded chunks, 1.5 s
+    deadline from the very start, the profile's byte budget charged with what
+    is asked of the kernel. Nothing when the compositor did not answer (an
+    empty workspace is fine: no focus to keep)."""
+    deadline = time.monotonic() + SWEEP_DEADLINE
+    p = MemProfile.current()
+    before = mem_info()[1]
+    res = {"requested_mb": 0, "reclaimed_mb": 0, "avail_before_mb": before,
+           "avail_after_mb": before, "scopes": 0}
+    desk = desktop()
+    ok, focus = sweep_focus(desk["fstate"])
+    if not ok:
+        return res
+    cands = []
+    for rel in gov_leaves():
+        if time.monotonic() >= deadline:
+            break
+        pids = unit_procs(rel)
+        if not pids or (focus and focus in pids):
+            continue
+        cls = leaf_facts(desk, rel, pids, [comm(x) for x in pids])[0]
+        cur = cg_int(rel, "memory.current") or 0
+        if cur >= p.min_leaf_bytes() and sweep_eligible(cls, aggressive):
+            cands.append([rel, cur])
+    cands.sort(key=lambda c: -c[1])
+    requested, total, touched = sweep_passes(
+        cands, p.sweep_budget_bytes(), p.min_leaf_bytes(), deadline,
+        lambda rel, chunk: cg_reclaim(rel, chunk, SWAPPINESS_CRITICAL))
+    res["requested_mb"] = requested // MIB
+    res["reclaimed_mb"] = total // MIB
+    res["scopes"] = touched
+    res["avail_after_mb"] = mem_info()[1]
+    return res
+
+
+def cmd_reclaim():
+    out(reclaim_sweep(True))
+
+
 def cmd_governor_explain():
-    mons = monitors()
-    windowed = {w["_pid"] for w in clients(mons)}
-    windowed_comms = {comm(p) for p in windowed} - GENERIC_COMMS
-    focus = focused_pid()
-    fcomm = comm(focus) if focus else None
-    if fcomm in GENERIC_COMMS:
-        fcomm = None
-    print("windowed comms: %s  focused: %s %s" % (sorted(windowed_comms), focus, fcomm))
+    p = MemProfile.current()
+    print(p.summary())
+    print("reclaim swappiness: %s" % ("supported (or untested)" if swappiness_supported()
+                                      else "unsupported by this kernel"))
+    desk = desktop()
+    print("windowed comms: %s  focused: %s %s%s" % (sorted(desk["windowed_comms"]), desk["focus"],
+                                                    desk["fcomm"],
+                                                    "  [BLIND: no compositor answer]" if desk["blind"] else ""))
     for rel in gov_leaves():
         pids = unit_procs(rel)
         cur = cg_int(rel, "memory.current") or 0
         if not pids or cur < 64 * MIB:
             continue
-        comms = [comm(p) for p in pids]
-        focused = focus in pids or (fcomm is not None and fcomm in comms)
-        has_win = any(p in windowed for p in pids) or any(c in windowed_comms for c in comms)
+        comms = [comm(x) for x in pids]
+        cls, focus_pid, app_focused = leaf_facts(desk, rel, pids, comms)
+        why = []
+        if focus_pid:
+            why.append("focused pid")
+        elif app_focused:
+            why.append("app focused (%r)" % desk["fcomm"])
+        if any(x in desk["windowed"] for x in pids):
+            why.append("window pid")
+        for label, group in (("window comm", desk["windowed_comms"]), ("protected comm", PROTECT_COMMS),
+                             ("build comm", BUILD_COMMS)):
+            hit = next((c for c in comms if c in group), None)
+            if hit:
+                why.append("%s %r" % (label, hit))
+        if _worker_unit(unit_of(rel)):
+            why.append("worker unit")
         high = read_trim(CGROOT + rel + "/memory.high") or ""
-        print("%6d MB  %-11s high=%-10s %s" % (cur // MIB, gov_classify(rel, comms, focused, has_win),
-                                               high, unit_of(rel)))
+        print("%6d MB  %-11s high=%-10s %s  [%s]" % (cur // MIB, cls.capitalize(), high, unit_of(rel),
+                                                     ", ".join(why)))
 
 
 # ---------- watch: the pressure safety net ----------
@@ -1710,11 +3957,16 @@ def recovery_healthy(total, pct, some, full, cpu, cpu_max, crit_avail, recover):
 
 
 class AutoPause:
-    def __init__(self, name, mb, before, after):
+    def __init__(self, name, mb, before, after, after_marker=None):
         self.name, self.mb = name, mb
         self.notification = None
         self.pids = [p for p in after[0] if p not in before[0]]
         self.scopes = [s for s in after[1] if s not in before[1]]
+        am = after_marker if isinstance(after_marker, dict) else {}
+        self.scope_gen = {cg: am.get("scope_gen", {}).get(cg) for cg in self.scopes
+                          if cg in am.get("scope_gen", {})}
+        self.pid_gen = {p[0]: am.get("pid_gen", {}).get(p[0]) for p in self.pids
+                        if p[0] in am.get("pid_gen", {})}
 
     def close_notification(self):
         if self.notification is not None:
@@ -1723,72 +3975,268 @@ class AutoPause:
             self.notification = None
 
     def prune(self):
-        pids, scopes = marker_read()
-        self.pids = [p for p in self.pids if p in pids and start_time(p[0]) == p[1]
-                     and pid_stopped(p[0])]
-        self.scopes = [s for s in self.scopes if s in scopes and scope_frozen(s)]
-        active = bool(self.pids or self.scopes)
+        """Still ours to resume? Cleared entries (resumed or gone) leave;
+        Active and Unknown (unreadable right now, its marker kept too) stay,
+        so a transient read failure never forgets a paused app."""
+        # Externally resumed or vanished entries leave frozen.json first.
+        reconcile_markers()
+        active = prune_owned(self, marker_load_opt(), scope_seen, pid_seen)
         if not active:
             self.close_notification()
         return active
 
     def resume(self):
-        # Only the exact stops this watchdog owns, never the whole comm family.
-        for s in list(self.scopes):
-            if cg_write(s, "memory.high", "max") and cg_write(s, "cgroup.freeze", "0"):
-                marker_remove_scope(s)
-                self.scopes.remove(s)
-        for p, st in list(self.pids):
-            if signal_pid(p, st, signal.SIGCONT):
-                marker_remove(p)
-                self.pids.remove((p, st))
+        # Resume only the exact stops we still own (matching both presence and
+        # pause generation in the freshly loaded marker), giving each scope
+        # its own memory.high back first; under the state lock.
+        try:
+            with state_lock():
+                m = marker_load_opt()
+                if m is None:
+                    return False
+                snap = (list(self.scopes), list(self.pids), dict(self.scope_gen), dict(self.pid_gen))
+                scopes, pids = resume_owned(self, m, lambda cg: thaw_scope_confirmed(cg, m), cont_pid_confirmed)
+                if scopes or pids:
+                    def drop(mm):
+                        mm["scopes"] = [cg for cg in mm["scopes"]
+                                        if not (cg in scopes and mm.get("scope_gen", {}).get(cg) == snap[2].get(cg))]
+                        mm["pids"] = [x for x in mm["pids"]
+                                      if not (x in pids and mm.get("pid_gen", {}).get(x[0]) == snap[3].get(x[0]))]
+                    if marker_update(drop) is None:
+                        self.scopes, self.pids, self.scope_gen, self.pid_gen = snap
+                        return False
+        except LockUnavailable:
+            return False
         done = not (self.pids or self.scopes)
         if done:
             self.close_notification()
         return done
 
 
-def freeze_biggest(skip):
-    by_pid = windows_by_pid(monitors())
-    marks = marker_pids()
-    marked_scopes = marker_read()[1]
-    focus = focused_pid()
-    fcg = proc_cgroup(focus) if focus else None
-    focus_unit = fcg[1] if fcg else None
-    best = None
+def intersect_owned(owned, current):
+    """Keep on `owned` only entries still present in `current` with the SAME
+    pause generation (entries already thawed, or thawed and manually re-frozen
+    later, are dropped from `owned` without touching them)."""
+    cur_sg = current.get("scope_gen", {})
+    cur_pg = current.get("pid_gen", {})
+    own_sg = getattr(owned, "scope_gen", {})
+    own_pg = getattr(owned, "pid_gen", {})
+    cur_pids = [tuple(y) for y in current["pids"]]
+    owned.scopes = [cg for cg in owned.scopes
+                    if cg in current["scopes"] and own_sg.get(cg) == cur_sg.get(cg)]
+    owned.pids = [x for x in owned.pids
+                  if tuple(x) in cur_pids and own_pg.get(x[0]) == cur_pg.get(x[0])]
+    if hasattr(owned, "scope_gen"):
+        owned.scope_gen = {cg: g for cg, g in own_sg.items() if cg in owned.scopes}
+    if hasattr(owned, "pid_gen"):
+        pid_set = {p for p, _ in owned.pids}
+        owned.pid_gen = {p: g for p, g in own_pg.items() if p in pid_set}
+    return list(owned.scopes), list(owned.pids)
 
-    def consider(pid, name, kb, unit, frozen):
+
+def resume_owned(owned, current, thaw, cont):
+    """Intersect ownership with `current` (checking generation) BEFORE calling
+    thaw/cont so already-thawed or manually re-frozen targets are untouched."""
+    act_scopes, act_pids = intersect_owned(owned, current)
+    scopes, pids = release_marked(act_pids, act_scopes, thaw, cont)
+    owned.scopes = [cg for cg in owned.scopes if cg not in scopes]
+    owned.pids = [x for x in owned.pids if x not in pids]
+    if hasattr(owned, "scope_gen"):
+        owned.scope_gen = {cg: g for cg, g in owned.scope_gen.items() if cg in owned.scopes}
+    if hasattr(owned, "pid_gen"):
+        pid_set = {p for p, _ in owned.pids}
+        owned.pid_gen = {p: g for p, g in owned.pid_gen.items() if p in pid_set}
+    return scopes, pids
+
+
+def prune_owned(owned, marker, scope, pid):
+    """Drop from `owned` (.pids/.scopes) only what is Cleared: gone from
+    frozen.json, replaced by a newer pause generation, or the kernel confirms
+    it gone / running. marker None (unreadable) keeps everything."""
+    if marker is not None:
+        intersect_owned(owned, marker)
+        owned.pids = [x for x in owned.pids if pid(x[0], x[1]) in (SEEN_STOPPED, SEEN_UNKNOWN)]
+        owned.scopes = [cg for cg in owned.scopes if scope(cg) in (SEEN_STOPPED, SEEN_UNKNOWN)]
+        if hasattr(owned, "scope_gen"):
+            owned.scope_gen = {cg: g for cg, g in owned.scope_gen.items() if cg in owned.scopes}
+        if hasattr(owned, "pid_gen"):
+            pid_set = {p for p, _ in owned.pids}
+            owned.pid_gen = {p: g for p, g in owned.pid_gen.items() if p in pid_set}
+    return bool(owned.pids or owned.scopes)
+
+
+def affected_set(family, scopes):
+    """Everything one auto-freeze would stop: the family plus every member of
+    each scope it freezes ([(cg, pids or None)]). complete=False when some
+    scope's members could not be read."""
+    a = {"pids": set(family), "scopes": [], "complete": True}
+    for cg, procs in scopes:
+        a["scopes"].append(cg)
+        if procs is None:
+            a["complete"] = False
+        else:
+            a["pids"].update(procs)
+    return a
+
+
+def veto_facts(fstate, focus_cg, windowed, marked_pids, marked_scopes, markers_ok=True):
+    """What the auto-freeze veto is decided on (windowed None: the compositor
+    did not answer)."""
+    return {"focus": fstate, "focus_cg": focus_cg, "windowed": windowed,
+            "markers_ok": markers_ok,
+            "marked_pids": list(marked_pids), "marked_scopes": list(marked_scopes)}
+
+
+def candidate_veto(cand_comm, aff, comm_of, shell_of, facts, frozen_scope, cg_of=None):
+    """Why this candidate must not be auto-frozen (None = it may be)."""
+    fstate = facts["focus"]
+    if fstate is FOCUS_UNKNOWN:
+        return "focus unknown"
+    windowed = facts["windowed"]
+    if windowed is None:
+        return "windows unknown"
+    if not facts.get("markers_ok", True):
+        return "markers unreadable"
+    if not aff["complete"]:
+        return "scope membership unreadable"
+    fcg = facts["focus_cg"]
+    if fcg is not None and any(cg_within(fcg, cg) for cg in aff["scopes"]):
+        return "holds the focused scope"
+    if fstate and fstate in aff["pids"]:
+        return "holds the focused window"
+    for p in sorted(aff["pids"]):
+        c = comm_of(p)
+        if c in PROTECT_COMMS or c in EXCLUDE_COMMS or shell_of(p):
+            return "holds a protected process"
+        if p in windowed and c != cand_comm:
+            return "shares a scope with another app's window"
+
+    def scope_already(cg):
+        return any(cg_overlaps(cg, ms) for ms in facts["marked_scopes"]) or frozen_scope(cg)
+
+    if (any(p in facts["marked_pids"] or (cg_of is not None and (lambda c: c is not None and scope_already(c))(cg_of(p)))
+            for p in aff["pids"])
+            or any(scope_already(cg) for cg in aff["scopes"])):
+        return "already frozen"
+    return None
+
+
+def live_veto_facts():
+    """Fresh facts straight from the compositor and frozen.json."""
+    fstate = focus_state()
+    raw = hypr_query("clients")
+    windowed = all_client_pids_from(raw) if raw is not None else None
+    m = marker_load_opt()
+    fcg = proc_cgroup(fstate) if fstate else None
+    if m is None:
+        return veto_facts(fstate, fcg[0] if fcg else None, windowed, [], [], markers_ok=False)
+    return veto_facts(fstate, fcg[0] if fcg else None, windowed,
+                      [p for p, s in m["pids"] if start_time(p) == s], m["scopes"], markers_ok=True)
+
+
+def final_veto(name, family, scopes, facts, safe, members, comm_of, shell_of, frozen_scope, cg_of=None):
+    """The last veto, right before freezing (under the state lock, after the
+    ANR IPC): every scope still safe on a fresh read of its whole subtree,
+    and the full veto passing on fresh facts."""
+    if any(not safe(cg, u) for cg, u in scopes):
+        return "scope no longer safe to freeze"
+    aff = affected_set(family, [(cg, members(cg)) for cg, _ in scopes])
+    return candidate_veto(name, aff, comm_of, shell_of, facts, frozen_scope, cg_of=cg_of)
+
+
+FREEZE_DEFERRED = "deferred"
+
+
+def freeze_biggest(skip):
+    """Biggest candidate whose COMPLETE affected set (family + every process
+    of every scope subtree it would freeze) holds no focused, protected,
+    other-app or already-frozen process; the whole veto runs again on fresh
+    facts after the ANR IPC, right before the freeze, under the state lock.
+    FREEZE_DEFERRED when the compositor did not say what has the focus (or
+    which windows exist); None when nothing may be frozen."""
+    fstate = focus_state()
+    if fstate is FOCUS_UNKNOWN:
+        return FREEZE_DEFERRED
+    raw = hypr_query("clients")
+    if raw is None:
+        return FREEZE_DEFERRED
+    all_win_pids = all_client_pids_from(raw)
+    if all_win_pids is None:
+        return FREEZE_DEFERRED
+    m_init = marker_load_opt()
+    if m_init is None:
+        return FREEZE_DEFERRED
+    by_pid = group_by_pid(parse_wins(raw, monitors()))
+    marks = [p for p, s in m_init["pids"] if start_time(p) == s]
+    fcg = proc_cgroup(fstate) if fstate else None
+    facts = veto_facts(fstate, fcg[0] if fcg else None, all_win_pids, marks, m_init["scopes"], markers_ok=True)
+    best = None
+    seen = set()
+
+    def consider(name, family, need_scope):
         nonlocal best
-        if frozen or kb < MIN_FREEZE_MB * 1024 or name in skip or pid == focus:
+        if name in skip or name in seen:
             return
-        if unit and unit == focus_unit:
+        seen.add(name)
+        kb = sum(rss_kb(p) for p in family)
+        if kb < MIN_FREEZE_MB * 1024 or any(pid_stopped(p) for p in family):
             return
-        if best is None or kb // 1024 > best[2]:
-            best = (pid, name, kb // 1024)
+        scopes = family_scopes(family)
+        if need_scope and not scopes:
+            return
+        aff = affected_set(family, [(cg, scope_all_procs(cg)) for cg, _ in scopes])
+        why = candidate_veto(name, aff, comm, is_shell_process, facts, scope_frozen,
+                             cg_of=lambda p: (proc_cgroup(p) or (None,))[0])
+        if why:
+            if kb >= 512 * 1024:
+                sys.stderr.write("watch: not auto-freezing %s: %s\n" % (name, why))
+            return
+        if best is None or kb // 1024 > best["mb"]:
+            best = {"name": name, "mb": kb // 1024, "aff": aff["pids"],
+                    "family": family, "scopes": scopes}
 
     for pid in by_pid:
         c = comm(pid)
         if c in EXCLUDE_COMMS:
             continue
-        family = comm_family(pid)
-        scopes = family_scopes(family)
-        frozen = (any(p in marks or pid_stopped(p) for p in family)
-                  or any(scope_frozen(cg) or cg in marked_scopes for cg, _ in scopes))
-        consider(pid, c, sum(rss_kb(p) for p in family), scopes[0][1] if scopes else "", frozen)
+        consider(c, comm_family(pid), False)
     for bg in collect_background(by_pid, marks):
+        # Auto-freeze only via scope (atomic, reversible): no signal stops.
         if bg["mechanism"] == "scope":
-            family = comm_family(bg["pid"])
-            paused = (bg["frozen"] or any(p in marks or pid_stopped(p) for p in family)
-                      or any(scope_frozen(cg) or cg in marked_scopes
-                             for cg, _ in family_scopes(family)))
-            consider(bg["pid"], bg["name"], bg["rss_mb"] * 1024, "", paused)
+            consider(bg["name"], comm_family(bg["pid"]), True)
     if not best:
         return None
-    pid, name, mb = best
-    before = marker_read()
-    stopped = freeze_family(pid)
-    paused = AutoPause(name, mb, before, stopped)
+    # The focus may have moved onto the candidate meanwhile.
+    now_focus = focus_state()
+    if now_focus is FOCUS_UNKNOWN:
+        return FREEZE_DEFERRED
+    if now_focus and now_focus in best["aff"]:
+        return None
+    name, mb = best["name"], best["mb"]
+
+    def prepare():
+        if not anr_suppress_once():
+            sys.stderr.write("watch: could not switch the ANR dialog off before freezing %s; "
+                             "the watchdog keeps retrying\n" % name)
+        # The ANR IPC took time (the focus may have moved onto the app):
+        # re-run the whole veto on fresh facts before anything stops.
+        why = final_veto(name, best["family"], best["scopes"], live_veto_facts(), scope_safe_fresh,
+                         scope_all_procs, fresh_comm, is_shell_process, scope_frozen,
+                         cg_of=lambda p: (proc_cgroup(p) or (None,))[0])
+        if why:
+            sys.stderr.write("watch: not auto-freezing %s after all: %s\n" % (name, why))
+            return None
+        return best["family"], best["scopes"]
+
+    # freeze_members returns strictly what THIS call froze/stopped and marked
+    # under state_lock() (with its newly assigned pause generations), after
+    # final_veto already rejected anything still marked under the lock.
+    gens = {}
+    stopped = freeze_members(name, prepare, gens)
+    paused = AutoPause(name, mb, ([], []), stopped, gens)
     if not (paused.pids or paused.scopes):
+        # Nothing frozen: the dialog comes back unless a watchdog keeps it.
+        anr_restore_if_unwatched()
         return None
     title, body = notify_text(name, mb)
     paused.notification = notify(name, cap_str(title), body)
@@ -1913,17 +4361,104 @@ def sample_history(hist, prev, prev_apps):
     hist.write()
 
 
+def release_marked(pids, scopes, thaw_scope, cont_pid):
+    """Thaw every marked scope and pid through thaw_scope / cont_pid (each
+    True only when CONFIRMED thawed or gone). Returns what may leave the
+    marker; anything else stays recorded for the next run."""
+    return [cg for cg in scopes if thaw_scope(cg)], [p for p in pids if cont_pid(*p)]
+
+
+def cont_pid_confirmed(pid, start):
+    """Gone already, or SIGCONT delivered and no longer stopped."""
+    if pid_seen(pid, start) == SEEN_GONE:
+        return True
+    if not signal_pid(pid, start, signal.SIGCONT):
+        return pid_seen(pid, start) == SEEN_GONE
+    for _ in range(10):
+        if pid_seen(pid, start) in (SEEN_GONE, SEEN_RUNNING):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def anr_release_decide(left):
+    """The ANR dialog comes back only when every marked entry is cleared."""
+    return not left["scopes"] and not left["pids"]
+
+
 def release_everything():
+    """Undo everything this engine froze or limited: marked scopes and pids
+    first (each dropped from frozen.json only once confirmed thawed or gone),
+    then the governor's limits, and the ANR dialog only when nothing is left
+    frozen."""
+    # Thaw, memory.high restore, confirmation and the frozen.json update all
+    # under the state lock (none: nothing thawed unlocked, all kept recorded,
+    # the ANR dialog stays off).
+    scopes, pids, locked = [], [], False
+    left = marker_parse({})
+    try:
+        with state_lock():
+            m = marker_load_opt()
+            if m is not None:
+                scopes, pids = release_marked(m["pids"], m["scopes"],
+                                              lambda cg: thaw_scope_confirmed(cg, m), cont_pid_confirmed)
+
+                def drop(mm):
+                    mm["scopes"] = [cg for cg in mm["scopes"] if cg not in scopes]
+                    mm["pids"] = [p for p in mm["pids"] if p not in pids]
+                # Re-read under the lock: entries another engine added before we
+                # took it must survive.
+                updated = marker_update(drop)
+                if updated is not None:
+                    left = updated
+                    locked = True
+                else:
+                    left = m
+    except LockUnavailable:
+        left = marker_load_opt() or marker_parse({})
     n = governor_release()
-    pids, scopes = marker_read()
-    for cg in scopes:
-        cg_write(cg, "memory.high", "max")
-        cg_write(cg, "cgroup.freeze", "0")
-    for p, s in pids:
-        signal_pid(p, s, signal.SIGCONT)
-    marker_write([], [])
-    sys.stderr.write("task-manager watch: released %d limit(s), thawed %d scope(s) and %d process(es)\n"
-                     % (n, len(scopes), len(pids)))
+    # Restore ANR after thawing so no ping fires while scopes are still frozen.
+    restored = locked and anr_release_decide(left)
+    if restored:
+        AnrGuard(LiveAnr()).restore_if(nothing_frozen)
+    tail = "" if restored else (
+        "; kept %d scope(s) and %d process(es) that did not confirm (ANR dialog stays off)"
+        % (len(left["scopes"]), len(left["pids"])))
+    sys.stderr.write("task-manager watch: released %d limit(s), thawed %d scope(s) and %d process(es)%s\n"
+                     % (n, len(scopes), len(pids), tail))
+
+
+_sweep_lock = threading.Lock()
+
+
+def run_background(fn):
+    """Run fn on a daemon thread (patched to run inline in tests)."""
+    t = threading.Thread(target=fn, name="tm-sweep", daemon=True)
+    t.start()
+    return t
+
+
+def start_sweep(pct):
+    """At most one emergency reclaim sweep at a time, off the watchdog loop:
+    a slow kernel reclaim must never delay a freeze decision or a shutdown."""
+    if not _sweep_lock.acquire(blocking=False):
+        return False
+
+    def work():
+        try:
+            r = reclaim_sweep(True)
+            sys.stderr.write("watch: pressure critical (%.1f%% avail) — reclaim sweep freed %d MB "
+                             "(asked %d MB) from %d scope(s), %d -> %d MB available\n"
+                             % (pct, r["reclaimed_mb"], r.get("requested_mb", 0), r["scopes"],
+                                r["avail_before_mb"], r["avail_after_mb"]))
+        finally:
+            _sweep_lock.release()
+    try:
+        run_background(work)
+    except Exception:
+        _sweep_lock.release()
+        return False
+    return True
 
 
 def cmd_watch(lifeline):
@@ -1941,7 +4476,8 @@ def cmd_watch(lifeline):
     # Restores limits a previous run (either engine) may have left.
     gov = Governor()
     stopping = [False]
-    signal.signal(signal.SIGTERM, lambda *_: stopping.__setitem__(0, True))
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stopping.__setitem__(0, True))
 
     def nap(secs):
         end = time.monotonic() + secs
@@ -1960,6 +4496,8 @@ def cmd_watch(lifeline):
                 pass
 
     hits = frozen_episode = tick = 0
+    anr_guard, anr_policy, reaper = AnrGuard(LiveAnr()), AnrPolicy(), DialogReaper()
+    last_sweep = None
     no_candidates = False
     last_frozen = {}
     auto_paused = []
@@ -1977,6 +4515,7 @@ def cmd_watch(lifeline):
             crit_avail, cpu_max = crit_avail_pct(), crit_cpu_pct()
         total, avail, some, full = mem_info()[:4]
         pct, crit = pressure(total, avail, full, crit_avail)
+        mem_crit = crit
         # Governor every 2 s: squeeze background work early so the freeze
         # below stays a last resort.
         if tick % 4 == 0:
@@ -1994,6 +4533,35 @@ def cmd_watch(lifeline):
             if pct > _env_num("TM_RECOVER_AVAIL_PCT", 12.0):
                 frozen_episode = 0
         auto_paused = [p for p in auto_paused if p.prune()]
+        # Reclaim before freezing: 2 s into a memory emergency, push the
+        # cold pages of every unfocused app to zram; if that clears the
+        # pressure, nothing needs to be frozen at 5 s.
+        if (mem_crit and hits == 4 and (last_sweep is None or time.monotonic() - last_sweep >= 15)
+                and start_sweep(pct)):
+            last_sweep = time.monotonic()
+        # ANR dialog: off while pressure is high, the watchdog is tripped,
+        # anything is frozen, or within the grace period after; stale
+        # dialogs are dismissed meanwhile.
+        # While wanted off, the live option is verified every tick until it
+        # is off, then every 2 s (a config reload turns it back on).
+        frozen_any = bool(auto_paused) or not nothing_frozen()
+        want_off = anr_policy.want(anr_busy(gov.level, crit, frozen_any), time.monotonic())
+        if want_off:
+            if not anr_guard.suppressed() or tick % 4 == 0:
+                was = anr_guard.suppressed()
+                ok = anr_guard.suppress()
+                if ok and not was:
+                    sys.stderr.write("watch: ANR dialog suppressed\n")
+                elif not ok and (was or tick % 20 == 0):
+                    sys.stderr.write("watch: ANR dialog not verified off yet; retrying\n")
+        else:
+            if tick % 4 == 0:
+                anr_guard.resync()
+            if ((anr_guard.suppressed() or (tick % 4 == 0 and anr_guard.has_saved()))
+                    and anr_guard.restore_if(nothing_frozen)):
+                sys.stderr.write("watch: ANR dialog restored\n")
+        if anr_guard.suppressed() and tick % 4 == 0:
+            reaper.sweep()
         healthy = recovery_healthy(total, pct, some, full, cpu_now, cpu_max,
                                    crit_avail, _env_num("TM_RECOVER_AVAIL_PCT", 12.0))
         if recovery.ready(time.monotonic(), healthy and bool(auto_paused)):
@@ -2008,7 +4576,11 @@ def cmd_watch(lifeline):
             skip = {n for n, t in last_frozen.items() if now - t < 600}
             got = freeze_biggest(skip)
             hits = 0
-            if got:
+            if got is FREEZE_DEFERRED:
+                # Compositor IPC failed: the foreground app is unknown, so
+                # nothing may be frozen. Re-evaluate in 5 s.
+                sys.stderr.write("watch: pressure critical but the focused window is unknown; deferring\n")
+            elif got:
                 sys.stderr.write("watch: pressure critical (%.1f%% avail, psi_full %.1f) — froze %s (%d MB)\n"
                                  % (pct, full, got.name, got.mb))
                 last_frozen[got.name] = now
@@ -2017,8 +4589,9 @@ def cmd_watch(lifeline):
                 tick += 1
                 nap(2.0)
                 continue
-            sys.stderr.write("watch: pressure critical but no candidates left\n")
-            no_candidates = True
+            else:
+                sys.stderr.write("watch: pressure critical but no candidates left\n")
+                no_candidates = True
         tick += 1
         if tick % 4 == 0:
             sample_history(hist, prev, prev_apps)
@@ -2226,9 +4799,10 @@ def cmd_shell_reset(force):
 # ---------- main ----------
 
 def usage():
-    warn("usage: task-manager <state|freeze T|thaw T|focus T|kill T|freeze-pid T|thaw-pid T|"
-         "kill-pid T|procs T|governor-release|pref K V|popup [0|1]|binds|veil-lock|"
-         "shell-reset [force|list]|history|watch [--lifeline]|follow>  (T = PID or PID:START)")
+    warn("usage: task-manager <state [--brief]|freeze T|thaw T|focus T|kill T|freeze-pid T|thaw-pid T|"
+         "kill-pid T|procs T|governor-explain|governor-release|reclaim|pref K V|popup [0|1]|binds|"
+         "veil-lock|veil-sync [--force-z]|shell-reset [force|list]|history|watch [--lifeline]|follow>"
+         "  (T = PID or PID:START)")
     sys.exit(1)
 
 
@@ -2246,8 +4820,7 @@ def main(args):
 
     cmd = args[0]
     targeted = {
-        "freeze": lambda t: (verify(t), freeze_family(t[0])),
-        "thaw": lambda t: (verify(t), thaw_family(t[0])),
+        "freeze": cmd_freeze, "thaw": cmd_thaw,
         "focus": cmd_focus, "kill": cmd_kill, "freeze-pid": cmd_freeze_pid,
         "thaw-pid": cmd_thaw_pid, "kill-pid": cmd_kill_pid, "procs": cmd_procs,
     }
@@ -2259,6 +4832,10 @@ def main(args):
         print("released %d" % governor_release())
     elif cmd == "governor-explain":
         cmd_governor_explain()
+    elif cmd == "reclaim" and len(args) == 1:
+        cmd_reclaim()
+    elif cmd == "veil-sync" and args[1:] in ([], ["--force-z"]):
+        cmd_veil_sync(args[1:] == ["--force-z"])
     elif cmd == "watch" and len(args) <= 2 and args[1:] in ([], ["--lifeline"]):
         cmd_watch(args[1:] == ["--lifeline"])
     elif cmd == "follow":
