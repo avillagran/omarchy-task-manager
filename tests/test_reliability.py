@@ -1823,6 +1823,60 @@ class SignoffBlockers(unittest.TestCase):
         self.assertEqual(r_outs[0]["placed"], [])
         self.assertEqual(r_outs[0]["placed_veils"], {})
 
+    def test_governor_profile_tuning_and_anr_mode_tolerance_restore(self):
+        # Governor profile tuning parity with Rust
+        base16 = tm.MemProfile.for_total_mb(16384)
+        auto_low = base16.tuned("auto", 1, 4096)
+        self.assertGreater(auto_low.elevated_enter, base16.elevated_enter)
+        self.assertLess(auto_low.idle_elevated_s, base16.idle_elevated_s)
+        self.assertEqual(base16.tuned("auto", 100, 4096).elevated_enter, base16.elevated_enter)
+        base32 = tm.MemProfile.for_total_mb(32768)
+        self.assertEqual(base32.tuned("auto", 1, 4096).elevated_enter, base32.elevated_enter)
+        pro = base16.tuned("proactive", 1, 4096)
+        con = base16.tuned("conservative", 1, 4096)
+        self.assertGreater(pro.elevated_enter, auto_low.elevated_enter)
+        self.assertGreater(pro.budget_elevated_mb, base16.budget_elevated_mb)
+        self.assertLess(con.elevated_enter, base16.elevated_enter)
+        self.assertLess(con.budget_elevated_mb, base16.budget_elevated_mb)
+        # New prefs validation
+        for k, good, bad in (
+            ("governorProfile", ("auto", "proactive", "conservative", "off"), ("turbo", "")),
+            ("anrMode", ("auto", "freeze", "off"), ("never", "1")),
+            ("monitorSurface", ("glass", "solid", "clear"), ("neon", "")),
+        ):
+            kind = tm.PREF_KEYS[k]
+            for v in good:
+                self.assertEqual(tm.pref_value(kind, v), v)
+            for v in bad:
+                self.assertIsNone(tm.pref_value(kind, v))
+        # ANR mode tolerance & exact restore of both dialog and pings
+        self.assertEqual(tm.anr_idle_pings("auto", 16384), tm.IDLE_TOLERANT_PINGS)
+        self.assertIsNone(tm.anr_idle_pings("auto", 32768))
+        self.assertIsNone(tm.anr_idle_pings("freeze", 16384))
+        self.assertTrue(tm.anr_want_suppress("off", False))
+        self.assertFalse(tm.anr_want_suppress("auto", False))
+        fake = FakeAnr(dialog=True, pings=3)
+        g = tm.AnrGuard(fake)
+        self.assertTrue(g.tolerate_if(6, lambda: True))
+        self.assertEqual((fake.dialog, fake.pings), (True, 6))
+        self.assertEqual(fake.file["pings"], 3)
+        self.assertTrue(g.suppress())
+        self.assertEqual(fake.dialog, False)
+        self.assertEqual(fake.file["pings"], 3)
+        self.assertFalse(g.tolerate_if(6, lambda: False))
+        self.assertEqual(fake.dialog, False)
+        self.assertTrue(g.tolerate_if(6, lambda: True))
+        self.assertEqual((fake.dialog, fake.pings), (True, 6))
+        # Racing reload / no-op eval during restore keeps anr.json (pings=3) intact.
+        fake.eval_noop = True
+        self.assertFalse(g.restore_if(lambda: True))
+        self.assertEqual(fake.pings, 6)
+        self.assertEqual(fake.file["pings"], 3)
+        fake.eval_noop = False
+        self.assertTrue(g.restore_if(lambda: True))
+        self.assertEqual((fake.dialog, fake.pings), (True, 3))
+        self.assertIsNone(fake.file)
+
 
 if __name__ == "__main__":
     unittest.main()

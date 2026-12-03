@@ -86,6 +86,32 @@ BarWidget {
   property bool zramBacked: false
   property var background: []
   property bool pressureCritical: false
+  property string governorLevel: "calm"
+  property var openMonitors: []
+  property bool monitorsDrawerOpen: false
+  readonly property bool monitorsOpen: root.openMonitors.length > 0
+  readonly property var monitorModes: ["rings", "pulse", "cores", "horizon", "radar"]
+  function toggleMonitor(style) {
+    var m = (root.monitorModes.indexOf(style) >= 0) ? style : "rings"
+    var cur = root.openMonitors.slice()
+    var idx = cur.indexOf(m)
+    if (idx >= 0) cur.splice(idx, 1)
+    else cur.push(m)
+    Shared.setMonitors(cur)
+  }
+  function closeMonitor(style) {
+    var idx = root.openMonitors.indexOf(style)
+    if (idx < 0) return
+    var cur = root.openMonitors.slice()
+    cur.splice(idx, 1)
+    Shared.setMonitors(cur)
+  }
+  onOpenMonitorsChanged: {
+    if (root.veilOwner && root.monitorsOpen) {
+      root.refreshHistory()
+      root.refresh()
+    }
+  }
   property real dismissedAt: 0
   // Popup visibility is SHARED across instances in memory (Shared.js). The
   // shell preloads a ghost BarWidget instance and its IpcHandler/open()
@@ -223,6 +249,37 @@ BarWidget {
     var next = barMode === "off" ? "numbers" : (barMode === "numbers" ? "graph" : "off")
     setPref("barMode", next)
   }
+
+  // Memory governor profile: auto (RAM-adaptive) / proactive / conservative / off.
+  readonly property string governorProfile: {
+    var p = root.prefs["governorProfile"]
+    return (p === "proactive" || p === "conservative" || p === "off") ? p : "auto"
+  }
+  function cycleGovernorProfile() {
+    var order = ["auto", "proactive", "conservative", "off"]
+    setPref("governorProfile", order[(order.indexOf(root.governorProfile) + 1) % order.length])
+  }
+
+  // ANR dialog guard mode: auto (RAM-adaptive) / freeze (only while frozen/pressured) / off.
+  readonly property string anrMode: {
+    var m = root.prefs["anrMode"]
+    return (m === "freeze" || m === "off") ? m : "auto"
+  }
+  function cycleAnrMode() {
+    var order = ["auto", "freeze", "off"]
+    setPref("anrMode", order[(order.indexOf(root.anrMode) + 1) % order.length])
+  }
+
+  // Visual monitor window appearance (shared across all visual monitor windows).
+  readonly property string monitorSurface: {
+    var s = root.prefs["monitorSurface"]
+    return (s === "solid" || s === "clear") ? s : "glass"
+  }
+  function cycleMonitorSurface() {
+    var order = ["glass", "solid", "clear"]
+    setPref("monitorSurface", order[(order.indexOf(root.monitorSurface) + 1) % order.length])
+  }
+  readonly property bool monitorLabels: root.pref("monitorLabels", true) === true
 
   // Card geometry, persisted across sessions.
   property int cardW: parseInt(root.prefs["cardW"] || "560") || 560
@@ -492,22 +549,22 @@ BarWidget {
     Quickshell.execDetached([root.binPath, "pref", k, s])
   }
 
-  // Fast poll while the popup is open or any app is frozen (veil tracking).
+  // Fast poll while the popup is open, any app is frozen, or a visual monitor is open.
   Timer {
     // Slow cadence is 3s (state scan costs ~30ms): the watchdog's
     // auto-freeze must surface as a veil almost immediately, not up to
     // 15s later.
-    interval: (root.popupOpen || root.frozenCount > 0) ? 2000 : 3000
+    interval: (root.popupOpen || root.frozenCount > 0 || (root.veilOwner && root.monitorsOpen)) ? 2000 : 3000
     repeat: true
     running: true
     onTriggered: root.refresh()
   }
 
-  // History poll: while the popup is open OR the bar shows the mini graph.
+  // History poll: while the popup is open, the bar shows the mini graph, OR the owner has a visual monitor open.
   Timer {
-    interval: 2000
+    interval: (root.veilOwner && root.monitorsOpen) ? 1500 : 2000
     repeat: true
-    running: root.popupOpen || root.barMode === "graph"
+    running: root.popupOpen || root.barMode === "graph" || (root.veilOwner && root.monitorsOpen)
     onTriggered: root.refreshHistory()
   }
 
@@ -870,6 +927,7 @@ BarWidget {
         var dmr = data.pressure.default_max_ram
         if (Number.isInteger(dmr) && dmr >= 50 && dmr <= 99) root.defaultMaxRam = dmr
       }
+      root.governorLevel = (data.governor && typeof data.governor.level === "string") ? data.governor.level : "calm"
       root.suggestions = data.suggestions || []
       root.prefs = data.prefs || {}
       root.memUsedPct = root.memTotalMb > 0 ? Math.round((root.memTotalMb - root.memAvailMb) * 100 / root.memTotalMb) : 0
@@ -1129,6 +1187,7 @@ BarWidget {
     function close(): void { root.closePopup() }
     function hide(): void { root.closePopup() }
     function toggle(): void { root.writePopupState(!root.popupOpen) }
+    function monitor(style: string): void { root.toggleMonitor(style) }
   }
 
   // --- optional Hyprland additions (keybinds, veil rule) -------------------
@@ -1563,6 +1622,47 @@ BarWidget {
     }
   }
 
+  // 5 independent 100% visual system monitor windows (real Wayland toplevels,
+  // Vitro-ready). Static 5-slot model keeps every window's identity stable.
+  Variants {
+    model: root.monitorModes
+    delegate: SystemMonitorWindow {
+      required property string modelData
+      slotMode: modelData
+      viewMode: modelData
+      visible: root.veilOwner && root.openMonitors.indexOf(modelData) >= 0
+      surfaceMode: root.monitorSurface
+      showLabels: root.monitorLabels
+      cpuPct: root.cpuNow
+      memPct: root.memUsedPct
+      memAvailMb: root.memAvailMb
+      memTotalMb: root.memTotalMb
+      swapUsedMb: root.swapUsedMb
+      swapTotalMb: root.swapTotalMb
+      psiSome10: root.psiSome10
+      pressureCritical: root.pressureCritical
+      governorLevel: root.governorLevel
+      frozenCount: root.frozenCount
+      hist: root.hist
+      bgColor: Color.popups.background
+      textColor: Color.popups.text
+      accentColor: Color.accent
+      borderColor: Color.popups.border
+      uiFont: Style.font.family
+      monoFont: root.iconFont
+      modeLabels: ({
+        "rings": root.tr("monRings"),
+        "pulse": root.tr("monPulse"),
+        "cores": root.tr("monCores"),
+        "horizon": root.tr("monHorizon"),
+        "radar": root.tr("monRadar")
+      })
+      onCloseRequested: root.closeMonitor(modelData)
+      onSurfaceCycled: function(nextSurface) { root.setPref("monitorSurface", nextSurface) }
+      onLabelsToggled: function(nextLabels) { root.setPref("monitorLabels", nextLabels) }
+    }
+  }
+
   // Native toplevel: the compositor owns moving/resizing across outputs.
   FloatingWindow {
     id: popupWin
@@ -1726,6 +1826,13 @@ BarWidget {
               }
             }
           }
+          // Visual system monitor windows (100% graphic, Vitro-ready desktop widgets).
+          IconBtn {
+            glyph: "\uF108"
+            active: root.monitorsDrawerOpen || root.monitorsOpen
+            hint: root.tr("monitorsHint")
+            onClicked: root.monitorsDrawerOpen = !root.monitorsDrawerOpen
+          }
           // Click-to-kill a stuck window (Hyprland kill mode).
           IconBtn {
             glyph: "\uF05B"
@@ -1756,6 +1863,64 @@ BarWidget {
             }
           }
           IconBtn { glyph: "\uDB80\uDD56"; active: false; onClicked: root.closePopup() }
+        }
+
+        // Visual system monitors launcher strip (toggle independent 100% graphic windows).
+        Rectangle {
+          visible: root.monitorsDrawerOpen
+          Layout.fillWidth: true
+          implicitHeight: monCol.implicitHeight + Style.space(12)
+          radius: Style.cornerRadius - 2
+          color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
+          border.width: 1
+          border.color: Qt.rgba(Color.popups.border.r, Color.popups.border.g, Color.popups.border.b, 0.6)
+
+          Column {
+            id: monCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(8)
+            spacing: Style.space(6)
+
+            RowLayout {
+              width: parent.width
+              spacing: Style.space(6)
+              Text {
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+                text: root.tr("monitorsTitle")
+                color: Qt.darker(Color.popups.text, 1.2)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              Chip {
+                label: root.tr("monSurf_" + root.monitorSurface)
+                active: root.monitorSurface === "clear"
+                onClicked: root.cycleMonitorSurface()
+              }
+              Chip {
+                label: "#"
+                active: root.monitorLabels
+                onClicked: root.setPref("monitorLabels", !root.monitorLabels)
+              }
+            }
+
+            Flow {
+              width: parent.width
+              spacing: Style.space(6)
+              Repeater {
+                model: root.monitorModes
+                delegate: Chip {
+                  required property string modelData
+                  label: root.tr("mon_" + modelData)
+                  active: root.openMonitors.indexOf(modelData) >= 0
+                  onClicked: root.toggleMonitor(modelData)
+                }
+              }
+            }
+          }
         }
 
         // Memory at a glance: used share as a bar coloured by how full it
@@ -2071,6 +2236,46 @@ BarWidget {
               iconText: root.pref("watchdog", true) ? root.tr("prefsOn") : root.tr("prefsOff")
               bordered: true
               onClicked: root.setPref("watchdog", !root.pref("watchdog", true))
+            }
+          }
+
+          // Memory governor profile (rootless per-cgroup zram reclaim policy).
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.tr("prefsGovProfile")
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Button {
+              iconText: root.tr("gov_" + root.governorProfile)
+              bordered: true
+              onClicked: root.cycleGovernorProfile()
+            }
+          }
+
+          // ANR dialog guard mode (runtime Hyprland IPC, restores original on exit).
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.tr("prefsAnrMode")
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Button {
+              iconText: root.tr("anr_" + root.anrMode)
+              bordered: true
+              onClicked: root.cycleAnrMode()
             }
           }
 

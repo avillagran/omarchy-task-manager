@@ -76,6 +76,8 @@ PREF_KEYS = {
     "autoOpenOnPressure": "bool",
     "barMode": "mode", "cardW": "px", "cardH": "px", "sortBy": "sort",
     "watchMaxRam": "ram", "watchMaxCpu": "cpu", "engine": "engine",
+    "governorProfile": "gov_profile", "anrMode": "anr_mode",
+    "monitorSurface": "surface", "monitorLabels": "bool",
 }
 
 
@@ -1780,7 +1782,7 @@ def read_prefs():
             continue
         if kind == "bool":
             ok = isinstance(x, bool)
-        elif kind in ("mode", "sort", "px", "engine"):
+        elif kind in ("mode", "sort", "px", "engine", "gov_profile", "anr_mode", "surface"):
             ok = isinstance(x, str) and pref_value(kind, x) is not None
         else:
             ok = (isinstance(x, int) and not isinstance(x, bool)
@@ -1799,6 +1801,12 @@ def pref_value(kind, value):
         return value if value in ("ram", "cpu", "name") else None
     if kind == "engine":
         return value if value in ("auto", "light") else None
+    if kind == "gov_profile":
+        return value if value in ("auto", "proactive", "conservative", "off") else None
+    if kind == "anr_mode":
+        return value if value in ("auto", "freeze", "off") else None
+    if kind == "surface":
+        return value if value in ("glass", "solid", "clear") else None
     if not value.isdigit() or len(value) > 6:
         return None
     n = int(value)
@@ -1809,6 +1817,11 @@ def pref_value(kind, value):
     if kind == "cpu":
         return n if n == 0 or 50 <= n <= 99 else None
     return None
+
+
+def pref_str(key, dflt):
+    v = read_prefs().get(key)
+    return v if isinstance(v, str) else dflt
 
 
 def pref_num(key, dflt):
@@ -3096,21 +3109,75 @@ class AnrGuard:
         except LockUnavailable:
             return False
 
+    def tolerate_if(self, min_pings, idle):
+        """Raise anr_missed_pings to min_pings in calm state (saving the
+        user's true originals in anr.json first so shutdown/mode switches
+        restore them). Checks idle() under lock before re-enabling dialog."""
+        try:
+            with self._lock():
+                if not idle():
+                    return False
+                saved = self._load_current()
+                if saved is not None:
+                    if saved.get("dialog") is False or saved.get("pings") is None or saved["pings"] >= min_pings:
+                        return self._restore_locked()
+                else:
+                    dialog = self.b.get_bool(OPT_DIALOG)
+                    pings = self.b.get_int(OPT_PINGS)
+                    pings = pings if _valid_pings(pings) else None
+                    if dialog is False or pings is None or pings >= min_pings:
+                        self._suppressed = False
+                        return True
+                    saved = {"sig": self._sig(), "dialog": dialog, "pings": pings}
+                    if not self.b.save(saved):
+                        return False
+                live_d = self.b.get_bool(OPT_DIALOG)
+                live_p = self.b.get_int(OPT_PINGS)
+                if live_d == saved.get("dialog") and live_p == min_pings:
+                    self._suppressed = False
+                    return True
+                ok = True
+                if live_p != min_pings:
+                    ok = bool(self.b.eval(pings_lua(min_pings)))
+                if ok and saved.get("dialog") is not None and live_d != saved["dialog"]:
+                    ok = bool(self.b.eval(dialog_lua(saved["dialog"])))
+                verified = (ok and self.b.get_int(OPT_PINGS) == min_pings
+                            and (saved.get("dialog") is None or self.b.get_bool(OPT_DIALOG) == saved["dialog"]))
+                if verified:
+                    self._suppressed = False
+                return verified
+        except LockUnavailable:
+            return False
+
     def _restore_locked(self):
         saved = self._load_current()
         if saved is None:
             self._suppressed = False
             return True
+        ok = True
         if saved["dialog"] is not None:
-            ok = self.b.eval(dialog_lua(saved["dialog"]))
-        elif saved["pings"] is not None:
-            ok = self.b.eval(pings_lua(saved["pings"]))
-        else:
-            ok = True
-        if ok:
+            ok = bool(self.b.eval(dialog_lua(saved["dialog"])))
+        if ok and saved.get("pings") is not None:
+            if saved["dialog"] is None or self.b.get_int(OPT_PINGS) != saved["pings"]:
+                ok = bool(self.b.eval(pings_lua(saved["pings"])))
+        verified = (bool(ok)
+                    and (saved["dialog"] is None or self.b.get_bool(OPT_DIALOG) == saved["dialog"])
+                    and (saved.get("pings") is None or self.b.get_int(OPT_PINGS) == saved["pings"]))
+        if verified:
             self.b.clear()
             self._suppressed = False
-        return bool(ok)
+        return verified
+
+
+IDLE_TOLERANT_PINGS = 6
+
+
+def anr_idle_pings(mode, total_mb):
+    return IDLE_TOLERANT_PINGS if (mode == "auto" and total_mb > 0 and total_mb <= 20480) else None
+
+
+def anr_want_suppress(mode, policy_want):
+    return mode == "off" or bool(policy_want)
 
 
 def anr_suppress_once():
@@ -3378,6 +3445,30 @@ class MemProfile:
         lo = self.min_leaf_bytes()
         hi = max(self.sweep_budget_bytes(), lo)
         return min(max(cur // 100 * pct, lo), hi)
+
+    def tuned(self, profile, swappiness, free_swap_mb):
+        """Adapt this RAM profile for governorProfile + kernel swappiness/swap."""
+        p = MemProfile(self.total_mb)
+        if profile == "proactive":
+            p.elevated_enter = min(p.elevated_enter + 8.0, 38.0)
+            p.elevated_exit = min(p.elevated_exit + 8.0, 44.0)
+            p.idle_elevated_s = max(p.idle_elevated_s // 2, 15)
+            p.idle_critical_s = max(p.idle_critical_s // 2, 10)
+            p.budget_elevated_mb = p.budget_elevated_mb * 3 // 2
+            p.budget_critical_mb = p.budget_critical_mb * 3 // 2
+        elif profile == "conservative":
+            p.elevated_enter = max(p.elevated_enter - 6.0, p.critical_enter + 3.0)
+            p.elevated_exit = max(p.elevated_exit - 6.0, p.elevated_enter + 4.0)
+            p.idle_elevated_s = min(p.idle_elevated_s * 2, 240)
+            p.idle_critical_s = min(p.idle_critical_s * 2, 90)
+            p.budget_elevated_mb = max(p.budget_elevated_mb // 2, 128)
+            p.budget_critical_mb = max(p.budget_critical_mb // 2, 256)
+        else:
+            if p.total_mb <= 20480 and swappiness is not None and 0 <= swappiness <= 10 and free_swap_mb >= 1024:
+                p.elevated_enter = min(p.elevated_enter + 4.0, 36.0)
+                p.elevated_exit = min(p.elevated_exit + 4.0, 42.0)
+                p.idle_elevated_s = max(p.idle_elevated_s * 2 // 3, 20)
+        return p
 
     def summary(self):
         return ("profile: %d MB RAM, watchdog default %d%% used, elevated <%g%% (exit %g%%), "
@@ -3675,16 +3766,25 @@ class Governor:
             self.idle_reclaimed.pop(cg[0], None)
         return f, c
 
-    def tick(self, avail_pct, psi_some):
+    def mode(self):
         if pref_num("governor", 1.0) <= 0:
+            return "off"
+        m = pref_str("governorProfile", "auto")
+        return m if m in ("auto", "proactive", "conservative", "off") else "auto"
+
+    def tick(self, avail_pct, psi_some):
+        m = self.mode()
+        if m == "off":
+            self.level = "calm"
             if self.saved:
                 governor_release()
                 self.saved.clear()
             self.write_status([], False)
             return
+        p = self.profile.tuned(m, vm_swappiness(), swap_free_mb())
         forced = os.environ.get("TM_GOV_LEVEL")
         lvl = (forced if forced in ("calm", "elevated", "critical")
-               else gov_level(self.profile, avail_pct, psi_some, self.level))
+               else gov_level(p, avail_pct, psi_some, self.level))
         if lvl != self.level:
             sys.stderr.write("governor: %s -> %s (%.1f%% avail, psi_some %.1f)\n"
                              % (self.level, lvl, avail_pct, psi_some))
@@ -3695,10 +3795,10 @@ class Governor:
             if self.status_level != "calm":
                 self.write_status([])
             return
-        self.full_tick(lvl, now)
+        self.full_tick(lvl, now, p)
 
-    def full_tick(self, lvl, now):
-        p = self.profile
+    def full_tick(self, lvl, now, p=None):
+        p = p if p is not None else self.profile
         focus, fcomm = self.note_focus(now)
         desk = desktop(focus, fcomm, True)
         ours_frozen = set(marker_units())
@@ -3865,8 +3965,11 @@ def cmd_reclaim():
 
 
 def cmd_governor_explain():
-    p = MemProfile.current()
-    print(p.summary())
+    m = "off" if pref_num("governor", 1.0) <= 0 else pref_str("governorProfile", "auto")
+    if m not in ("auto", "proactive", "conservative", "off"):
+        m = "auto"
+    p = MemProfile.current().tuned(m, vm_swappiness(), swap_free_mb())
+    print("mode: %s  %s" % (m, p.summary()))
     print("reclaim swappiness: %s" % ("supported (or untested)" if swappiness_supported()
                                       else "unsupported by this kernel"))
     desk = desktop()
@@ -4505,14 +4608,16 @@ def cmd_watch(lifeline):
     hist, prev, prev_apps = Hist(), [cpu_times()], {}
     prev_cpu = cpu_times()
     crit_avail = cpu_max = 0.0
+    anr_mode = "auto"
     while True:
         if stopping[0]:
             release_everything()
             return
         memo_reset()
         if tick % 4 == 0:
-            # Thresholds are prefs: re-read every 2 s, not every tick.
+            # Thresholds and modes are prefs: re-read every 2 s, not every tick.
             crit_avail, cpu_max = crit_avail_pct(), crit_cpu_pct()
+            anr_mode = pref_str("anrMode", "auto")
         total, avail, some, full = mem_info()[:4]
         pct, crit = pressure(total, avail, full, crit_avail)
         mem_crit = crit
@@ -4545,7 +4650,8 @@ def cmd_watch(lifeline):
         # While wanted off, the live option is verified every tick until it
         # is off, then every 2 s (a config reload turns it back on).
         frozen_any = bool(auto_paused) or not nothing_frozen()
-        want_off = anr_policy.want(anr_busy(gov.level, crit, frozen_any), time.monotonic())
+        policy_want = anr_policy.want(anr_busy(gov.level, crit, frozen_any), time.monotonic())
+        want_off = anr_want_suppress(anr_mode, policy_want)
         if want_off:
             if not anr_guard.suppressed() or tick % 4 == 0:
                 was = anr_guard.suppressed()
@@ -4555,11 +4661,18 @@ def cmd_watch(lifeline):
                 elif not ok and (was or tick % 20 == 0):
                     sys.stderr.write("watch: ANR dialog not verified off yet; retrying\n")
         else:
-            if tick % 4 == 0:
-                anr_guard.resync()
-            if ((anr_guard.suppressed() or (tick % 4 == 0 and anr_guard.has_saved()))
-                    and anr_guard.restore_if(nothing_frozen)):
-                sys.stderr.write("watch: ANR dialog restored\n")
+            min_pings = anr_idle_pings(anr_mode, total)
+            if min_pings is not None:
+                if anr_guard.suppressed() or tick % 4 == 0:
+                    was = anr_guard.suppressed()
+                    if anr_guard.tolerate_if(min_pings, nothing_frozen) and was:
+                        sys.stderr.write("watch: ANR dialog set to tolerant (%d pings)\n" % min_pings)
+            else:
+                if tick % 4 == 0:
+                    anr_guard.resync()
+                if ((anr_guard.suppressed() or (tick % 4 == 0 and anr_guard.has_saved()))
+                        and anr_guard.restore_if(nothing_frozen)):
+                    sys.stderr.write("watch: ANR dialog restored\n")
         if anr_guard.suppressed() and tick % 4 == 0:
             reaper.sweep()
         healthy = recovery_healthy(total, pct, some, full, cpu_now, cpu_max,

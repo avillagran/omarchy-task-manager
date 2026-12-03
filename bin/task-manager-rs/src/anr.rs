@@ -249,22 +249,108 @@ impl<B: Backend> AnrGuard<B> {
         self.restore_locked()
     }
 
+    /// Raise `anr_missed_pings` to `min_pings` in calm state (keeping the
+    /// user's original `dialog` and `pings` safely persisted in `anr.json`
+    /// first so shutdown or mode changes restore the true originals).
+    /// Checks `idle()` under the lock before re-enabling `enable_anr_dialog`,
+    /// so an active freeze is never uncovered.
+    pub fn tolerate_if(&mut self, min_pings: i64, idle: impl FnOnce() -> bool) -> bool {
+        let Ok(_lock) = self.b.lock() else {
+            return false;
+        };
+        if !idle() {
+            return false;
+        }
+        let saved = match self.load_current() {
+            Some(s) => {
+                if s.dialog == Some(false) || s.pings.is_none_or(|n| n >= min_pings) {
+                    return self.restore_locked();
+                }
+                s
+            }
+            None => {
+                let dialog = self.b.get_bool(OPT_DIALOG);
+                let pings = self.b.get_int(OPT_PINGS).filter(|n| valid_pings(*n));
+                if dialog == Some(false) || pings.is_none_or(|n| n >= min_pings) {
+                    self.suppressed = false;
+                    return true;
+                }
+                let s = Saved { sig: self.b.sig(), dialog, pings };
+                if !self.b.save(&s) {
+                    return false;
+                }
+                s
+            }
+        };
+        let live_d = self.b.get_bool(OPT_DIALOG);
+        let live_p = self.b.get_int(OPT_PINGS);
+        if live_d == saved.dialog && live_p == Some(min_pings) {
+            self.suppressed = false;
+            return true;
+        }
+        let mut ok = true;
+        if live_p != Some(min_pings) {
+            ok = self.b.eval(&pings_lua(min_pings));
+        }
+        if ok {
+            if let Some(d) = saved.dialog {
+                if live_d != Some(d) {
+                    ok = self.b.eval(&dialog_lua(d));
+                }
+            }
+        }
+        let verified = ok
+            && self.b.get_int(OPT_PINGS) == Some(min_pings)
+            && (saved.dialog.is_none() || self.b.get_bool(OPT_DIALOG) == saved.dialog);
+        if verified {
+            self.suppressed = false;
+        }
+        verified
+    }
+
     fn restore_locked(&mut self) -> bool {
         let Some(saved) = self.load_current() else {
             self.suppressed = false;
             return true;
         };
-        let ok = match (saved.dialog, saved.pings) {
-            (Some(d), _) => self.b.eval(&dialog_lua(d)),
-            (None, Some(n)) => self.b.eval(&pings_lua(n)),
-            (None, None) => true,
-        };
+        let mut ok = true;
+        if let Some(d) = saved.dialog {
+            ok = self.b.eval(&dialog_lua(d));
+        }
         if ok {
+            if let Some(n) = saved.pings {
+                if saved.dialog.is_none() || self.b.get_int(OPT_PINGS) != Some(n) {
+                    ok = self.b.eval(&pings_lua(n));
+                }
+            }
+        }
+        let verified = ok
+            && saved.dialog.is_none_or(|d| self.b.get_bool(OPT_DIALOG) == Some(d))
+            && saved.pings.is_none_or(|n| self.b.get_int(OPT_PINGS) == Some(n));
+        if verified {
             self.b.clear();
             self.suppressed = false;
         }
-        ok
+        verified
     }
+}
+
+/// Idle tolerance target (`anr_missed_pings`) for the selected `anrMode`
+/// and machine RAM: in `"auto"`, <= 16 GB machines use 6 pings in calm
+/// state to absorb brief unified-memory/zram stalls without false ANRs.
+pub const IDLE_TOLERANT_PINGS: i64 = 6;
+
+pub fn idle_pings(mode: &str, total_mb: u64) -> Option<i64> {
+    if mode == "auto" && total_mb > 0 && total_mb <= 20480 {
+        Some(IDLE_TOLERANT_PINGS)
+    } else {
+        None
+    }
+}
+
+/// Whether the ANR dialog should be fully suppressed right now.
+pub fn want_suppress(mode: &str, policy_want: bool) -> bool {
+    mode == "off" || policy_want
 }
 
 /// Synchronously switch the ANR dialog off before freezing anything.
@@ -916,5 +1002,55 @@ mod tests {
         // A new process reusing the pid starts over with TERM.
         let reused = [Dialog { pid: 100, start: 99, rss_kb: 1 }];
         assert_eq!(sigs(r.plan(&reused, t0 + Duration::from_secs(3))), vec![(100, sys::SIGTERM)]);
+    }
+
+    #[test]
+    fn anr_mode_tolerance_and_exact_restore() {
+        assert_eq!(idle_pings("auto", 16384), Some(IDLE_TOLERANT_PINGS));
+        assert_eq!(idle_pings("auto", 32768), None);
+        assert_eq!(idle_pings("freeze", 16384), None);
+        assert_eq!(idle_pings("off", 16384), None);
+        assert!(want_suppress("off", false));
+        assert!(!want_suppress("auto", false));
+        assert!(want_suppress("auto", true));
+
+        // 1. In calm on <=16 GB, tolerate_if raises pings 3 -> 6 while saving
+        //    the true original (dialog=true, pings=3).
+        let mut fake = Fake {
+            dialog: Some(true),
+            pings: Some(3),
+            eval_ok: true,
+            save_ok: true,
+            cur_sig: Some("sigA".into()),
+            ..Default::default()
+        };
+        let mut g = AnrGuard::new(&mut fake);
+        assert!(g.tolerate_if(6, || true));
+        assert_eq!(g.b.dialog, Some(true));
+        assert_eq!(g.b.pings, Some(6));
+        assert_eq!(g.b.file.as_ref().and_then(|s| s.pings), Some(3));
+        // 2. Suppressing from tolerant preserves the saved original (pings=3, NOT 6!).
+        assert!(g.suppress());
+        assert_eq!(g.b.dialog, Some(false));
+        assert_eq!(g.b.file.as_ref().and_then(|s| s.pings), Some(3));
+        // 3. While something is frozen (idle=false), tolerate_if refuses to re-enable dialog!
+        assert!(!g.tolerate_if(6, || false));
+        assert_eq!(g.b.dialog, Some(false));
+        // 4. Once thawed (idle=true), tolerate_if re-enables dialog at 6 pings.
+        assert!(g.tolerate_if(6, || true));
+        assert_eq!(g.b.dialog, Some(true));
+        assert_eq!(g.b.pings, Some(6));
+        // 5. If eval acknowledges "ok" without taking effect (racing reload),
+        //    restore_if must NOT clear anr.json or lose the original pings=3!
+        g.b.eval_noop = true;
+        assert!(!g.restore_if(|| true));
+        assert_eq!(g.b.pings, Some(6));
+        assert_eq!(g.b.file.as_ref().and_then(|s| s.pings), Some(3));
+        g.b.eval_noop = false;
+        // 6. Full restore (shutdown or switching to "freeze") restores BOTH dialog=true AND pings=3!
+        assert!(g.restore_if(|| true));
+        assert_eq!(g.b.dialog, Some(true));
+        assert_eq!(g.b.pings, Some(3));
+        assert!(g.b.file.is_none());
     }
 }

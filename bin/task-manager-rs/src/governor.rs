@@ -30,7 +30,7 @@
 use crate::json::{Map, Value};
 use crate::{
     cg_reclaim, cg_write, clients, comm, focus_state, marker_units, mem_info, monitors, pref_num,
-    read_trim, runtime, user_root, FocusState, CGROOT,
+    pref_str, read_trim, runtime, swap_free_mb, user_root, vm_swappiness, FocusState, CGROOT,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -207,6 +207,45 @@ impl MemProfile {
     pub fn current() -> MemProfile {
         static TOTAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         MemProfile::for_total_mb(*TOTAL.get_or_init(|| mem_info().0))
+    }
+
+    /// Adapt this RAM profile for the user's governorProfile preference and
+    /// live kernel swappiness / free swap.
+    /// - "auto": on <= 16 GB class machines with vm.swappiness <= 10 and free
+    ///   zram/swap, start gentle background reclaim slightly earlier so cold
+    ///   app.slice pages compress before cache thrashing.
+    /// - "proactive": early zram compression for cold background apps.
+    /// - "conservative": minimal intervention (preserves local-AI working sets).
+    pub fn tuned(mut self, profile: &str, swappiness: Option<u32>, free_swap_mb: u64) -> MemProfile {
+        match profile {
+            "proactive" => {
+                self.elevated_enter = (self.elevated_enter + 8.0).min(38.0);
+                self.elevated_exit = (self.elevated_exit + 8.0).min(44.0);
+                self.idle_elevated_s = (self.idle_elevated_s / 2).max(15);
+                self.idle_critical_s = (self.idle_critical_s / 2).max(10);
+                self.budget_elevated_mb = self.budget_elevated_mb * 3 / 2;
+                self.budget_critical_mb = self.budget_critical_mb * 3 / 2;
+            }
+            "conservative" => {
+                self.elevated_enter = (self.elevated_enter - 6.0).max(self.critical_enter + 3.0);
+                self.elevated_exit = (self.elevated_exit - 6.0).max(self.elevated_enter + 4.0);
+                self.idle_elevated_s = (self.idle_elevated_s * 2).min(240);
+                self.idle_critical_s = (self.idle_critical_s * 2).min(90);
+                self.budget_elevated_mb = (self.budget_elevated_mb / 2).max(128);
+                self.budget_critical_mb = (self.budget_critical_mb / 2).max(256);
+            }
+            _ => {
+                if self.total_mb <= 20480
+                    && swappiness.is_some_and(|s| s <= 10)
+                    && free_swap_mb >= 1024
+                {
+                    self.elevated_enter = (self.elevated_enter + 4.0).min(36.0);
+                    self.elevated_exit = (self.elevated_exit + 4.0).min(42.0);
+                    self.idle_elevated_s = (self.idle_elevated_s * 2 / 3).max(20);
+                }
+            }
+        }
+        self
     }
 
     pub fn min_leaf_bytes(&self) -> u64 {
@@ -747,13 +786,23 @@ impl Governor {
         e.0
     }
 
-    fn enabled() -> bool {
-        pref_num("governor", 1.0) > 0.0
+    fn mode() -> String {
+        if pref_num("governor", 1.0) <= 0.0 {
+            return "off".to_string();
+        }
+        let p = pref_str("governorProfile", "auto");
+        if matches!(p.as_str(), "auto" | "proactive" | "conservative" | "off") {
+            p
+        } else {
+            "auto".to_string()
+        }
     }
 
     /// One control step (call every ~2s).
     pub fn tick(&mut self, avail_pct: f64, psi_some: f64) {
-        if !Self::enabled() {
+        let mode = Self::mode();
+        if mode == "off" {
+            self.level = Level::Calm;
             if !self.saved.is_empty() {
                 release_all();
                 self.saved.clear();
@@ -762,7 +811,8 @@ impl Governor {
             self.write_status(&[], false);
             return;
         }
-        let p = self.profile;
+        let swp = u32::try_from(vm_swappiness()).ok();
+        let p = self.profile.tuned(&mode, swp, swap_free_mb());
         // TM_GOV_LEVEL pins the level (testing), like the other TM_* knobs.
         let lvl = match std::env::var("TM_GOV_LEVEL").as_deref() {
             Ok("calm") => Level::Calm,
@@ -1081,8 +1131,10 @@ fn sweep_passes(
 /// `task-manager governor-explain`: how every leaf >= 64 MB is classified
 /// right now, and why (read-only; for debugging "why was X (not) limited").
 pub fn cmd_explain() {
-    let p = MemProfile::current();
-    println!("{}", p.summary());
+    let mode = Governor::mode();
+    let swp = u32::try_from(vm_swappiness()).ok();
+    let p = MemProfile::current().tuned(&mode, swp, swap_free_mb());
+    println!("mode: {mode}  {}", p.summary());
     println!(
         "reclaim swappiness: {}",
         if crate::swappiness_supported() { "supported (or untested)" } else { "unsupported by this kernel" }
@@ -1403,5 +1455,26 @@ mod tests {
         assert_eq!(reclaim_chunk(400 * MIB, 0.0, 1024 * MIB, e, false, &p), 20 * MIB);
         assert_eq!(reclaim_chunk(2048 * MIB, 0.0, 10 * MIB, e, false, &p), 10 * MIB);
         assert_eq!(reclaim_chunk(2048 * MIB, 30.0, 1024 * MIB, e, false, &p), 0);
+    }
+
+    #[test]
+    fn governor_profile_tuning_adapts_to_pref_and_low_swappiness() {
+        let base16 = MemProfile::for_total_mb(16384);
+        // Auto on <=16 GB with vm.swappiness=1 and free zram nudges reclaim earlier.
+        let auto_low_swp = base16.tuned("auto", Some(1), 4096);
+        assert!(auto_low_swp.elevated_enter > base16.elevated_enter);
+        assert!(auto_low_swp.idle_elevated_s < base16.idle_elevated_s);
+        // Auto with high swappiness (e.g. 100) or >=32 GB leaves the base profile untouched.
+        assert_eq!(base16.tuned("auto", Some(100), 4096), base16);
+        let base32 = MemProfile::for_total_mb(32768);
+        assert_eq!(base32.tuned("auto", Some(1), 4096), base32);
+        // Proactive vs Conservative ordering.
+        let pro = base16.tuned("proactive", Some(1), 4096);
+        let con = base16.tuned("conservative", Some(1), 4096);
+        assert!(pro.elevated_enter > auto_low_swp.elevated_enter);
+        assert!(pro.budget_elevated_mb > base16.budget_elevated_mb);
+        assert!(con.elevated_enter < base16.elevated_enter);
+        assert!(con.elevated_enter >= base16.critical_enter + 3.0);
+        assert!(con.budget_elevated_mb < base16.budget_elevated_mb);
     }
 }

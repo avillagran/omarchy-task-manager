@@ -1461,6 +1461,15 @@ fn zswap_status() -> (bool, bool, bool) {
     (true, enabled, zram)
 }
 
+/// Read a string UI pref from prefs.json.
+fn pref_str(key: &str, dflt: &str) -> String {
+    read_prefs()
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| dflt.to_string())
+}
+
 /// Read a numeric UI pref from prefs.json (written by `pref K V`).
 fn pref_num(key: &str, dflt: f64) -> f64 {
     let v = read_prefs();
@@ -2636,6 +2645,10 @@ const PREF_KEYS: &[(&str, &str)] = &[
     ("watchMaxRam", "ram"),
     ("watchMaxCpu", "cpu"),
     ("engine", "engine"),
+    ("governorProfile", "gov_profile"),
+    ("anrMode", "anr_mode"),
+    ("monitorSurface", "surface"),
+    ("monitorLabels", "bool"),
 ];
 
 /// Validate one pref value; Some(json value) when acceptable.
@@ -2651,6 +2664,12 @@ fn pref_value(kind: &str, value: &str) -> Option<Value> {
         "sort" => ["ram", "cpu", "name"].contains(&value).then(|| json!(value)),
         // Which engine the card runs: auto (Rust when built) or light (Python).
         "engine" => ["auto", "light"].contains(&value).then(|| json!(value)),
+        // Memory governor profile: auto (RAM-adaptive) / proactive / conservative / off.
+        "gov_profile" => ["auto", "proactive", "conservative", "off"].contains(&value).then(|| json!(value)),
+        // ANR guard mode: auto (tolerant on <=16 GB + suppress on freeze/pressure) / freeze / off.
+        "anr_mode" => ["auto", "freeze", "off"].contains(&value).then(|| json!(value)),
+        // Visual monitor window surface: glass / solid / clear.
+        "surface" => ["glass", "solid", "clear"].contains(&value).then(|| json!(value)),
         // Persisted card geometry (px, sanity-clamped), kept as a string.
         "px" => value
             .parse::<u32>()
@@ -2678,7 +2697,9 @@ fn read_prefs() -> Value {
         let Some(x) = v.get(k) else { continue };
         let ok = match (*kind, x) {
             ("bool", Value::Bool(_)) => true,
-            ("mode" | "sort" | "px" | "engine", Value::String(s)) => pref_value(kind, s).is_some(),
+            ("mode" | "sort" | "px" | "engine" | "gov_profile" | "anr_mode" | "surface", Value::String(s)) => {
+                pref_value(kind, s).is_some()
+            }
             ("ram" | "cpu", n) => n.as_u64().is_some_and(|n| pref_value(kind, &n.to_string()).is_some()),
             _ => false,
         };
@@ -3805,6 +3826,7 @@ fn cmd_watch(lifeline: bool) {
     let mut anr_policy = anr::AnrPolicy::default();
     let mut reaper = anr::DialogReaper::default();
     let mut last_sweep: Option<std::time::Instant> = None;
+    let mut anr_mode = pref_str("anrMode", "auto");
     let mut tick = 0u32;
     loop {
         if stopping() {
@@ -3817,6 +3839,7 @@ fn cmd_watch(lifeline: bool) {
         // Governor every 2s: squeeze background work early so the freeze
         // below stays a last resort.
         if tick % 4 == 0 {
+            anr_mode = pref_str("anrMode", "auto");
             gov.tick(pct, psi_some);
         }
         // CPU trigger (pref watchMaxCpu, 0 = off): freeze the biggest app
@@ -3858,7 +3881,8 @@ fn cmd_watch(lifeline: bool) {
         // is verified every tick until it is off, then every 2 s (a config
         // reload turns it back on).
         let frozen_any = !auto_paused.is_empty() || !nothing_frozen();
-        let want_anr_off = anr_policy.want(anr::busy(gov.level(), crit, frozen_any), std::time::Instant::now());
+        let policy_want = anr_policy.want(anr::busy(gov.level(), crit, frozen_any), std::time::Instant::now());
+        let want_anr_off = anr::want_suppress(&anr_mode, policy_want);
         if want_anr_off {
             if !anr_guard.suppressed() || tick % 4 == 0 {
                 let was = anr_guard.suppressed();
@@ -3867,6 +3891,13 @@ fn cmd_watch(lifeline: bool) {
                     eprintln!("watch: ANR dialog suppressed");
                 } else if !ok && (was || tick % 20 == 0) {
                     eprintln!("watch: ANR dialog not verified off yet; retrying");
+                }
+            }
+        } else if let Some(min_pings) = anr::idle_pings(&anr_mode, total) {
+            if anr_guard.suppressed() || tick % 4 == 0 {
+                let was = anr_guard.suppressed();
+                if anr_guard.tolerate_if(min_pings, nothing_frozen) && was {
+                    eprintln!("watch: ANR dialog set to tolerant ({min_pings} pings)");
                 }
             }
         } else {

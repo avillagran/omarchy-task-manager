@@ -125,6 +125,27 @@ exiting. What stays behind, all yours to delete:
 - **Signals** go only to your own processes, through pidfds checked against
   the process start time, so a recycled PID can never be hit.
 
+## Configurable memory profile, ANR guard & visual monitors
+
+- **Memory governor profile** (gear panel: `Auto` / `Proactive` / `Conservative` / `Off`):
+  scales thresholds and `memory.reclaim` budgets to the machine's RAM without
+  root or editing `/etc/sysctl.d/`. In `Auto` on ≤16 GB machines where
+  `vm.swappiness <= 10` and zram/swap is free, gentle background reclaim starts
+  slightly earlier; `Proactive` compresses cold background scopes into zram
+  early; `Conservative` steps in only under real scarcity (ideal for local AI).
+- **ANR dialog guard** (gear panel: `Auto` / `On pause` / `Always off`):
+  controls Hyprland's "Application Not Responding" dialog live via IPC without
+  touching `~/.config/hypr/`, always restoring the original values on exit.
+  In `Auto`, ≤16 GB machines use a gentler idle tolerance (6 pings) in calm
+  state and suppress the dialog completely during pauses or memory pressure.
+- **Visual system monitor windows** (header monitor icon, or
+  `qs ipc call omarchy.task-manager monitor <rings|pulse|cores|horizon|radar>`):
+  opens independent, resizable, 100% graphical Wayland windows (**Orbital
+  Rings**, **Pulse Wave**, **Core Matrix**, **Liquid Tank**, and **Core Radar
+  with Omi**) with auto-hiding hover controls and `Glass` / `Solid` / `Clear`
+  surfaces — ready to use standalone or pin as desktop widgets with apps like
+  Vitro.
+
 ## How the pause works
 
 Omarchy apps run in user scopes on cgroup v2. Freezing sets
