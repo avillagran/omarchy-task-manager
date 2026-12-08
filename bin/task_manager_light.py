@@ -43,6 +43,7 @@ MAX_CLIENTS = 1024
 CAP_DEFAULT = 1024 * 1024
 CAP_STATUS = 64 * 1024
 CAP_CMDLINE = 256 * 1024
+CAP_FDINFO = 4 * 1024
 READ_CAP = 1024 * 1024
 HYPR_TIMEOUT = 2.0
 REPLY_CAP = 4 * 1024 * 1024
@@ -406,6 +407,82 @@ def _first_int(s):
         return int(s.split()[0])
     except (IndexError, ValueError):
         return 0
+
+
+def parse_drm_fdinfo(text):
+    """Parse `/proc/PID/fdinfo/FD` for DRM/GEM unified GPU resident memory
+    (Documentation/gpu/drm-usage-stats.rst). Returns (client_key, resident_kb) or None."""
+    driver = ""
+    client_id = ""
+    resident_kb = 0
+    found = False
+    for line in text.splitlines():
+        if line.startswith("drm-driver:"):
+            driver = line[11:].strip()
+        elif line.startswith("drm-client-id:"):
+            client_id = line[14:].strip()
+        elif line.startswith("drm-resident-"):
+            _, sep, rest = line.partition(":")
+            if not sep:
+                continue
+            parts = rest.split()
+            if not parts:
+                continue
+            try:
+                val = int(parts[0])
+            except ValueError:
+                continue
+            if val < 0:
+                continue
+            unit = parts[1] if len(parts) > 1 else ""
+            if unit in ("KiB", "kB"):
+                kb = val
+            elif unit in ("MiB", "MB"):
+                kb = val * 1024
+            elif unit in ("GiB", "GB"):
+                kb = val * 1024 * 1024
+            else:
+                kb = val // 1024
+            resident_kb += kb
+            found = True
+    if not found or not client_id:
+        return None
+    return ("%s:%s" % (driver, client_id), resident_kb)
+
+
+def drm_family_kb(pids):
+    """Resident DRM/GEM unified GPU memory (KiB) across an app's family.
+    Pre-filters via /proc/PID/fd/* symlinks so non-DRM fds are never opened."""
+    by_client = {}
+    for pid in pids[:64]:
+        fd_dir = "/proc/%d/fd" % pid
+        try:
+            it = os.scandir(fd_dir)
+        except OSError:
+            continue
+        seen = 0
+        with it:
+            for e in it:
+                seen += 1
+                if seen > 256:
+                    break
+                if not (e.name.isdigit() and e.name.isascii()):
+                    continue
+                try:
+                    target = os.readlink(e.path)
+                except OSError:
+                    continue
+                if not target.startswith("/dev/dri/"):
+                    continue
+                info = read_trim("/proc/%d/fdinfo/%s" % (pid, e.name), CAP_FDINFO)
+                if not info:
+                    continue
+                parsed = parse_drm_fdinfo(info)
+                if parsed is not None:
+                    k, kb = parsed
+                    if kb > by_client.get(k, 0):
+                        by_client[k] = kb
+    return sum(by_client.values())
 
 
 def rss_kb(pid):
@@ -1739,6 +1816,33 @@ def focused_pid():
 
 # ---------- memory and pressure ----------
 
+def file_cache_mb():
+    """Clean file + executable (.text) cache in MiB: Active(file) + Inactive(file)."""
+    active = inactive = 0
+    for line in (read_trim("/proc/meminfo") or "").splitlines():
+        k, _, rest = line.partition(":")
+        if k == "Active(file)":
+            active = _first_int(rest)
+        elif k == "Inactive(file)":
+            inactive = _first_int(rest)
+    return (active + inactive) // 1024
+
+
+def effective_avail_pct(total_mb, avail_mb, free_swap_mb, zram_backed, psi_some):
+    """macOS kern.memorystatus_level-style informational availability index:
+    combines MemAvailable with compressible zram headroom when stalls are low."""
+    if total_mb <= 0:
+        return 0.0
+    base = (avail_mb / total_mb) * 100.0
+    if zram_backed and free_swap_mb > 0 and psi_some < 10.0:
+        cap = min(free_swap_mb // 2, total_mb // 4)
+        credit = cap * (1.0 - max(psi_some, 0.0) / 10.0)
+    else:
+        credit = 0.0
+    eff = ((avail_mb + credit) / total_mb) * 100.0
+    return min(max(eff, base), 99.0)
+
+
 def mem_info():
     """(total_mb, avail_mb, psi_some10, psi_full10, swap_total_mb, swap_used_mb)"""
     vals = {}
@@ -1981,6 +2085,7 @@ def app_rows(by_pid, brief=False):
         family = [pid] if brief else comm_family(pid)
         scopes = family_scopes(family)
         rss = sum(rss_kb(p) for p in family)
+        gpu_mb = 0 if brief else (drm_family_kb(family) // 1024)
         if scopes:
             frozen = any(scope_frozen(cg) for cg, _ in scopes) or any(u in units for _, u in scopes)
             mech, unit = "scope", scopes[0][1]
@@ -1990,10 +2095,10 @@ def app_rows(by_pid, brief=False):
             mech, unit = "signal", cg[1] if cg else ""
         apps.append({"pid": pid, "name": cap_str(c), "title": cap_str(wins[0]["title"]),
                      "class": wins[0]["class"],
-                     "rss_mb": rss // 1024, "unit": cap_str(unit), "mechanism": mech,
+                     "rss_mb": rss // 1024, "gpu_mb": gpu_mb, "unit": cap_str(unit), "mechanism": mech,
                      "frozen": frozen, "windows": len(wins), "procs": len(family),
                      "wins": wins[:64]})
-    apps.sort(key=lambda a: -a["rss_mb"])
+    apps.sort(key=lambda a: -(a["rss_mb"] + a["gpu_mb"]))
     return apps[:MAX_APPS], marks
 
 
@@ -2016,8 +2121,10 @@ def cmd_state(brief=False):
         row["start"] = start_time(row["pid"]) or 0
         row["name"] = cap_str(row["name"])
     total, avail, psi, psi_full, swap_total, swap_used = mem_info()
+    fc_mb = file_cache_mb()
     zs_avail, zs_on, zram = zswap_status()
     avail_pct, critical = pressure(total, avail, psi_full)
+    eff_avail = effective_avail_pct(total, avail, max(0, swap_total - swap_used), zram, psi)
     sug = []
     for b in background:
         if not b["frozen"] and b["swap_mb"] >= 200 and b["rss_mb"] <= 100 and b["start"]:
@@ -2038,7 +2145,8 @@ def cmd_state(brief=False):
                     "text": "Memory pressure is high: pause the apps you are not using"})
     out({
         "engine": "python",
-        "mem": {"total_mb": total, "avail_mb": avail, "psi_some10": round(psi, 2),
+        "mem": {"total_mb": total, "avail_mb": avail, "file_cache_mb": fc_mb,
+                "effective_avail_pct": round(eff_avail, 1), "psi_some10": round(psi, 2),
                 "swap_total_mb": swap_total, "swap_used_mb": swap_used,
                 "swappiness": vm_swappiness()},
         "pressure": {"avail_pct": round(avail_pct, 1), "critical": critical,
@@ -3372,8 +3480,16 @@ MIB = 1024 * 1024
 SELF_PSI_HOLD = 25.0
 SELF_PSI_NO_RECLAIM = 10.0
 SELF_PSI_NO_RECLAIM_ELEVATED = 3.0
+RECLAIM_CHUNK_CALM = 32 * MIB
 RECLAIM_CHUNK_ELEVATED = 64 * MIB
 RECLAIM_CHUNK_CRITICAL = 128 * MIB
+BUDGET_CALM_FILECACHE = 128 * MIB
+CPU_WEIGHT_FOREGROUND = 300
+CPU_WEIGHT_NAPPED = 20
+CPU_WEIGHT_BATCH_ELEVATED = 25
+CPU_WEIGHT_BATCH_CRITICAL = 10
+CPU_WEIGHT_SERVICE_ELEVATED = 25
+CPU_WEIGHT_SERVICE_CRITICAL = 15
 PEAK_WINDOW = 120.0
 SWEEP_CHUNK = 256 * MIB
 SWEEP_DEADLINE = 1.5
@@ -3577,10 +3693,147 @@ def gov_reclaim_chunk(cur, self_psi, budget_left, level, gentle, p):
     psi_cap = SELF_PSI_NO_RECLAIM if level == "critical" else SELF_PSI_NO_RECLAIM_ELEVATED
     if cur < p.min_leaf_bytes() or self_psi >= psi_cap:
         return 0
-    mx = RECLAIM_CHUNK_CRITICAL if level == "critical" else RECLAIM_CHUNK_ELEVATED
+    if level == "critical":
+        mx = RECLAIM_CHUNK_CRITICAL
+    elif level == "elevated":
+        mx = RECLAIM_CHUNK_ELEVATED
+    else:
+        mx = RECLAIM_CHUNK_CALM
     if gentle:
         mx //= 2
     return min(cur // 20, mx, budget_left)
+
+
+# ---------- macOS-inspired file-cache guard, App Nap QoS, & foreground memory.low ----------
+
+def filecache_floor_pct(total_mb, mode):
+    if mode == "proactive":
+        return 22.0
+    if mode == "auto":
+        return 18.0 if total_mb <= 20480 else 14.0
+    return 0.0
+
+
+def filecache_low(total_mb, fc_mb, mode, swappiness, free_swap_mb):
+    floor = filecache_floor_pct(total_mb, mode)
+    if floor <= 0.0 or total_mb <= 0 or free_swap_mb < 1024:
+        return False
+    if swappiness is None or swappiness < 0 or swappiness > 10:
+        return False
+    return (fc_mb * 100.0 / total_mb) < floor
+
+
+def calm_filecache_reclaim(cls, app_focused, p):
+    if app_focused:
+        return None
+    if cls == "batch":
+        return _rp(SWAPPINESS_ELEVATED, 30, True, True, 0)
+    if cls == "helper":
+        return _rp(SWAPPINESS_ELEVATED, p.idle_elevated_s, True, True, 1)
+    if cls in ("interactive", "service"):
+        return _rp(SWAPPINESS_ELEVATED, p.idle_elevated_s * 2, True, True, 2)
+    return None
+
+
+def ecore_uclamp_from_caps(caps):
+    pos = [c for c in caps if c > 0]
+    if not pos:
+        return None
+    lo, hi = min(pos), max(pos)
+    if lo >= hi:
+        return None
+    return max(25, min(65, (lo * 100) // hi))
+
+
+_ECORE_UCLAMP = False  # sentinel: False = uncomputed
+
+
+def ecore_uclamp_pct():
+    global _ECORE_UCLAMP
+    if _ECORE_UCLAMP is not False:
+        return _ECORE_UCLAMP
+    caps = []
+    for cpu in range(256):
+        s = read_trim("/sys/devices/system/cpu/cpu%d/cpu_capacity" % cpu)
+        if not s:
+            if cpu > 0 and not caps:
+                break
+            continue
+        try:
+            caps.append(int(s))
+        except ValueError:
+            pass
+    pct = ecore_uclamp_from_caps(caps)
+    if pct is None:
+        has_atom = bool(read_trim("/sys/devices/cpu_atom/cpus"))
+        has_core = bool(read_trim("/sys/devices/cpu_core/cpus"))
+        if has_atom and has_core:
+            pct = 45
+    _ECORE_UCLAMP = pct
+    return pct
+
+
+def gov_qos_policy(cls, level, app_focused, exempt_from_nap, idle_s, p, mode, ecore_uclamp):
+    """Returns (cpu_weight or None, uclamp_max_pct or None)."""
+    if mode == "off" or cls == "protected":
+        return None, None
+    if cls == "foreground":
+        return (CPU_WEIGHT_FOREGROUND, None) if level != "calm" else (None, None)
+    if cls == "batch":
+        if level == "calm":
+            return None, None
+        w = CPU_WEIGHT_BATCH_CRITICAL if level == "critical" else CPU_WEIGHT_BATCH_ELEVATED
+        return w, ecore_uclamp
+    if cls == "service":
+        if app_focused or level == "calm":
+            return None, None
+        w = CPU_WEIGHT_SERVICE_CRITICAL if level == "critical" else CPU_WEIGHT_SERVICE_ELEVATED
+        return w, ecore_uclamp
+    if cls in ("interactive", "helper"):
+        if app_focused or exempt_from_nap:
+            return None, None
+        if level == "critical":
+            min_idle = p.idle_critical_s
+        elif level == "elevated":
+            min_idle = p.idle_elevated_s
+        elif mode == "proactive":
+            min_idle = p.idle_elevated_s * 2
+        else:
+            return None, None
+        return (CPU_WEIGHT_NAPPED, ecore_uclamp) if idle_s >= min_idle else (None, None)
+    return None, None
+
+
+def fg_memory_low(parent_low, focused_cur, level):
+    if level == "calm" or parent_low < 128 * MIB or focused_cur < 64 * MIB:
+        return None
+    target = max(min(parent_low // 3, focused_cur // 2), 64 * MIB) & ~(64 * 1024 - 1)
+    return target if target > 0 else None
+
+
+def _valid_uclamp_val(s):
+    if s == "max":
+        return True
+    if not isinstance(s, str) or not s or len(s) > 16:
+        return False
+    if not all(c.isdigit() or c == "." for c in s):
+        return False
+    try:
+        n = float(s)
+    except ValueError:
+        return False
+    return 0.0 <= n <= 100.0
+
+
+def _uclamp_eq(live, wrote):
+    if not live:
+        return False
+    if live == wrote:
+        return True
+    try:
+        return abs(float(live) - float(wrote)) <= 0.15
+    except ValueError:
+        return False
 
 
 def gov_leaves():
@@ -3676,8 +3929,8 @@ def gov_write_state(v):
         d.write_atomic(GOV_STATE, json.dumps(v, separators=(",", ":")).encode())
 
 
-def gov_load_saved():
-    saved = gov_state().get("saved")
+def _gov_load_saved_u64(v, key, default_orig):
+    saved = v.get(key)
     out = {}
     if isinstance(saved, dict):
         for rel, rec in list(saved.items())[:4096]:
@@ -3685,23 +3938,63 @@ def gov_load_saved():
                 continue
             orig = rec.get("orig")
             if not (orig == "max" or (isinstance(orig, str) and orig.isdigit() and len(orig) <= 20)):
-                orig = "max"
+                orig = default_orig
             wrote = rec.get("wrote")
             out[rel] = (orig, wrote if isinstance(wrote, int) and not isinstance(wrote, bool) else 0)
     return out
 
 
+def _gov_load_saved_str(v, key):
+    saved = v.get(key)
+    out = {}
+    if isinstance(saved, dict):
+        for rel, rec in list(saved.items())[:4096]:
+            if not cg_path_ok(rel) or not isinstance(rec, dict):
+                continue
+            orig = rec.get("orig")
+            if not _valid_uclamp_val(orig):
+                orig = "max"
+            wrote = rec.get("wrote")
+            if not _valid_uclamp_val(wrote):
+                continue
+            out[rel] = (orig, wrote)
+    return out
+
+
+def gov_load_saved():
+    return _gov_load_saved_u64(gov_state(), "saved", "max")
+
+
 def governor_release():
-    """Restore every limit we set that still holds the value we wrote
+    """Restore every limit/QoS knob we set that still holds the value we wrote
     (anything else was changed since, by a thaw or the user, and is theirs)."""
+    v = gov_state()
     skip = set(marker_units())
     n = 0
-    for rel, (orig, wrote) in gov_load_saved().items():
+    for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved", "max").items():
         if unit_of(rel) in skip or cg_int(rel, "memory.high") != wrote:
             continue
         if cg_write(rel, "memory.high", orig):
             n += 1
-    gov_write_state({"level": "calm", "enabled": True, "saved": {}, "limited": [], "reclaimed_mb": 0})
+    for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved_cpu", "100").items():
+        if cg_int(rel, "cpu.weight") != wrote:
+            continue
+        if cg_write(rel, "cpu.weight", orig):
+            n += 1
+    for rel, (orig, wrote) in _gov_load_saved_str(v, "saved_uclamp").items():
+        live = read_trim(CGROOT + rel + "/cpu.uclamp.max")
+        if not _uclamp_eq(live, wrote):
+            continue
+        if cg_write(rel, "cpu.uclamp.max", orig):
+            n += 1
+    for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved_low", "0").items():
+        if cg_int(rel, "memory.low") != wrote:
+            continue
+        if cg_write(rel, "memory.low", orig):
+            n += 1
+    gov_write_state({"level": "calm", "enabled": True, "saved": {}, "saved_cpu": {},
+                     "saved_uclamp": {}, "saved_low": {}, "limited": [], "napped": [],
+                     "filecache_guard": False, "fg_low_mb": 0, "reclaimed_mb": 0})
     return n
 
 
@@ -3715,20 +4008,31 @@ def governor_status():
         if isinstance(e, dict):
             lim.append({"unit": cap_str(str(e.get("unit", ""))), "name": cap_str(str(e.get("name", ""))),
                         "cur_mb": _i(e.get("cur_mb")), "high_mb": _i(e.get("high_mb"))})
+    nap = []
+    for e in (v.get("napped") if isinstance(v.get("napped"), list) else [])[:64]:
+        if isinstance(e, dict):
+            uc = e.get("uclamp")
+            nap.append({"unit": cap_str(str(e.get("unit", ""))), "name": cap_str(str(e.get("name", ""))),
+                        "weight": _i(e.get("weight")),
+                        "uclamp": uc if isinstance(uc, int) and not isinstance(uc, bool) else None})
     level = v.get("level") if v.get("level") in ("calm", "elevated", "critical") else "calm"
-    return {"level": level, "enabled": v.get("enabled") is not False, "limited": lim,
-            "reclaimed_mb": _i(v.get("reclaimed_mb"))}
+    return {"level": level, "enabled": v.get("enabled") is not False, "limited": lim, "napped": nap,
+            "filecache_guard": bool(v.get("filecache_guard", False)),
+            "fg_low_mb": _i(v.get("fg_low_mb")), "reclaimed_mb": _i(v.get("reclaimed_mb"))}
 
 
 class Governor:
     def __init__(self):
         n = governor_release()
         if n:
-            sys.stderr.write("governor: restored %d memory.high limit(s) left by a previous run\n" % n)
+            sys.stderr.write("governor: restored %d cgroup limit(s) left by a previous run\n" % n)
         self.profile = MemProfile.current()
         sys.stderr.write("governor: %s\n" % self.profile.summary())
         self.level = "calm"
         self.saved = {}
+        self.saved_cpu = {}
+        self.saved_uclamp = {}
+        self.saved_low = {}
         self.last_focus = {}        # leaf -> time it (or its app) last held the focus
         self.focus_comm = {}        # comm -> time it last held the focus
         self.idle_reclaimed = {}
@@ -3740,14 +4044,24 @@ class Governor:
     def persist(self):
         v = gov_state()
         v["saved"] = {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved.items()}
+        v["saved_cpu"] = {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_cpu.items()}
+        v["saved_uclamp"] = {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_uclamp.items()}
+        v["saved_low"] = {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_low.items()}
         gov_write_state(v)
 
-    def write_status(self, limited, enabled=True):
+    def write_status(self, limited, napped=None, filecache_guard=False, fg_low_mb=0, enabled=True):
         gov_write_state({
             "level": self.level, "enabled": enabled,
             "saved": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved.items()},
+            "saved_cpu": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_cpu.items()},
+            "saved_uclamp": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_uclamp.items()},
+            "saved_low": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_low.items()},
             "limited": [{"unit": cap_str(u), "name": cap_str(n), "cur_mb": c // MIB, "high_mb": h // MIB}
                         for u, n, c, h in limited],
+            "napped": [{"unit": cap_str(u), "name": cap_str(n), "weight": w, "uclamp": uc}
+                       for u, n, w, uc in (napped or [])[:64]],
+            "filecache_guard": bool(filecache_guard),
+            "fg_low_mb": fg_low_mb,
             "reclaimed_mb": self.reclaimed // MIB,
         })
         self.status_level = self.level
@@ -3782,12 +4096,17 @@ class Governor:
         m = self.mode()
         if m == "off":
             self.level = "calm"
-            if self.saved:
+            if self.saved or self.saved_cpu or self.saved_uclamp or self.saved_low:
                 governor_release()
                 self.saved.clear()
-            self.write_status([], False)
+                self.saved_cpu.clear()
+                self.saved_uclamp.clear()
+                self.saved_low.clear()
+            self.write_status([], [], False, 0, False)
             return
-        p = self.profile.tuned(m, vm_swappiness(), swap_free_mb())
+        swp = vm_swappiness()
+        free_swp = swap_free_mb()
+        p = self.profile.tuned(m, swp, free_swp)
         forced = os.environ.get("TM_GOV_LEVEL")
         lvl = (forced if forced in ("calm", "elevated", "critical")
                else gov_level(p, avail_pct, psi_some, self.level))
@@ -3796,20 +4115,127 @@ class Governor:
                              % (self.level, lvl, avail_pct, psi_some))
             self.level = lvl
         now = time.monotonic()
-        if lvl == "calm" and not self.saved:
+        fc_guard = lvl == "calm" and filecache_low(self.profile.total_mb, file_cache_mb(), m, swp, free_swp)
+        has_owned = bool(self.saved or self.saved_cpu or self.saved_uclamp or self.saved_low)
+        if lvl == "calm" and not fc_guard and not has_owned and m != "proactive":
             self.note_focus(now)
             if self.status_level != "calm":
                 self.write_status([])
             return
-        self.full_tick(lvl, now, p)
+        self.full_tick(lvl, now, p, m, fc_guard)
 
-    def full_tick(self, lvl, now, p=None):
+    def _apply_cpu_weight(self, rel, target):
+        live = cg_int(rel, "cpu.weight")
+        if live is None:
+            return None
+        rec = self.saved_cpu.get(rel)
+        ours = rec is not None and live == rec[1]
+        if not ours and self.saved_cpu.pop(rel, None) is not None:
+            self.persist()
+        if target is None:
+            if ours:
+                orig = self.saved_cpu.pop(rel)[0]
+                cg_write(rel, "cpu.weight", orig)
+                self.persist()
+            return None
+        if ours and live == target:
+            return target
+        if not ours and live != 100:
+            return None
+        orig = rec[0] if rec else str(live)
+        self.saved_cpu[rel] = (orig, target)
+        self.persist()
+        if cg_write(rel, "cpu.weight", str(target)):
+            return target
+        self.saved_cpu.pop(rel, None)
+        self.persist()
+        return None
+
+    def _apply_uclamp_max(self, rel, target):
+        live = read_trim(CGROOT + rel + "/cpu.uclamp.max")
+        if not live:
+            return None
+        rec = self.saved_uclamp.get(rel)
+        ours = rec is not None and _uclamp_eq(live, rec[1])
+        if not ours and self.saved_uclamp.pop(rel, None) is not None:
+            self.persist()
+        if target is None:
+            if ours:
+                orig = self.saved_uclamp.pop(rel)[0]
+                cg_write(rel, "cpu.uclamp.max", orig)
+                self.persist()
+            return None
+        want = "%d.00" % target
+        if ours and _uclamp_eq(live, want):
+            return target
+        if not ours and live != "max":
+            return None
+        orig = rec[0] if rec else live
+        self.saved_uclamp[rel] = (orig, want)
+        self.persist()
+        if cg_write(rel, "cpu.uclamp.max", want):
+            actual = read_trim(CGROOT + rel + "/cpu.uclamp.max")
+            if actual and _valid_uclamp_val(actual):
+                self.saved_uclamp[rel] = (orig, actual)
+                self.persist()
+            return target
+        self.saved_uclamp.pop(rel, None)
+        self.persist()
+        return None
+
+    def _apply_fg_memory_low(self, fg, lvl):
+        root = user_root()
+        app_slice = root + "/app.slice"
+        parent_low = cg_int(root, "memory.low") or 0
+        desired = None
+        if fg is not None:
+            val = fg_memory_low(parent_low, fg[1], lvl)
+            if val is not None:
+                desired = (fg[0], val)
+        keep_rel = desired[0] if desired else None
+        stale = [k for k in list(self.saved_low)
+                 if desired is None or (k != app_slice and k != keep_rel)]
+        for rel in stale:
+            orig, wrote = self.saved_low.pop(rel)
+            if cg_int(rel, "memory.low") == wrote:
+                cg_write(rel, "memory.low", orig)
+            self.persist()
+        if desired is None:
+            return 0
+        fg_rel, target = desired
+
+        def set_one(rel):
+            live = cg_int(rel, "memory.low")
+            if live is None:
+                return False
+            rec = self.saved_low.get(rel)
+            ours = rec is not None and live == rec[1]
+            if not ours and self.saved_low.pop(rel, None) is not None:
+                self.persist()
+            if ours and live == target:
+                return True
+            if not ours and live != 0:
+                return False
+            orig = rec[0] if rec else str(live)
+            self.saved_low[rel] = (orig, target)
+            self.persist()
+            if cg_write(rel, "memory.low", str(target)):
+                return True
+            self.saved_low.pop(rel, None)
+            self.persist()
+            return False
+
+        return (target // MIB) if (set_one(app_slice) and set_one(fg_rel)) else 0
+
+    def full_tick(self, lvl, now, p=None, mode="auto", fc_guard=False):
         p = p if p is not None else self.profile
         focus, fcomm = self.note_focus(now)
         desk = desktop(focus, fcomm, True)
+        ecore = ecore_uclamp_pct()
         ours_frozen = set(marker_units())
-        limited, cands, live = [], [], set()
-        budget = p.budget(lvl)
+        limited, napped, cands, live = [], [], [], set()
+        budget = BUDGET_CALM_FILECACHE if fc_guard else p.budget(lvl)
+        fg_leaf = None
         for rel in gov_leaves():
             pids = unit_procs(rel)
             if not pids:
@@ -3824,6 +4250,23 @@ class Governor:
             if cg_frozen(rel) or unit_of(rel) in ours_frozen:
                 continue
             cur = cg_int(rel, "memory.current") or 0
+            if cls == "foreground" and not desk["blind"] and "/app.slice/" in rel:
+                fg_leaf = (rel, cur)
+            since = max([self.last_focus.get(rel, self.started)]
+                        + [self.focus_comm[c] for c in comms if c in self.focus_comm])
+            idle = now - since
+            exempt_nap = any(c in EXCLUDE_COMMS for c in comms)
+
+            # App Nap / QoS (cpu.weight + hybrid E-core cpu.uclamp.max).
+            if desk["blind"]:
+                tw, tu = None, None
+            else:
+                tw, tu = gov_qos_policy(cls, lvl, app_focused, exempt_nap, int(idle), p, mode, ecore)
+            active_w = self._apply_cpu_weight(rel, tw)
+            active_u = self._apply_uclamp_max(rel, tu)
+            if active_w is not None and active_w < 100:
+                napped.append((unit_of(rel), gov_label(rel, pids), active_w, active_u))
+
             high = cg_int(rel, "memory.high")
             psi = cg_self_psi(rel)
             rec = self.saved.get(rel)
@@ -3832,11 +4275,11 @@ class Governor:
                 self.persist()
             if high is not None and not ours:
                 continue        # a limit someone else set is theirs
-            squeeze, rp = gov_policy(cls, lvl, app_focused, p)
+            if fc_guard:
+                squeeze, rp = False, calm_filecache_reclaim(cls, app_focused, p)
+            else:
+                squeeze, rp = gov_policy(cls, lvl, app_focused, p)
             if rp is not None and not desk["blind"]:
-                since = max([self.last_focus.get(rel, self.started)]
-                            + [self.focus_comm[c] for c in comms if c in self.focus_comm])
-                idle = now - since
                 if idle >= rp["min_idle_s"]:
                     cands.append((rel, cur, psi, idle, rp))
             squeeze = squeeze and not desk["blind"]
@@ -3865,9 +4308,14 @@ class Governor:
                 self.saved.pop(rel, None)
                 self.persist()
                 sys.stderr.write("governor: released %s (%s)\n" % (gov_label(rel, pids), unit_of(rel)))
-        for d in (self.saved, self.last_focus, self.idle_reclaimed, self.recent_peak):
+        fg_low_mb = self._apply_fg_memory_low(fg_leaf, lvl)
+        app_slice = user_root() + "/app.slice"
+        for d in (self.saved, self.saved_cpu, self.saved_uclamp, self.last_focus,
+                  self.idle_reclaimed, self.recent_peak):
             for k in [k for k in d if k not in live]:
                 del d[k]
+        for k in [k for k in self.saved_low if k != app_slice and k not in live]:
+            del self.saved_low[k]
         # Proactive reclaim: batch work and helpers first, then idle apps;
         # longest idle, then biggest.
         cands.sort(key=lambda c: (c[4]["prio"], -(int(c[3]) // 60), -c[1]))
@@ -3883,7 +4331,7 @@ class Governor:
             if rp["per_idle_cap"]:
                 self.idle_reclaimed[rel] = done + chunk
             budget -= chunk
-        self.write_status(limited)
+        self.write_status(limited, napped, fc_guard, fg_low_mb)
 
 
 def sweep_focus(fstate):
@@ -3974,10 +4422,18 @@ def cmd_governor_explain():
     m = "off" if pref_num("governor", 1.0) <= 0 else pref_str("governorProfile", "auto")
     if m not in ("auto", "proactive", "conservative", "off"):
         m = "auto"
-    p = MemProfile.current().tuned(m, vm_swappiness(), swap_free_mb())
+    swp = vm_swappiness()
+    free_swp = swap_free_mb()
+    p = MemProfile.current().tuned(m, swp, free_swp)
+    fc = file_cache_mb()
+    fc_low = filecache_low(p.total_mb, fc, m, swp, free_swp)
+    ecore = ecore_uclamp_pct()
+    parent_low = cg_int(user_root(), "memory.low") or 0
     print("mode: %s  %s" % (m, p.summary()))
-    print("reclaim swappiness: %s" % ("supported (or untested)" if swappiness_supported()
-                                      else "unsupported by this kernel"))
+    print("reclaim swappiness: %s  file_cache: %d MB (guard=%s)  e-core uclamp: %s  user memory.low: %d MB"
+          % ("supported (or untested)" if swappiness_supported() else "unsupported by this kernel",
+             fc, "active" if fc_low else "idle",
+             ("%d%%" % ecore) if ecore is not None else "homogeneous", parent_low // MIB))
     desk = desktop()
     print("windowed comms: %s  focused: %s %s%s" % (sorted(desk["windowed_comms"]), desk["focus"],
                                                     desk["fcomm"],
@@ -4004,8 +4460,12 @@ def cmd_governor_explain():
         if _worker_unit(unit_of(rel)):
             why.append("worker unit")
         high = read_trim(CGROOT + rel + "/memory.high") or ""
-        print("%6d MB  %-11s high=%-10s %s  [%s]" % (cur // MIB, cls.capitalize(), high, unit_of(rel),
-                                                     ", ".join(why)))
+        weight = cg_int(rel, "cpu.weight") or 100
+        uclamp = read_trim(CGROOT + rel + "/cpu.uclamp.max") or "max"
+        low = (cg_int(rel, "memory.low") or 0) // MIB
+        print("%6d MB  %-11s high=%-10s cpu=%-4d uclamp=%-6s low=%-4dM %s  [%s]"
+              % (cur // MIB, cls.capitalize(), high, weight, uclamp, low, unit_of(rel),
+                 ", ".join(why)))
 
 
 # ---------- watch: the pressure safety net ----------

@@ -327,6 +327,83 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(R(2048 * M, 0.0, 10 * M), 10 * M)
         self.assertEqual(R(2048 * M, 30.0, 1024 * M), 0)
 
+    def test_filecache_guard(self):
+        self.assertTrue(tm.filecache_low(16384, 2400, "auto", 1, 4096))
+        self.assertFalse(tm.filecache_low(16384, 4400, "auto", 1, 4096))
+        self.assertFalse(tm.filecache_low(16384, 2000, "auto", 100, 4096))
+        self.assertFalse(tm.filecache_low(16384, 1500, "conservative", 1, 4096))
+        self.assertFalse(tm.filecache_low(16384, 1500, "off", 1, 4096))
+        self.assertTrue(tm.filecache_low(16384, 3300, "proactive", 1, 4096))
+        self.assertFalse(tm.filecache_low(16384, 3300, "auto", 1, 4096))
+        self.assertFalse(tm.filecache_low(16384, 1500, "auto", 1, 512))
+        p = tm.MemProfile.for_total_mb(16 * 1024)
+        self.assertIsNone(tm.calm_filecache_reclaim("foreground", True, p))
+        self.assertIsNone(tm.calm_filecache_reclaim("protected", False, p))
+        self.assertIsNone(tm.calm_filecache_reclaim("helper", True, p))
+        b = tm.calm_filecache_reclaim("batch", False, p)
+        self.assertTrue(b["gentle"] and b["per_idle_cap"] and b["swappiness"] == tm.SWAPPINESS_ELEVATED)
+
+    def test_ecore_uclamp_and_qos_app_nap(self):
+        self.assertIsNone(tm.ecore_uclamp_from_caps([1024] * 24))
+        self.assertEqual(tm.ecore_uclamp_from_caps([480, 480, 480, 480, 1024, 1024, 1024, 1024]), 46)
+        self.assertEqual(tm.ecore_uclamp_from_caps([100, 1024]), 25)
+        self.assertEqual(tm.ecore_uclamp_from_caps([900, 1024]), 65)
+        self.assertIsNone(tm.ecore_uclamp_from_caps([]))
+
+        p = tm.MemProfile.for_total_mb(16 * 1024)
+        ecore = 46
+        self.assertEqual(tm.gov_qos_policy("foreground", "elevated", True, False, 0, p, "auto", ecore),
+                         (tm.CPU_WEIGHT_FOREGROUND, None))
+        self.assertEqual(tm.gov_qos_policy("foreground", "calm", True, False, 0, p, "auto", ecore),
+                         (None, None))
+        self.assertEqual(tm.gov_qos_policy("batch", "calm", False, False, 999, p, "auto", ecore),
+                         (None, None))
+        self.assertEqual(tm.gov_qos_policy("batch", "elevated", False, False, 0, p, "auto", ecore),
+                         (tm.CPU_WEIGHT_BATCH_ELEVATED, ecore))
+        self.assertEqual(tm.gov_qos_policy("batch", "critical", False, False, 0, p, "auto", ecore),
+                         (tm.CPU_WEIGHT_BATCH_CRITICAL, ecore))
+        self.assertEqual(tm.gov_qos_policy("interactive", "elevated", False, False, 30, p, "auto", ecore),
+                         (None, None))
+        self.assertEqual(tm.gov_qos_policy("interactive", "elevated", False, False, 60, p, "auto", ecore),
+                         (tm.CPU_WEIGHT_NAPPED, ecore))
+        self.assertEqual(tm.gov_qos_policy("interactive", "elevated", True, False, 600, p, "auto", ecore),
+                         (None, None))
+        self.assertEqual(tm.gov_qos_policy("interactive", "critical", False, True, 600, p, "proactive", ecore),
+                         (None, None))
+        self.assertEqual(tm.gov_qos_policy("interactive", "calm", False, False, 120, p, "proactive", ecore),
+                         (tm.CPU_WEIGHT_NAPPED, ecore))
+        self.assertEqual(tm.gov_qos_policy("interactive", "calm", False, False, 120, p, "auto", ecore),
+                         (None, None))
+        self.assertEqual(tm.gov_qos_policy("protected", "critical", False, False, 999, p, "proactive", ecore),
+                         (None, None))
+        self.assertEqual(tm.gov_qos_policy("batch", "critical", False, False, 999, p, "off", ecore),
+                         (None, None))
+
+    def test_fg_memory_low_and_uclamp_eq(self):
+        M, g = tm.MIB, 1024 * tm.MIB
+        self.assertIsNone(tm.fg_memory_low(768 * M, 2 * g, "calm"))
+        self.assertIsNone(tm.fg_memory_low(64 * M, 2 * g, "elevated"))
+        self.assertEqual(tm.fg_memory_low(768 * M, 2 * g, "elevated"), 256 * M)
+        self.assertEqual(tm.fg_memory_low(768 * M, 200 * M, "critical"), 100 * M)
+        self.assertTrue(tm._uclamp_eq("46.09", "46.00"))
+        self.assertFalse(tm._uclamp_eq("max", "46.00"))
+
+    def test_drm_fdinfo_and_effective_avail(self):
+        asahi = "pos:\t0\ndrm-driver:\tasahi\ndrm-client-id:\t42\ndrm-resident-memory:\t294912 KiB\ndrm-shared-memory:\t8192 KiB\n"
+        self.assertEqual(tm.parse_drm_fdinfo(asahi), ("asahi:42", 294912))
+        amd = "drm-driver:\tamdgpu\ndrm-client-id:\t7\ndrm-resident-vram:\t128 MiB\ndrm-resident-gtt:\t64 MiB\n"
+        self.assertEqual(tm.parse_drm_fdinfo(amd), ("amdgpu:7", (128 + 64) * 1024))
+        by = "drm-driver:\txe\ndrm-client-id:\t3\ndrm-resident-system:\t4194304 B\n"
+        self.assertEqual(tm.parse_drm_fdinfo(by), ("xe:3", 4096))
+        self.assertIsNone(tm.parse_drm_fdinfo("pos:\t0\nflags:\t02000002\n"))
+        self.assertIsNone(tm.parse_drm_fdinfo("drm-driver:\tasahi\ndrm-resident-memory:\t1024 KiB\n"))
+
+        self.assertAlmostEqual(tm.effective_avail_pct(16000, 4000, 7500, False, 0.0), 25.0, places=2)
+        eff = tm.effective_avail_pct(16000, 4000, 7500, True, 0.0)
+        self.assertTrue(45.0 < eff < 55.0)
+        self.assertAlmostEqual(tm.effective_avail_pct(16000, 4000, 7500, True, 12.0), 25.0, places=2)
+        self.assertEqual(tm.effective_avail_pct(0, 0, 0, True, 0.0), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -253,6 +253,24 @@ limit loosened, never squeezed into a livelock. Every limit is restored when
 pressure clears, when the engine stops, and at the next start if it was
 killed. The card lists what is being held back.
 
+Additional macOS-inspired rootless protections built into the governor:
+
+- **File-cache / `.text` floor guard:** when `vm.swappiness <= 10` erodes clean
+  file cache below 18% of RAM (22% in `proactive`) while ≥1 GB of zram/swap is
+  free, cold anonymous pages of idle background scopes are gently compressed
+  even in `calm` state so executable binaries do not thrash from disk.
+- **App Nap QoS (`cpu.weight` + hybrid E-core `cpu.uclamp.max`):** under
+  pressure, the focused app gets a `cpu.weight` boost (`300`), while batch
+  builds and long-idle unfocused apps (never terminals or audio) yield CPU
+  (`cpu.weight` `10`–`25`) and confine to Efficiency cores on Apple Silicon
+  and Intel P+E hybrid CPUs, waking immediately on focus.
+- **Foreground `memory.low`:** when `user@UID.service` carries a delegated
+  `memory.low` budget, up to one-third protects the focused app in `app.slice`
+  during pressure while leaving ≥75% for `session.slice` (Hyprland/Quickshell).
+- **Unified GPU memory (`DRM/GEM`):** reads `/proc/<pid>/fdinfo/*` for
+  `/dev/dri/*` descriptors (`drm-resident-*`, deduplicated by client ID) so
+  app memory totals reflect real unified GPU + RAM footprint.
+
 ## When the shell itself is stuck
 
 The reset button (`task-manager-launch.sh shell-reset`) is the normal

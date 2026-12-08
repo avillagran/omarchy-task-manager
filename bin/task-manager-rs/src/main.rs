@@ -53,6 +53,7 @@ const MAX_CLIENTS: usize = 1024;
 const CAP_DEFAULT: u64 = 1024 * 1024;
 const CAP_STATUS: u64 = 64 * 1024;
 const CAP_CMDLINE: u64 = 256 * 1024;
+const CAP_FDINFO: u64 = 4 * 1024;
 
 /// Never touch the compositor, shell, audio stack, or terminals (a frozen
 /// terminal would freeze the shell/agent running inside it).
@@ -456,6 +457,79 @@ pub fn is_shell_process(pid: u64) -> bool {
         .ok()
         .map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_string())
         .is_some_and(|p| is_shell_name(p.rsplit('/').next().unwrap_or("")))
+}
+
+/// Parse a single `/proc/PID/fdinfo/FD` text for DRM/GEM unified GPU memory
+/// usage (`Documentation/gpu/drm-usage-stats.rst`). Returns `(client_key, resident_kb)`
+/// deduplicated by driver + client id. Handles B, KiB, MiB, GiB units.
+fn parse_drm_fdinfo(text: &str) -> Option<(String, u64)> {
+    let mut driver = "";
+    let mut client_id = "";
+    let mut resident_kb: u64 = 0;
+    let mut found_mem = false;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("drm-driver:") {
+            driver = v.trim();
+        } else if let Some(v) = line.strip_prefix("drm-client-id:") {
+            client_id = v.trim();
+        } else if line.starts_with("drm-resident-") {
+            if let Some((_, rest)) = line.split_once(':') {
+                let mut parts = rest.split_whitespace();
+                let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let kb = match parts.next() {
+                    Some("KiB") | Some("kB") => val,
+                    Some("MiB") | Some("MB") => val.saturating_mul(1024),
+                    Some("GiB") | Some("GB") => val.saturating_mul(1024 * 1024),
+                    _ => val / 1024,
+                };
+                resident_kb = resident_kb.saturating_add(kb);
+                found_mem = true;
+            }
+        }
+    }
+    if !found_mem || client_id.is_empty() {
+        return None;
+    }
+    Some((format!("{driver}:{client_id}"), resident_kb))
+}
+
+/// Resident DRM/GEM unified GPU memory in KiB across an app's process family.
+/// Pre-filters via `/proc/PID/fd/*` symlinks so non-DRM FDs are never opened;
+/// deduplicates shared DRM clients by `(driver, client-id)`.
+fn drm_family_kb(pids: &[u64]) -> u64 {
+    let mut by_client: BTreeMap<String, u64> = BTreeMap::new();
+    for &pid in pids.iter().take(64) {
+        let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for entry in rd.flatten().take(256) {
+            let name = entry.file_name();
+            let Some(fd_name) = name.to_str() else {
+                continue;
+            };
+            if !fd_name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            if !target.to_string_lossy().starts_with("/dev/dri/") {
+                continue;
+            }
+            let Some(info) = read_capped(&format!("/proc/{pid}/fdinfo/{fd_name}"), CAP_FDINFO) else {
+                continue;
+            };
+            if let Some((key, kb)) = parse_drm_fdinfo(&info) {
+                let e = by_client.entry(key).or_insert(0);
+                if kb > *e {
+                    *e = kb;
+                }
+            }
+        }
+    }
+    by_client.values().copied().fold(0u64, u64::saturating_add)
 }
 
 fn rss_kb(pid: u64) -> u64 {
@@ -1559,6 +1633,44 @@ fn freeze_critical(pct: f64, crit: f64, psi_full: f64, crit_psi: f64) -> bool {
     pct < crit || (pct < crit * 1.5 && psi_full >= crit_psi)
 }
 
+/// Clean file + executable (.text) page cache in MiB (`Active(file)` + `Inactive(file)`).
+fn file_cache_mb() -> u64 {
+    let mut active_kb = 0u64;
+    let mut inactive_kb = 0u64;
+    if let Some(mi) = read_trim("/proc/meminfo") {
+        for line in mi.lines() {
+            let kb = |r: &str| -> u64 {
+                r.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0)
+            };
+            if let Some(r) = line.strip_prefix("Active(file):") {
+                active_kb = kb(r);
+            } else if let Some(r) = line.strip_prefix("Inactive(file):") {
+                inactive_kb = kb(r);
+            }
+        }
+    }
+    active_kb.saturating_add(inactive_kb) / 1024
+}
+
+/// macOS `kern.memorystatus_level`-style effective availability percentage:
+/// combines Linux `MemAvailable` with compressible zram swap headroom when
+/// memory stalls are low. Purely informational (watchdog/governor safety
+/// thresholds still act on strict `avail_pct`).
+fn effective_avail_pct(total_mb: u64, avail_mb: u64, swap_free_mb: u64, zram_backed: bool, psi_some: f64) -> f64 {
+    if total_mb == 0 {
+        return 0.0;
+    }
+    let base = (avail_mb as f64 / total_mb as f64) * 100.0;
+    let credit_mb = if zram_backed && swap_free_mb > 0 && psi_some < 10.0 {
+        let cap = (swap_free_mb / 2).min(total_mb / 4) as f64;
+        cap * (1.0 - (psi_some.max(0.0) / 10.0))
+    } else {
+        0.0
+    };
+    let eff = ((avail_mb as f64 + credit_mb) / total_mb as f64) * 100.0;
+    eff.max(base).min(99.0)
+}
+
 /// (mem_total_mb, mem_avail_mb, psi_some_avg10, psi_full_avg10, swap_total_mb, swap_used_mb)
 fn mem_info() -> (u64, u64, f64, f64, u64, u64) {
     let mut total = 0;
@@ -1932,6 +2044,7 @@ fn cmd_state(brief: bool) {
         let family = comm_family(*pid);
         let scopes = family_scopes(&family);
         let rss_total_kb: u64 = family.iter().map(|p| rss_kb(*p)).sum();
+        let gpu_mb = if brief { 0 } else { drm_family_kb(&family) / 1024 };
         let (mechanism, unit, frozen) = if !scopes.is_empty() {
             // Frozen = kernel says so OR we marked the unit (covers the
             // async freeze transition, when RSS may already be squeezed
@@ -1954,17 +2067,18 @@ fn cmd_state(brief: bool) {
             wins,
             mechanism,
             rss_total_kb / 1024,
+            gpu_mb,
             frozen,
             unit,
             family.len(),
         ));
     }
-    apps.sort_by(|a, b| b.3.cmp(&a.3));
+    apps.sort_by(|a, b| (b.3 + b.4).cmp(&(a.3 + a.4)));
     apps.truncate(MAX_APPS);
 
     let mut out = String::from("\"apps\":[");
     let mut first = true;
-    for (pid, wins, mechanism, rss_mb, frozen, unit, nprocs) in &apps {
+    for (pid, wins, mechanism, rss_mb, gpu_mb, frozen, unit, nprocs) in &apps {
         if !first {
             out.push(',');
         }
@@ -1972,7 +2086,7 @@ fn cmd_state(brief: bool) {
         let wins_json: Vec<String> = wins.iter().take(64).map(win_json).collect();
         let c = comm(*pid);
         out.push_str(&format!(
-            "{{\"pid\":{pid},\"start\":{},\"name\":\"{}\",\"title\":\"{}\",\"class\":\"{}\",\"rss_mb\":{rss_mb},\"unit\":\"{}\",\"mechanism\":\"{mechanism}\",\"frozen\":{frozen},\"windows\":{},\"procs\":{nprocs},\"wins\":[{}]}}",
+            "{{\"pid\":{pid},\"start\":{},\"name\":\"{}\",\"title\":\"{}\",\"class\":\"{}\",\"rss_mb\":{rss_mb},\"gpu_mb\":{gpu_mb},\"unit\":\"{}\",\"mechanism\":\"{mechanism}\",\"frozen\":{frozen},\"windows\":{},\"procs\":{nprocs},\"wins\":[{}]}}",
             start_time(*pid).unwrap_or(0),
             json_escape(&c),
             json_escape(&wins[0].title),
@@ -2057,8 +2171,10 @@ fn cmd_state(brief: bool) {
         .collect();
 
     let (total, avail, psi, psi_full, swap_total, swap_used) = mem_info();
+    let file_cache = file_cache_mb();
     let (zswap_avail, zswap_on, zram_backed) = zswap_status();
     let (avail_pct, critical) = pressure(total, avail, psi, psi_full);
+    let eff_avail_pct = effective_avail_pct(total, avail, swap_total.saturating_sub(swap_used), zram_backed, psi);
     let now_json = match now_from_history() {
         Some((c, m)) => format!("{{\"cpu\":{c:.1},\"mem\":{m:.1}}}"),
         None => "null".to_string(),
@@ -2127,7 +2243,7 @@ fn cmd_state(brief: bool) {
     let swappiness = vm_swappiness();
     let default_max_ram = governor::MemProfile::for_total_mb(total).default_max_ram_pct;
     println!(
-        "{{\"engine\":\"rust\",\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json}}}",
+        "{{\"engine\":\"rust\",\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"effective_avail_pct\":{eff_avail_pct:.1},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json}}}",
         mons_json.join(",")
     );
 }
@@ -5041,5 +5157,32 @@ mod tests {
         // Close to it with a severe stall: yes; with a mild one: no.
         assert!(freeze_critical(8.0, 6.0, 35.0, 30.0));
         assert!(!freeze_critical(8.0, 6.0, 15.0, 30.0));
+    }
+
+    #[test]
+    fn drm_fdinfo_parses_unified_gpu_memory_and_units() {
+        let asahi = "pos:\t0\ndrm-driver:\tasahi\ndrm-client-id:\t42\ndrm-resident-memory:\t294912 KiB\ndrm-shared-memory:\t8192 KiB\n";
+        assert_eq!(super::parse_drm_fdinfo(asahi), Some(("asahi:42".to_string(), 294912)));
+
+        let amd = "drm-driver:\tamdgpu\ndrm-client-id:\t7\ndrm-resident-vram:\t128 MiB\ndrm-resident-gtt:\t64 MiB\n";
+        assert_eq!(super::parse_drm_fdinfo(amd), Some(("amdgpu:7".to_string(), (128 + 64) * 1024)));
+
+        let bytes = "drm-driver:\txe\ndrm-client-id:\t3\ndrm-resident-system:\t4194304 B\n";
+        assert_eq!(super::parse_drm_fdinfo(bytes), Some(("xe:3".to_string(), 4096)));
+
+        assert_eq!(super::parse_drm_fdinfo("pos:\t0\nflags:\t02000002\n"), None);
+        assert_eq!(super::parse_drm_fdinfo("drm-driver:\tasahi\ndrm-resident-memory:\t1024 KiB\n"), None);
+    }
+
+    #[test]
+    fn effective_avail_includes_zram_headroom_only_when_healthy() {
+        // Without zram: equals base avail_pct.
+        assert!((super::effective_avail_pct(16000, 4000, 7500, false, 0.0) - 25.0).abs() < 0.01);
+        // With 7.5 GB free zram and 0 PSI: adds compressible headroom (min(3750, 4000) = 3750 -> 48.4%).
+        let eff = super::effective_avail_pct(16000, 4000, 7500, true, 0.0);
+        assert!(eff > 45.0 && eff < 55.0, "eff={eff}");
+        // Under heavy PSI (>= 10): zram credit vanishes back to strict avail_pct.
+        assert!((super::effective_avail_pct(16000, 4000, 7500, true, 12.0) - 25.0).abs() < 0.01);
+        assert_eq!(super::effective_avail_pct(0, 0, 0, true, 0.0), 0.0);
     }
 }

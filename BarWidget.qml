@@ -42,7 +42,7 @@ BarWidget {
       for (i = 0; i < appsModel.count; i++) if (appsModel.get(i).pid === a.pid) { idx = i; break }
       var roles = {
         "pid": a.pid, "name": a.name, "title": a.title || "",
-        "rss_mb": a.rss_mb, "frozen": !!a.frozen, "procs": a.procs || 1,
+        "rss_mb": a.rss_mb, "gpu_mb": a.gpu_mb || 0, "frozen": !!a.frozen, "procs": a.procs || 1,
         "windows": a.windows || 0, "unit": a.unit || ""
       }
       if (idx === -1) appsModel.append(roles)
@@ -712,7 +712,7 @@ BarWidget {
     return arr.slice().sort(function(a, b) {
       var d = sb === "name" ? a.name.localeCompare(b.name)
             : sb === "cpu" ? cpuVal(b.hkey || b.unit, b.pid) - cpuVal(a.hkey || a.unit, a.pid)
-            : (b.rss_mb + (b.swap_mb || 0)) - (a.rss_mb + (a.swap_mb || 0))
+            : (b.rss_mb + (b.gpu_mb || 0) + (b.swap_mb || 0)) - (a.rss_mb + (a.gpu_mb || 0) + (a.swap_mb || 0))
       return d * flip
     })
   }
@@ -731,7 +731,7 @@ BarWidget {
       return false
     if (root.quickFilter === "paused") return !!r.frozen
     if (root.quickFilter === "cpu") return cpuVal(r.hkey || r.unit, r.pid) >= 5
-    if (root.quickFilter === "ram") return (r.rss_mb || 0) >= 500
+    if (root.quickFilter === "ram") return ((r.rss_mb || 0) + (r.gpu_mb || 0)) >= 500
     return true
   }
   property var allApps: []
@@ -2661,6 +2661,7 @@ BarWidget {
                           text: (app.title || "")
                                 + (app.windows > 1 ? "  ·  " + app.windows + " " + root.tr("windows") : "")
                                 + (app.procs > 1 ? "  ·  " + app.procs + " " + root.tr("procs") : "")
+                                + ((app.gpu_mb || 0) >= 16 ? "  ·  GPU " + root.fmtMem(app.gpu_mb) : "")
                           color: Qt.darker(Color.popups.text, 1.4)
                           font.family: Style.font.family
                           font.pixelSize: Style.font.caption
@@ -2701,8 +2702,9 @@ BarWidget {
                     }
                     ValueCell {
                       cellWidth: root.ramColW
-                      text: root.fmtMem(app.rss_mb || 0)
-                      color: app.frozen ? Qt.darker(Color.popups.text, 1.6) : root.memColor(app.rss_mb || 0)
+                      property int totalMb: (app.rss_mb || 0) + (app.gpu_mb || 0)
+                      text: root.fmtMem(totalMb)
+                      color: app.frozen ? Qt.darker(Color.popups.text, 1.6) : root.memColor(totalMb)
                       font.pixelSize: Style.font.body
                       font.bold: true
                     }
