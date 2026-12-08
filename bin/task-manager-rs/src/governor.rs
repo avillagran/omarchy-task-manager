@@ -1060,6 +1060,7 @@ pub fn release_all() -> usize {
         "napped": Vec::<Value>::new(),
         "filecache_guard": false,
         "fg_low_mb": 0,
+        "fg_unit": "",
         "reclaimed_mb": 0
     }));
     n
@@ -1155,7 +1156,7 @@ impl Governor {
                 self.saved_low.clear();
                 eprintln!("governor: disabled by pref, limits released");
             }
-            self.write_status(&[], &[], false, 0, false);
+            self.write_status(&[], &[], false, 0, "", false);
             return;
         }
         let swp = u32::try_from(vm_swappiness()).ok();
@@ -1322,6 +1323,11 @@ impl Governor {
         // Dynamic foreground memory.low protection (budget-aware; leaves
         // >= 75% of user@UID.service/memory.low to session.slice).
         let fg_low_mb = self.apply_fg_memory_low(fg_leaf.as_ref().map(|(r, c)| (r.as_str(), *c)), lvl);
+        let fg_unit = if fg_low_mb > 0 {
+            fg_leaf.as_ref().map(|(r, _)| unit_of(r)).unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         // Leaves that vanished (scope ended) take their limit with them.
         self.saved.retain(|k, _| live.contains(k));
@@ -1358,7 +1364,7 @@ impl Governor {
             }
             budget = budget.saturating_sub(chunk);
         }
-        self.write_status(&limited, &napped, fc_guard, fg_low_mb, true);
+        self.write_status(&limited, &napped, fc_guard, fg_low_mb, &fg_unit, true);
     }
 
     fn apply_cpu_weight(&mut self, rel: &str, target: Option<u64>) -> Option<u64> {
@@ -1542,6 +1548,7 @@ impl Governor {
         napped: &[(String, String, u64, Option<u32>)],
         filecache_guard: bool,
         fg_low_mb: u64,
+        fg_unit: &str,
         enabled: bool,
     ) {
         let saved = saved_json(&self.saved);
@@ -1574,6 +1581,7 @@ impl Governor {
             "napped": nap,
             "filecache_guard": filecache_guard,
             "fg_low_mb": fg_low_mb,
+            "fg_unit": crate::cap_str(fg_unit),
             "reclaimed_mb": self.reclaimed_total / MIB,
         });
         write_state(&v);
@@ -1827,6 +1835,7 @@ pub fn status_json() -> String {
         "napped": nap,
         "filecache_guard": v["filecache_guard"].as_bool().unwrap_or(false),
         "fg_low_mb": v["fg_low_mb"].as_u64().unwrap_or(0),
+        "fg_unit": crate::cap_str(v["fg_unit"].as_str().unwrap_or("")),
         "reclaimed_mb": v["reclaimed_mb"].as_u64().unwrap_or(0)
     })
     .to_string()

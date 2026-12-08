@@ -3994,7 +3994,7 @@ def governor_release():
             n += 1
     gov_write_state({"level": "calm", "enabled": True, "saved": {}, "saved_cpu": {},
                      "saved_uclamp": {}, "saved_low": {}, "limited": [], "napped": [],
-                     "filecache_guard": False, "fg_low_mb": 0, "reclaimed_mb": 0})
+                     "filecache_guard": False, "fg_low_mb": 0, "fg_unit": "", "reclaimed_mb": 0})
     return n
 
 
@@ -4018,7 +4018,9 @@ def governor_status():
     level = v.get("level") if v.get("level") in ("calm", "elevated", "critical") else "calm"
     return {"level": level, "enabled": v.get("enabled") is not False, "limited": lim, "napped": nap,
             "filecache_guard": bool(v.get("filecache_guard", False)),
-            "fg_low_mb": _i(v.get("fg_low_mb")), "reclaimed_mb": _i(v.get("reclaimed_mb"))}
+            "fg_low_mb": _i(v.get("fg_low_mb")),
+            "fg_unit": cap_str(str(v.get("fg_unit", ""))) if isinstance(v.get("fg_unit"), str) else "",
+            "reclaimed_mb": _i(v.get("reclaimed_mb"))}
 
 
 class Governor:
@@ -4049,7 +4051,7 @@ class Governor:
         v["saved_low"] = {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_low.items()}
         gov_write_state(v)
 
-    def write_status(self, limited, napped=None, filecache_guard=False, fg_low_mb=0, enabled=True):
+    def write_status(self, limited, napped=None, filecache_guard=False, fg_low_mb=0, fg_unit="", enabled=True):
         gov_write_state({
             "level": self.level, "enabled": enabled,
             "saved": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved.items()},
@@ -4062,6 +4064,7 @@ class Governor:
                        for u, n, w, uc in (napped or [])[:64]],
             "filecache_guard": bool(filecache_guard),
             "fg_low_mb": fg_low_mb,
+            "fg_unit": cap_str(fg_unit),
             "reclaimed_mb": self.reclaimed // MIB,
         })
         self.status_level = self.level
@@ -4102,7 +4105,7 @@ class Governor:
                 self.saved_cpu.clear()
                 self.saved_uclamp.clear()
                 self.saved_low.clear()
-            self.write_status([], [], False, 0, False)
+            self.write_status([], [], False, 0, "", False)
             return
         swp = vm_swappiness()
         free_swp = swap_free_mb()
@@ -4309,6 +4312,7 @@ class Governor:
                 self.persist()
                 sys.stderr.write("governor: released %s (%s)\n" % (gov_label(rel, pids), unit_of(rel)))
         fg_low_mb = self._apply_fg_memory_low(fg_leaf, lvl)
+        fg_unit = unit_of(fg_leaf[0]) if (fg_low_mb > 0 and fg_leaf is not None) else ""
         app_slice = user_root() + "/app.slice"
         for d in (self.saved, self.saved_cpu, self.saved_uclamp, self.last_focus,
                   self.idle_reclaimed, self.recent_peak):
@@ -4331,7 +4335,7 @@ class Governor:
             if rp["per_idle_cap"]:
                 self.idle_reclaimed[rel] = done + chunk
             budget -= chunk
-        self.write_status(limited, napped, fc_guard, fg_low_mb)
+        self.write_status(limited, napped, fc_guard, fg_low_mb, fg_unit)
 
 
 def sweep_focus(fstate):

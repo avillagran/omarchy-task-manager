@@ -79,6 +79,9 @@ BarWidget {
   property int frozenCount: 0
   property int memAvailMb: 0
   property int memTotalMb: 0
+  property int memFileCacheMb: 0
+  property real memEffectiveAvailPct: 0.0
+  property int memSwappiness: -1
   property real psiSome10: 0.0
   property int swapUsedMb: 0
   property bool zswapAvailable: true
@@ -87,6 +90,47 @@ BarWidget {
   property var background: []
   property bool pressureCritical: false
   property string governorLevel: "calm"
+  property bool govEnabled: true
+  property bool govFilecacheGuard: false
+  property int govFgLowMb: 0
+  property string govFgUnit: ""
+  property int govReclaimedMb: 0
+  property var govLimited: []
+  property var govNapped: []
+  property var govLimitedByUnit: ({})
+  property var govNappedByUnit: ({})
+  property bool govHasEcoreNap: false
+
+  readonly property color govTint: (!root.govEnabled || root.governorProfile === "off")
+                                   ? Qt.darker(Color.popups.text, 1.4)
+                                   : (root.governorLevel === "critical" ? "#f7768e"
+                                      : (root.governorLevel === "elevated" ? "#e0af68" : "#9ece6a"))
+
+  function govActivityLine() {
+    var parts = []
+    if (root.govLimited.length > 0) {
+      var limNames = []
+      for (var i = 0; i < Math.min(root.govLimited.length, 3); i++) {
+        var e = root.govLimited[i]
+        limNames.push((e.name || e.unit) + " ≤" + root.fmtMem(e.high_mb || 0))
+      }
+      if (root.govLimited.length > 3) limNames.push("+" + (root.govLimited.length - 3))
+      parts.push(root.tr("govLimiting") + ": " + limNames.join(", "))
+    }
+    if (root.govNapped.length > 0) {
+      var napNames = []
+      for (var j = 0; j < Math.min(root.govNapped.length, 3); j++) {
+        var n = root.govNapped[j]
+        napNames.push(n.name || n.unit)
+      }
+      if (root.govNapped.length > 3) napNames.push("+" + (root.govNapped.length - 3))
+      parts.push(root.tr("govNapping") + ": " + napNames.join(", "))
+    }
+    if (root.govFilecacheGuard) {
+      parts.push(root.tr("govCacheGuardDesc"))
+    }
+    return parts.join("  ·  ")
+  }
   property var openMonitors: []
   property bool monitorsDrawerOpen: false
   readonly property bool monitorsOpen: root.openMonitors.length > 0
@@ -914,6 +958,9 @@ BarWidget {
       if (data.mem) {
         root.memAvailMb = data.mem.avail_mb || 0
         root.memTotalMb = data.mem.total_mb || 0
+        root.memFileCacheMb = data.mem.file_cache_mb || 0
+        root.memEffectiveAvailPct = data.mem.effective_avail_pct || 0.0
+        root.memSwappiness = (typeof data.mem.swappiness === "number") ? data.mem.swappiness : -1
         root.psiSome10 = data.mem.psi_some10 || 0.0
         root.swapUsedMb = data.mem.swap_used_mb || 0
       }
@@ -927,7 +974,30 @@ BarWidget {
         var dmr = data.pressure.default_max_ram
         if (Number.isInteger(dmr) && dmr >= 50 && dmr <= 99) root.defaultMaxRam = dmr
       }
-      root.governorLevel = (data.governor && typeof data.governor.level === "string") ? data.governor.level : "calm"
+      var g = data.governor || {}
+      root.governorLevel = (typeof g.level === "string") ? g.level : "calm"
+      root.govEnabled = g.enabled !== false
+      root.govFilecacheGuard = !!g.filecache_guard
+      root.govFgLowMb = g.fg_low_mb || 0
+      root.govFgUnit = (typeof g.fg_unit === "string") ? g.fg_unit : ""
+      root.govReclaimedMb = g.reclaimed_mb || 0
+      var limArr = Array.isArray(g.limited) ? g.limited : []
+      var napArr = Array.isArray(g.napped) ? g.napped : []
+      root.govLimited = limArr
+      root.govNapped = napArr
+      var limMap = {}, napMap = {}, hasEc = false
+      for (var li = 0; li < limArr.length; li++) {
+        if (limArr[li] && limArr[li].unit) limMap[limArr[li].unit] = limArr[li]
+      }
+      for (var ni = 0; ni < napArr.length; ni++) {
+        if (napArr[ni] && napArr[ni].unit) {
+          napMap[napArr[ni].unit] = napArr[ni]
+          if (napArr[ni].uclamp !== null && napArr[ni].uclamp !== undefined) hasEc = true
+        }
+      }
+      root.govLimitedByUnit = limMap
+      root.govNappedByUnit = napMap
+      root.govHasEcoreNap = hasEc
       root.suggestions = data.suggestions || []
       root.prefs = data.prefs || {}
       root.memUsedPct = root.memTotalMb > 0 ? Math.round((root.memTotalMb - root.memAvailMb) * 100 / root.memTotalMb) : 0
@@ -1986,6 +2056,86 @@ BarWidget {
               Behavior on width { NumberAnimation { duration: 250 } }
             }
           }
+
+          // Live Governor HUD: shows what the engine is protecting and
+          // actively throttling right now (file-cache guard, focus memory.low,
+          // App Nap / E-cores, memory.high limits, zram reclaimed).
+          Rectangle {
+            id: govHud
+            visible: !root.prefsOpen && root.memTotalMb > 0
+            Layout.fillWidth: true
+            Layout.topMargin: Style.space(2)
+            readonly property bool acting: root.govLimited.length > 0 || root.govNapped.length > 0
+                                           || root.govFilecacheGuard || root.govFgLowMb > 0
+                                           || root.governorLevel !== "calm"
+            height: govHudCol.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius - 2
+            color: acting
+                   ? Qt.rgba(root.govTint.r, root.govTint.g, root.govTint.b, 0.08)
+                   : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.03)
+            border.color: acting
+                          ? Qt.rgba(root.govTint.r, root.govTint.g, root.govTint.b, 0.28)
+                          : "transparent"
+            border.width: acting ? 1 : 0
+
+            Column {
+              id: govHudCol
+              width: parent.width - Style.space(12)
+              anchors.centerIn: parent
+              spacing: Style.space(4)
+
+              Flow {
+                width: parent.width
+                spacing: Style.space(5)
+
+                Pill {
+                  tint: root.govTint
+                  label: (!root.govEnabled || root.governorProfile === "off")
+                         ? root.tr("govLevel_off")
+                         : root.tr("govLevel_" + root.governorLevel) + " · " + root.tr("gov_" + root.governorProfile)
+                }
+                Pill {
+                  visible: root.memFileCacheMb > 0 || root.govFilecacheGuard
+                  tint: root.govFilecacheGuard ? "#e0af68" : "#7dcfff"
+                  label: root.govFilecacheGuard
+                         ? root.tr("govCacheGuard") + " (" + root.fmtMem(root.memFileCacheMb) + ")"
+                         : root.tr("govCache") + " " + root.fmtMem(root.memFileCacheMb)
+                }
+                Pill {
+                  visible: root.zramBacked && root.memEffectiveAvailPct > (100 - root.memUsedPct + 3)
+                  tint: "#9ece6a"
+                  label: root.tr("govEffFree").arg(Math.round(root.memEffectiveAvailPct))
+                }
+                Pill {
+                  visible: root.govFgLowMb > 0
+                  tint: "#7aa2f7"
+                  label: root.tr("govFocusLow").arg(root.fmtMem(root.govFgLowMb))
+                }
+                Pill {
+                  visible: root.govNapped.length > 0
+                  tint: "#bb9af7"
+                  label: (root.govHasEcoreNap ? root.tr("govNapCountEcore") : root.tr("govNapCount")).arg(root.govNapped.length)
+                }
+                Pill {
+                  visible: root.govReclaimedMb > 0
+                  tint: "#9ece6a"
+                  label: root.tr("govReclaimed").arg(root.fmtMem(root.govReclaimedMb))
+                }
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                readonly property string line: root.govActivityLine()
+                visible: line !== ""
+                text: line
+                color: Qt.darker(Color.popups.text, 1.15)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption - 1
+                wrapMode: Text.WordWrap
+              }
+            }
+          }
         }
 
         Rectangle {
@@ -2431,7 +2581,7 @@ BarWidget {
         // One compact line each, so they never push the list off the card.
         // "Memory pressure is high" is left out: the RAM bar already says it.
         Repeater {
-          model: root.prefsOpen ? [] : root.suggestions.filter(function(sg) { return sg.kind !== "pressure" }).slice(0, 4)
+          model: root.prefsOpen ? [] : root.suggestions.filter(function(sg) { return sg.kind !== "pressure" && sg.kind !== "governor" }).slice(0, 4)
           Rectangle {
             required property var modelData
             Layout.fillWidth: true
@@ -2637,10 +2787,13 @@ BarWidget {
 
                         RowLayout {
                           width: parent.width
-                          spacing: Style.space(6)
+                          spacing: Style.space(5)
+                          readonly property var limInfo: app.unit ? root.govLimitedByUnit[app.unit] : null
+                          readonly property var napInfo: app.unit ? root.govNappedByUnit[app.unit] : null
+                          readonly property bool fgProt: !!app.unit && app.unit === root.govFgUnit && root.govFgLowMb > 0
                           Text {
                             textFormat: Text.PlainText
-                            Layout.maximumWidth: nameCol.width - (pausedPill.visible ? pausedPill.width + Style.space(6) : 0)
+                            Layout.fillWidth: true
                             text: app.name || ""
                             color: app.frozen ? Qt.darker(Color.popups.text, 1.6) : Color.popups.text
                             font.family: Style.font.family
@@ -2653,7 +2806,27 @@ BarWidget {
                             visible: !!app.frozen
                             label: root.tr("pausedTag")
                           }
-                          Item { Layout.fillWidth: true; height: 1 }
+                          Pill {
+                            visible: !app.frozen && parent.fgProt
+                            tint: "#7aa2f7"
+                            label: root.tr("tagProtected")
+                          }
+                          Pill {
+                            visible: !app.frozen && !!parent.limInfo
+                            tint: "#e0af68"
+                            label: parent.limInfo ? ("≤" + root.fmtMem(parent.limInfo.high_mb || 0)) : ""
+                          }
+                          Pill {
+                            visible: !app.frozen && !!parent.napInfo
+                            tint: "#bb9af7"
+                            label: (parent.napInfo && parent.napInfo.uclamp !== null && parent.napInfo.uclamp !== undefined)
+                                   ? root.tr("tagEcore") : root.tr("tagNap")
+                          }
+                          Pill {
+                            visible: (app.gpu_mb || 0) >= 16
+                            tint: "#7dcfff"
+                            label: "GPU " + root.fmtMem(app.gpu_mb || 0)
+                          }
                         }
                         Text {
                           textFormat: Text.PlainText
@@ -2864,10 +3037,12 @@ BarWidget {
                     spacing: 0
                     RowLayout {
                       width: parent.width
-                      spacing: Style.space(6)
+                      spacing: Style.space(5)
+                      readonly property var limInfo: bg.unit ? root.govLimitedByUnit[bg.unit] : null
+                      readonly property var napInfo: bg.unit ? root.govNappedByUnit[bg.unit] : null
                       Text {
                         textFormat: Text.PlainText
-                        Layout.maximumWidth: bgNameCol.width - (bgPill.visible ? bgPill.width + Style.space(6) : 0)
+                        Layout.fillWidth: true
                         text: bg.name || ""
                         color: bg.frozen ? Qt.darker(Color.popups.text, 1.6) : Color.popups.text
                         font.family: Style.font.family
@@ -2880,7 +3055,17 @@ BarWidget {
                         visible: !!bg.frozen
                         label: root.tr("pausedTag")
                       }
-                      Item { Layout.fillWidth: true; height: 1 }
+                      Pill {
+                        visible: !bg.frozen && !!parent.limInfo
+                        tint: "#e0af68"
+                        label: parent.limInfo ? ("≤" + root.fmtMem(parent.limInfo.high_mb || 0)) : ""
+                      }
+                      Pill {
+                        visible: !bg.frozen && !!parent.napInfo
+                        tint: "#bb9af7"
+                        label: (parent.napInfo && parent.napInfo.uclamp !== null && parent.napInfo.uclamp !== undefined)
+                               ? root.tr("tagEcore") : root.tr("tagNap")
+                      }
                     }
                     Text {
                       textFormat: Text.PlainText
