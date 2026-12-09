@@ -255,18 +255,46 @@ killed. The card lists what is being held back.
 
 Additional macOS-inspired rootless protections built into the governor:
 
-- **File-cache / `.text` floor guard:** when `vm.swappiness <= 10` erodes clean
-  file cache below 18% of RAM (22% in `proactive`) while ≥1 GB of zram/swap is
-  free, cold anonymous pages of idle background scopes are gently compressed
-  even in `calm` state so executable binaries do not thrash from disk.
-- **App Nap QoS (`cpu.weight` + hybrid E-core `cpu.uclamp.max`):** under
-  pressure, the focused app gets a `cpu.weight` boost (`300`), while batch
-  builds and long-idle unfocused apps (never terminals or audio) yield CPU
-  (`cpu.weight` `10`–`25`) and confine to Efficiency cores on Apple Silicon
-  and Intel P+E hybrid CPUs, waking immediately on focus.
-- **Foreground `memory.low`:** when `user@UID.service` carries a delegated
-  `memory.low` budget, up to one-third protects the focused app in `app.slice`
-  during pressure while leaving ≥75% for `session.slice` (Hyprland/Quickshell).
+- **Anonymous-only reclaim:** proactive `memory.reclaim` requests ask for
+  `swappiness=max` (Linux 6.16+, falling back to `200`), so they compress cold
+  heaps and leave file cache alone. With the multi-gen LRU that Omarchy
+  enables, any lower number takes an idle app's file pages first: on kernel
+  7.3.6, `swappiness=180` took 289 MiB of mapped file and 0 MiB of anonymous
+  memory from an idle process. Nothing is requested when zram/swap has no
+  room left or the kernel cannot aim at anonymous pages, and the "↓ zram/swap"
+  figure in the card counts only what really entered swap
+  (`memory.swap.current`), not dropped cache.
+- **Refault guard:** in `calm` state, with `vm.swappiness <= 10` and ≥1 GB of
+  zram/swap free, the governor watches how much file cache the kernel reads
+  back right after evicting it (`workingset_refault_file`). Above 4 MiB/s
+  (2 MiB/s in `proactive`) it gently compresses cold anonymous pages of idle
+  background scopes, and stops below 1 MiB/s (0.5). A small cache alone is not
+  a trigger: macOS on the same 16 GB machine settles at 13-14% of RAM in file
+  cache without trouble.
+- **CPU priority and App Nap (`cpu.weight` + `cpu.uclamp.max`):** when
+  memory is under pressure *or the CPUs are contended* (CPU pressure ≥20%,
+  ≥10% in `proactive`), the focused app gets a `cpu.weight` boost (`300`)
+  and windowless batch work (builds, agents) yields (`25`, `10` when memory
+  is critical). Under CPU contention alone that is a weight and nothing
+  else, so a build still takes every core nobody is asking for.
+  Under memory pressure (or, in `proactive`, after a long idle) apps with no
+  window on screen are napped (`20`) once idle for the profile's delay; a
+  visible window next to the one you are typing in is left alone, and so are
+  terminals and audio. Services are never demoted: an input method or a
+  desktop portal is a `.service` too.
+  On Apple Silicon and Intel P+E machines, napped apps and batch work under
+  memory pressure also get a `cpu.uclamp.max` cap: a utilization clamp that
+  lowers the frequency they ask for and lets the scheduler place them on
+  efficiency cores. It is not an affinity and does not confine them there.
+  A weight only ranks a cgroup among its siblings, so each one is written
+  where the app's group meets the other apps: on the slice itself when all
+  of its leaves agree (T3 Code's agents, three slices deep), and for launcher
+  apps inside `app-graphical.slice`, where Omarchy leaves the cpu controller
+  off, the governor switches it on (`cgroup.subtree_control`, rootless,
+  inside `app.slice` only) and off again 30 s after the last weight is gone.
+  Every weight, clamp and controller is recorded before it is written and
+  restored like the memory limits. `task-manager governor-explain` prints
+  where each weight would go without writing anything.
 - **Unified GPU memory (`DRM/GEM`):** reads `/proc/<pid>/fdinfo/*` for
   `/dev/dri/*` descriptors (`drm-resident-*`, deduplicated by client ID) so
   app memory totals reflect real unified GPU + RAM footprint.

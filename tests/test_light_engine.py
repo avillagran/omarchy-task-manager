@@ -327,21 +327,46 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(R(2048 * M, 0.0, 10 * M), 10 * M)
         self.assertEqual(R(2048 * M, 30.0, 1024 * M), 0)
 
-    def test_filecache_guard(self):
-        self.assertTrue(tm.filecache_low(16384, 2400, "auto", 1, 4096))
-        self.assertFalse(tm.filecache_low(16384, 4400, "auto", 1, 4096))
-        self.assertFalse(tm.filecache_low(16384, 2000, "auto", 100, 4096))
-        self.assertFalse(tm.filecache_low(16384, 1500, "conservative", 1, 4096))
-        self.assertFalse(tm.filecache_low(16384, 1500, "off", 1, 4096))
-        self.assertTrue(tm.filecache_low(16384, 3300, "proactive", 1, 4096))
-        self.assertFalse(tm.filecache_low(16384, 3300, "auto", 1, 4096))
-        self.assertFalse(tm.filecache_low(16384, 1500, "auto", 1, 512))
+    def test_refault_guard_follows_the_refault_rate(self):
+        # 1000 pages of 16 KiB read back in 2 s = 7.8 MiB/s; 4 KiB pages a quarter of that.
+        self.assertAlmostEqual(tm.refault_rate_mb_s(5000, 6000, 2.0, 16384), 7.8125)
+        self.assertAlmostEqual(tm.refault_rate_mb_s(5000, 6000, 2.0, 4096), 1.953125)
+        # A counter that went backwards, or no elapsed time, is no signal.
+        self.assertEqual(tm.refault_rate_mb_s(6000, 5000, 2.0, 4096), 0.0)
+        self.assertEqual(tm.refault_rate_mb_s(5000, 6000, 0.0, 4096), 0.0)
+        # Smoothing: one burst does not jump straight to its value.
+        self.assertAlmostEqual(tm.refault_smooth(0.0, 10.0), 4.0)
+        self.assertAlmostEqual(tm.refault_smooth(4.0, 0.0), 2.4)
+        self.assertEqual(tm.parse_refault_file(
+            "nr_free_pages 12\nworkingset_refault_anon 7\nworkingset_refault_file 108358180\n"), 108358180)
+        self.assertIsNone(tm.parse_refault_file("nr_free_pages 12\n"))
+        self.assertIsNone(tm.parse_refault_file(None))
+
+        G = tm.refault_guard
+        # vm.swappiness=1 and 4 GiB of free zram: on at 4 MiB/s, holds down to 1.
+        self.assertFalse(G(False, 3.9, "auto", 1, 4096))
+        self.assertTrue(G(False, 4.0, "auto", 1, 4096))
+        self.assertTrue(G(True, 1.0, "auto", 1, 4096))
+        self.assertFalse(G(True, 0.9, "auto", 1, 4096))
+        # Proactive reacts earlier.
+        self.assertTrue(G(False, 2.0, "proactive", 1, 4096))
+        self.assertFalse(G(False, 2.0, "auto", 1, 4096))
+        # Conservative and off never run it; nor does a kernel already
+        # balancing by itself (swappiness 100), an unreadable swappiness,
+        # or less than 1 GiB of swap to compress into.
+        self.assertFalse(G(False, 50.0, "conservative", 1, 4096))
+        self.assertFalse(G(False, 50.0, "off", 1, 4096))
+        self.assertFalse(G(False, 50.0, "auto", 100, 4096))
+        self.assertFalse(G(True, 50.0, "auto", -1, 4096))
+        self.assertFalse(G(True, 50.0, "auto", None, 4096))
+        self.assertFalse(G(True, 50.0, "auto", 1, 512))
+
         p = tm.MemProfile.for_total_mb(16 * 1024)
         self.assertIsNone(tm.calm_filecache_reclaim("foreground", True, p))
         self.assertIsNone(tm.calm_filecache_reclaim("protected", False, p))
         self.assertIsNone(tm.calm_filecache_reclaim("helper", True, p))
         b = tm.calm_filecache_reclaim("batch", False, p)
-        self.assertTrue(b["gentle"] and b["per_idle_cap"] and b["swappiness"] == tm.SWAPPINESS_ELEVATED)
+        self.assertTrue(b["gentle"] and b["per_idle_cap"] and b["swappiness"] == tm.SWAPPINESS_ANON_ONLY)
 
     def test_ecore_uclamp_and_qos_app_nap(self):
         self.assertIsNone(tm.ecore_uclamp_from_caps([1024] * 24))
@@ -352,41 +377,142 @@ class LightEngine(unittest.TestCase):
 
         p = tm.MemProfile.for_total_mb(16 * 1024)
         ecore = 46
-        self.assertEqual(tm.gov_qos_policy("foreground", "elevated", True, False, 0, p, "auto", ecore),
-                         (tm.CPU_WEIGHT_FOREGROUND, None))
-        self.assertEqual(tm.gov_qos_policy("foreground", "calm", True, False, 0, p, "auto", ecore),
-                         (None, None))
-        self.assertEqual(tm.gov_qos_policy("batch", "calm", False, False, 999, p, "auto", ecore),
-                         (None, None))
-        self.assertEqual(tm.gov_qos_policy("batch", "elevated", False, False, 0, p, "auto", ecore),
-                         (tm.CPU_WEIGHT_BATCH_ELEVATED, ecore))
-        self.assertEqual(tm.gov_qos_policy("batch", "critical", False, False, 0, p, "auto", ecore),
-                         (tm.CPU_WEIGHT_BATCH_CRITICAL, ecore))
-        self.assertEqual(tm.gov_qos_policy("interactive", "elevated", False, False, 30, p, "auto", ecore),
-                         (None, None))
-        self.assertEqual(tm.gov_qos_policy("interactive", "elevated", False, False, 60, p, "auto", ecore),
-                         (tm.CPU_WEIGHT_NAPPED, ecore))
-        self.assertEqual(tm.gov_qos_policy("interactive", "elevated", True, False, 600, p, "auto", ecore),
-                         (None, None))
-        self.assertEqual(tm.gov_qos_policy("interactive", "critical", False, True, 600, p, "proactive", ecore),
-                         (None, None))
-        self.assertEqual(tm.gov_qos_policy("interactive", "calm", False, False, 120, p, "proactive", ecore),
-                         (tm.CPU_WEIGHT_NAPPED, ecore))
-        self.assertEqual(tm.gov_qos_policy("interactive", "calm", False, False, 120, p, "auto", ecore),
-                         (None, None))
-        self.assertEqual(tm.gov_qos_policy("protected", "critical", False, False, 999, p, "proactive", ecore),
-                         (None, None))
-        self.assertEqual(tm.gov_qos_policy("batch", "critical", False, False, 999, p, "off", ecore),
-                         (None, None))
+        hidden = lambda idle_s: tm.qos_facts(False, False, False, idle_s)
+        focused = tm.qos_facts(True, True, False, 0)
+        boost, nap, none = (tm.CPU_WEIGHT_FOREGROUND, None), (tm.CPU_WEIGHT_NAPPED, ecore), tm.QOS_NONE
+        q = lambda cls, level, cpu_busy, f, mode: tm.gov_qos_policy(cls, level, cpu_busy, f, p, mode, ecore)
 
-    def test_fg_memory_low_and_uclamp_eq(self):
-        M, g = tm.MIB, 1024 * tm.MIB
-        self.assertIsNone(tm.fg_memory_low(768 * M, 2 * g, "calm"))
-        self.assertIsNone(tm.fg_memory_low(64 * M, 2 * g, "elevated"))
-        self.assertEqual(tm.fg_memory_low(768 * M, 2 * g, "elevated"), 256 * M)
-        self.assertEqual(tm.fg_memory_low(768 * M, 200 * M, "critical"), 100 * M)
+        # Foreground: boosted under memory pressure OR CPU contention, never clamped.
+        self.assertEqual(q("foreground", "elevated", False, focused, "auto"), boost)
+        self.assertEqual(q("foreground", "calm", True, focused, "auto"), boost)
+        self.assertEqual(q("foreground", "calm", False, focused, "auto"), none)
+        # Batch: full speed when nothing is contended; yields otherwise.
+        self.assertEqual(q("batch", "calm", False, hidden(999), "auto"), none)
+        self.assertEqual(q("batch", "elevated", False, hidden(0), "auto"), (tm.CPU_WEIGHT_BATCH_ELEVATED, ecore))
+        self.assertEqual(q("batch", "critical", False, hidden(0), "auto"), (tm.CPU_WEIGHT_BATCH_CRITICAL, ecore))
+        # CPU contention alone: by weight only. The clamp would slow a build
+        # down even with every other core idle.
+        self.assertEqual(q("batch", "calm", True, hidden(0), "auto"), (tm.CPU_WEIGHT_BATCH_ELEVATED, None))
+        # Services are never demoted (an input method is a .service too).
+        self.assertEqual(q("service", "calm", True, hidden(999), "auto"), none)
+        self.assertEqual(q("service", "elevated", False, hidden(999), "auto"), none)
+        self.assertEqual(q("service", "critical", True, hidden(999), "proactive"), none)
+        # An app with no window on screen naps after its idle delay, under memory pressure...
+        self.assertEqual(q("interactive", "elevated", False, hidden(30), "auto"), none)
+        self.assertEqual(q("interactive", "elevated", False, hidden(60), "auto"), nap)
+        self.assertEqual(q("helper", "elevated", True, hidden(60), "auto"), nap)
+        self.assertEqual(q("interactive", "critical", False, hidden(20), "auto"), nap)
+        # ...not because a build is keeping the CPUs busy (music on another workspace).
+        self.assertEqual(q("helper", "calm", True, hidden(999), "auto"), none)
+        self.assertEqual(q("interactive", "calm", True, hidden(999), "auto"), none)
+        # Never while it has a window on screen, the focus, or is a terminal.
+        on_screen = tm.qos_facts(False, True, False, 600)
+        self.assertEqual(q("interactive", "critical", True, on_screen, "proactive"), none)
+        self.assertEqual(q("interactive", "elevated", False, tm.qos_facts(True, True, False, 600), "auto"), none)
+        terminal = tm.qos_facts(False, False, True, 600)
+        self.assertEqual(q("interactive", "critical", True, terminal, "proactive"), none)
+        # Proactive naps long-hidden apps even with nothing contended; auto does not.
+        self.assertEqual(q("interactive", "calm", False, hidden(120), "proactive"), nap)
+        self.assertEqual(q("interactive", "calm", False, hidden(119), "proactive"), none)
+        self.assertEqual(q("interactive", "calm", False, hidden(120), "auto"), none)
+        # Protected and off are always untouched.
+        self.assertEqual(q("protected", "critical", True, hidden(999), "proactive"), none)
+        self.assertEqual(q("batch", "critical", True, hidden(999), "off"), none)
         self.assertTrue(tm._uclamp_eq("46.09", "46.00"))
         self.assertFalse(tm._uclamp_eq("max", "46.00"))
+
+    def test_cpu_gate_and_window_visibility(self):
+        # Auto: on at 20% CPU pressure, holds down to 10%.
+        self.assertFalse(tm.cpu_busy_next(False, 19.9, "auto"))
+        self.assertTrue(tm.cpu_busy_next(False, 20.0, "auto"))
+        self.assertTrue(tm.cpu_busy_next(True, 10.0, "auto"))
+        self.assertFalse(tm.cpu_busy_next(True, 9.9, "auto"))
+        self.assertTrue(tm.cpu_busy_next(False, 10.0, "proactive"))
+        # Conservative keeps CPU QoS tied to memory pressure; off is off.
+        self.assertFalse(tm.cpu_busy_next(True, 99.0, "conservative"))
+        self.assertFalse(tm.cpu_busy_next(True, 99.0, "off"))
+        self.assertEqual(tm.psi_some_avg10(
+            "some avg10=37.50 avg60=1.00 avg300=0.10 total=9\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0"), 37.5)
+        self.assertIsNone(tm.psi_some_avg10(""))
+        self.assertIsNone(tm.psi_some_avg10(None))
+
+        # Monitors showing workspace 2, and workspace 5 with special -98 open.
+        active = [(2, 0), (5, -98)]
+        self.assertTrue(tm.window_shown(2, False, active))
+        self.assertTrue(tm.window_shown(5, False, active))
+        self.assertTrue(tm.window_shown(-98, False, active), "open special workspace")
+        self.assertFalse(tm.window_shown(3, False, active))
+        self.assertFalse(tm.window_shown(-99, False, active), "closed special workspace")
+        self.assertTrue(tm.window_shown(3, True, active), "pinned windows follow the monitor")
+        # No monitor has a special workspace open: id 0 must not match "none".
+        self.assertFalse(tm.window_shown(0, False, [(2, 0)]))
+
+        # A leaf is on screen through its own window pid or its app's comm.
+        desk = {"visible": {10}, "visible_comms": {"chrome"}}
+        self.assertTrue(tm.app_visible(desk, [10, 11], ["foo"]))
+        self.assertTrue(tm.app_visible(desk, [99], ["chrome"]))
+        self.assertFalse(tm.app_visible(desk, [99], ["foo"]))
+
+    def test_cpu_weights_go_where_the_group_meets_other_apps(self):
+        # Weights only here: every target carries no clamp.
+        plan = lambda t: {k: v[0] for k, v in tm.plan_cpu_weights(
+            {k: (w, None) for k, w in t.items()}, "/u/app.slice").items()}
+        # A direct child of app.slice is weighted in place.
+        self.assertEqual(plan({"/u/app.slice/chrome.scope": 300, "/u/app.slice/x.service": None}),
+                         {"/u/app.slice/chrome.scope": 300})
+        # Agents three slices deep, all batch: one weight, on the top slice.
+        self.assertEqual(plan({
+            "/u/app.slice/app-t3.slice/agents.slice/a1.slice/x.scope": 25,
+            "/u/app.slice/app-t3.slice/agents.slice/a1.slice/y.scope": 25,
+            "/u/app.slice/app-t3.slice/agents.slice/a2.slice/z.scope": 25,
+            "/u/app.slice/chrome.scope": None,
+        }), {"/u/app.slice/app-t3.slice": 25})
+        # A leaf left alone under the top slice: weigh the highest uniform slice below it.
+        self.assertEqual(plan({
+            "/u/app.slice/app-t3.slice/agents.slice/a1.slice/x.scope": 25,
+            "/u/app.slice/app-t3.slice/agents.slice/a2.slice/z.scope": 25,
+            "/u/app.slice/app-t3.slice/server.scope": None,
+        }), {"/u/app.slice/app-t3.slice/agents.slice": 25})
+        # Launcher apps share app-graphical.slice. The focused one is boosted
+        # inside it, and the slice is boosted against the other top-level
+        # apps; a napped sibling is demoted inside the slice only.
+        self.assertEqual(plan({
+            "/u/app.slice/app-graphical.slice/editor.scope": 300,
+            "/u/app.slice/app-graphical.slice/ghostty.scope": None,
+            "/u/app.slice/app-graphical.slice/idle.scope": 20,
+            "/u/app.slice/chrome.scope": 20,
+        }), {
+            "/u/app.slice/app-graphical.slice": 300,
+            "/u/app.slice/app-graphical.slice/editor.scope": 300,
+            "/u/app.slice/app-graphical.slice/idle.scope": 20,
+            "/u/app.slice/chrome.scope": 20,
+        })
+        # A slice of napped apps only is demoted as a whole (no controller needed).
+        self.assertEqual(plan({
+            "/u/app.slice/app-graphical.slice/a.scope": 20,
+            "/u/app.slice/app-graphical.slice/b.scope": 20,
+            "/u/app.slice/chrome.scope": 300,
+        }), {"/u/app.slice/app-graphical.slice": 20, "/u/app.slice/chrome.scope": 300})
+        # A sibling whose name merely starts the same is not "under" a slice.
+        self.assertEqual(plan({"/u/app.slice/app-x.slice/a.scope": 20, "/u/app.slice/app-x.slice-b/c.scope": None}),
+                         {"/u/app.slice/app-x.slice": 20})
+        # Outside app.slice a leaf is weighted in place; nothing targets nothing.
+        self.assertEqual(plan({"/u/background.slice/s.slice/b.scope": 25}),
+                         {"/u/background.slice/s.slice/b.scope": 25})
+        self.assertEqual(plan({"/u/app.slice/a.scope": None}), {})
+        # The clamp travels with the weight: a slice is one target only
+        # when its leaves agree on both.
+        nap = (20, 46)
+        self.assertEqual(tm.plan_cpu_weights({
+            "/u/app.slice/s.slice/a.scope": nap,
+            "/u/app.slice/s.slice/b.scope": nap,
+            "/u/app.slice/t.slice/c.scope": nap,
+            "/u/app.slice/t.slice/d.scope": (20, None),
+        }, "/u/app.slice"), {
+            "/u/app.slice/s.slice": nap,
+            "/u/app.slice/t.slice/c.scope": nap,
+            "/u/app.slice/t.slice/d.scope": (20, None),
+        })
 
     def test_drm_fdinfo_and_effective_avail(self):
         asahi = "pos:\t0\ndrm-driver:\tasahi\ndrm-client-id:\t42\ndrm-resident-memory:\t294912 KiB\ndrm-shared-memory:\t8192 KiB\n"

@@ -1416,44 +1416,108 @@ fn cg_write(cgpath: &str, file: &str, value: &str) -> bool {
     cg_path_ok(cgpath) && safefs::write_kernel(&format!("{CGROOT}{cgpath}/{file}"), value)
 }
 
-/// memory.reclaim's `swappiness=` argument (Linux 6.8+). Cleared the first
-/// time the kernel rejects it (EINVAL); never re-tried in this process.
+/// memory.reclaim's `swappiness=` argument: a number since Linux 6.8, `max`
+/// (anonymous pages only) since 6.16. Each form is cleared the first time
+/// the kernel rejects it (EINVAL); never re-tried in this process.
 static SWAPPINESS_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static SWAPPINESS_MAX_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 const EINVAL: i32 = 22;
+
+/// Requested swappiness meaning "anonymous pages only", sent as
+/// `swappiness=max`. With the multi-gen LRU (on by default on Omarchy) any
+/// number below 200 evicts an idle cgroup's file pages first: measured on
+/// 7.3.6, `swappiness=180` took 289 MiB of mapped file and 0 MiB anonymous
+/// from an idle process, so "compress cold memory" has to ask for this.
+pub const SWAPPINESS_ANON_ONLY: u32 = 201;
 
 fn swappiness_supported() -> bool {
     SWAPPINESS_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The swappiness to pass, if any: only with free swap/zram to put
-/// anonymous pages in, a non-zero request, and a kernel that takes it.
-fn reclaim_swappiness(requested: u32, swap_free_mb: u64, supported: bool) -> Option<u32> {
-    (supported && requested > 0 && swap_free_mb > 64).then_some(requested.min(200))
+fn swappiness_max_supported() -> bool {
+    SWAPPINESS_MAX_SUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn reclaim_payload(bytes: u64, swappiness: Option<u32>) -> String {
-    match swappiness {
-        Some(s) => format!("{bytes} swappiness={s}"),
-        None => bytes.to_string(),
+/// What one memory.reclaim request carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwapArg {
+    /// Nothing to write: the request could only evict file cache.
+    Skip,
+    /// No argument: the kernel's own balance (vm.swappiness).
+    Plain,
+    Num(u32),
+    /// `swappiness=max`: anonymous pages only.
+    Max,
+}
+
+/// The argument for a request of `requested` swappiness. An anonymous-only
+/// request needs free swap/zram and a kernel that can aim at anonymous
+/// pages; otherwise it is skipped, because a plain reclaim would drop the
+/// file cache it means to spare. Any other request degrades to plain.
+fn reclaim_arg(requested: u32, swap_free_mb: u64, num_ok: bool, max_ok: bool) -> SwapArg {
+    let room = swap_free_mb > 64;
+    if requested >= SWAPPINESS_ANON_ONLY {
+        return match (room, max_ok, num_ok) {
+            (false, _, _) | (true, false, false) => SwapArg::Skip,
+            (true, true, _) => SwapArg::Max,
+            (true, false, true) => SwapArg::Num(200),
+        };
+    }
+    if requested > 0 && room && num_ok {
+        SwapArg::Num(requested.min(200))
+    } else {
+        SwapArg::Plain
     }
 }
 
-/// One memory.reclaim request through `write`: with swappiness when
-/// allowed, and on EINVAL (old kernel) marked unsupported and retried plain
-/// at once. EAGAIN (partial reclaim) is normal and not a reason to retry.
+fn reclaim_payload(bytes: u64, arg: SwapArg) -> String {
+    match arg {
+        SwapArg::Max => format!("{bytes} swappiness=max"),
+        SwapArg::Num(s) => format!("{bytes} swappiness={s}"),
+        SwapArg::Plain | SwapArg::Skip => bytes.to_string(),
+    }
+}
+
+/// One memory.reclaim request through `write`. EINVAL means the kernel does
+/// not know the argument: that form is marked unsupported and the request
+/// retried at once, `max` as 200 (anonymous first) and a number as plain.
+/// An anonymous-only request is never retried plain. EAGAIN (partial
+/// reclaim) is normal and not a reason to retry.
 fn reclaim_with(
     mut write: impl FnMut(&str) -> std::io::Result<()>,
     bytes: u64,
-    swappiness: Option<u32>,
-    supported: &std::sync::atomic::AtomicBool,
+    arg: SwapArg,
+    num_ok: &std::sync::atomic::AtomicBool,
+    max_ok: &std::sync::atomic::AtomicBool,
 ) -> bool {
-    match write(&reclaim_payload(bytes, swappiness)) {
-        Ok(()) => true,
-        Err(e) if swappiness.is_some() && e.raw_os_error() == Some(EINVAL) => {
-            supported.store(false, std::sync::atomic::Ordering::Relaxed);
-            write(&reclaim_payload(bytes, None)).is_ok()
-        }
-        Err(_) => false,
+    use std::sync::atomic::Ordering::Relaxed;
+    let einval = |e: &std::io::Error| e.raw_os_error() == Some(EINVAL);
+    match arg {
+        SwapArg::Skip => false,
+        SwapArg::Plain => write(&reclaim_payload(bytes, SwapArg::Plain)).is_ok(),
+        SwapArg::Num(_) => match write(&reclaim_payload(bytes, arg)) {
+            Ok(()) => true,
+            Err(e) if einval(&e) => {
+                num_ok.store(false, Relaxed);
+                write(&reclaim_payload(bytes, SwapArg::Plain)).is_ok()
+            }
+            Err(_) => false,
+        },
+        SwapArg::Max => match write(&reclaim_payload(bytes, SwapArg::Max)) {
+            Ok(()) => true,
+            Err(e) if einval(&e) => {
+                max_ok.store(false, Relaxed);
+                match write(&reclaim_payload(bytes, SwapArg::Num(200))) {
+                    Ok(()) => true,
+                    Err(e) if einval(&e) => {
+                        num_ok.store(false, Relaxed);
+                        false
+                    }
+                    Err(_) => false,
+                }
+            }
+            Err(_) => false,
+        },
     }
 }
 
@@ -1462,18 +1526,57 @@ fn swap_free_mb() -> u64 {
     total.saturating_sub(used)
 }
 
+fn swap_current(cgpath: &str) -> u64 {
+    read_trim(&format!("{CGROOT}{cgpath}/memory.swap.current"))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Outcome of one reclaim request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reclaimed {
+    /// Drop of memory.current, never credited above the request (processes
+    /// exiting meanwhile also shrink it). Includes dropped file cache.
+    pub freed: u64,
+    /// Growth of memory.swap.current: what really went to swap/zram.
+    pub swapped: u64,
+}
+
+/// Whether a request of `swappiness` can do anything right now (an
+/// anonymous-only one needs swap room and kernel support).
+fn reclaim_possible(swappiness: u32, swap_free_mb: u64) -> bool {
+    reclaim_arg(swappiness, swap_free_mb, swappiness_supported(), swappiness_max_supported()) != SwapArg::Skip
+}
+
 /// Ask the kernel to reclaim `bytes` from one of our cgroups (rootless,
-/// cgroup v2 memory.reclaim). Returns the bytes freed, never credited above
-/// the request (processes exiting meanwhile also shrink memory.current).
-fn cg_reclaim(cgpath: &str, bytes: u64, swappiness: u32) -> u64 {
+/// cgroup v2 memory.reclaim).
+fn cg_reclaim(cgpath: &str, bytes: u64, swappiness: u32) -> Reclaimed {
     if bytes == 0 || !cg_path_ok(cgpath) {
-        return 0;
+        return Reclaimed::default();
+    }
+    let arg = reclaim_arg(swappiness, swap_free_mb(), swappiness_supported(), swappiness_max_supported());
+    if arg == SwapArg::Skip {
+        return Reclaimed::default();
     }
     let before = mem_current(cgpath);
-    let swp = reclaim_swappiness(swappiness, swap_free_mb(), swappiness_supported());
+    let swap_before = swap_current(cgpath);
     let path = format!("{CGROOT}{cgpath}/memory.reclaim");
-    reclaim_with(|v| safefs::write_kernel_io(&path, v), bytes, swp, &SWAPPINESS_SUPPORTED);
-    credited_drop(before, mem_current(cgpath), bytes)
+    reclaim_with(
+        |v| safefs::write_kernel_io(&path, v),
+        bytes,
+        arg,
+        &SWAPPINESS_SUPPORTED,
+        &SWAPPINESS_MAX_SUPPORTED,
+    );
+    Reclaimed {
+        freed: credited_drop(before, mem_current(cgpath), bytes),
+        swapped: swapped_growth(swap_before, swap_current(cgpath), before),
+    }
+}
+
+/// Swap growth credited to a reclaim: never more than the cgroup held.
+fn swapped_growth(before: u64, after: u64, held: u64) -> u64 {
+    after.saturating_sub(before).min(held)
 }
 
 fn credited_drop(before: u64, after: u64, requested: u64) -> u64 {
@@ -2471,7 +2574,7 @@ fn drain_frozen(cgpath: &str, floor: u64, deadline: std::time::Instant) -> u64 {
         if cur <= floor || std::time::Instant::now() >= deadline {
             break;
         }
-        let freed = cg_reclaim(cgpath, (cur - floor).min(FREEZE_DRAIN_CHUNK), governor::SWAPPINESS_CRITICAL);
+        let freed = cg_reclaim(cgpath, (cur - floor).min(FREEZE_DRAIN_CHUNK), governor::SWAPPINESS_CRITICAL).freed;
         total += freed;
         if freed == 0 {
             break;
@@ -4266,31 +4369,77 @@ mod tests {
     #[test]
     fn reclaim_swappiness_and_fallback() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        // Only with free swap, a request, and kernel support; capped at 200.
-        assert_eq!(super::reclaim_swappiness(200, 4096, true), Some(200));
-        assert_eq!(super::reclaim_swappiness(250, 4096, true), Some(200));
-        assert_eq!(super::reclaim_swappiness(200, 64, true), None);
-        assert_eq!(super::reclaim_swappiness(0, 4096, true), None);
-        assert_eq!(super::reclaim_swappiness(200, 4096, false), None);
-        assert_eq!(super::reclaim_payload(268435456, Some(200)), "268435456 swappiness=200");
-        assert_eq!(super::reclaim_payload(1024, None), "1024");
-        // EINVAL: marked unsupported, retried plain at once.
-        let flag = AtomicBool::new(true);
+        use super::SwapArg::{Max, Num, Plain, Skip};
+        let anon = super::SWAPPINESS_ANON_ONLY;
+        // A number: only with free swap, a request, and kernel support;
+        // capped at 200, plain otherwise.
+        assert_eq!(super::reclaim_arg(200, 4096, true, true), Num(200));
+        assert_eq!(super::reclaim_arg(180, 4096, true, true), Num(180));
+        assert_eq!(super::reclaim_arg(200, 64, true, true), Plain);
+        assert_eq!(super::reclaim_arg(0, 4096, true, true), Plain);
+        assert_eq!(super::reclaim_arg(200, 4096, false, true), Plain);
+        // Anonymous only: `max`, 200 on a kernel without it, and skipped
+        // (never plain) without swap room or any swappiness support.
+        assert_eq!(super::reclaim_arg(anon, 4096, true, true), Max);
+        assert_eq!(super::reclaim_arg(anon + 50, 4096, true, true), Max);
+        assert_eq!(super::reclaim_arg(anon, 4096, true, false), Num(200));
+        assert_eq!(super::reclaim_arg(anon, 4096, false, false), Skip);
+        assert_eq!(super::reclaim_arg(anon, 64, true, true), Skip);
+        assert_eq!(super::reclaim_payload(268435456, Num(200)), "268435456 swappiness=200");
+        assert_eq!(super::reclaim_payload(4096, Max), "4096 swappiness=max");
+        assert_eq!(super::reclaim_payload(1024, Plain), "1024");
+        let einval = || Err(std::io::Error::from_raw_os_error(22));
+        // A number rejected with EINVAL: marked unsupported, retried plain.
+        let (num, max) = (AtomicBool::new(true), AtomicBool::new(true));
         let mut seen = Vec::new();
         let ok = super::reclaim_with(
             |v| {
                 seen.push(v.to_string());
-                if v.contains("swappiness") { Err(std::io::Error::from_raw_os_error(22)) } else { Ok(()) }
+                if v.contains("swappiness") { einval() } else { Ok(()) }
             },
             4096,
-            Some(180),
-            &flag,
+            Num(180),
+            &num,
+            &max,
         );
         assert!(ok);
         assert_eq!(seen, vec!["4096 swappiness=180".to_string(), "4096".to_string()]);
-        assert!(!flag.load(Ordering::Relaxed));
+        assert!(!num.load(Ordering::Relaxed) && max.load(Ordering::Relaxed));
+        // `max` rejected (Linux 6.8-6.15): retried as 200, numbers still fine.
+        let (num, max) = (AtomicBool::new(true), AtomicBool::new(true));
+        let mut seen = Vec::new();
+        let ok = super::reclaim_with(
+            |v| {
+                seen.push(v.to_string());
+                if v.contains("=max") { einval() } else { Ok(()) }
+            },
+            4096,
+            Max,
+            &num,
+            &max,
+        );
+        assert!(ok);
+        assert_eq!(seen, vec!["4096 swappiness=max".to_string(), "4096 swappiness=200".to_string()]);
+        assert!(num.load(Ordering::Relaxed) && !max.load(Ordering::Relaxed));
+        // No swappiness at all (before 6.8): an anonymous-only request gives
+        // up instead of evicting file cache with a plain reclaim.
+        let (num, max) = (AtomicBool::new(true), AtomicBool::new(true));
+        let mut seen = Vec::new();
+        let ok = super::reclaim_with(
+            |v| {
+                seen.push(v.to_string());
+                if v.contains("swappiness") { einval() } else { Ok(()) }
+            },
+            4096,
+            Max,
+            &num,
+            &max,
+        );
+        assert!(!ok);
+        assert_eq!(seen.len(), 2, "never the plain form: {seen:?}");
+        assert!(!num.load(Ordering::Relaxed) && !max.load(Ordering::Relaxed));
         // EAGAIN (partial reclaim) is normal: no retry, still supported.
-        let flag = AtomicBool::new(true);
+        let (num, max) = (AtomicBool::new(true), AtomicBool::new(true));
         let mut n = 0;
         let ok = super::reclaim_with(
             |_| {
@@ -4298,12 +4447,22 @@ mod tests {
                 Err(std::io::Error::from_raw_os_error(11))
             },
             4096,
-            Some(200),
-            &flag,
+            Max,
+            &num,
+            &max,
         );
         assert!(!ok);
         assert_eq!(n, 1);
-        assert!(flag.load(Ordering::Relaxed));
+        assert!(num.load(Ordering::Relaxed) && max.load(Ordering::Relaxed));
+        // Skip writes nothing.
+        let mut n = 0;
+        assert!(!super::reclaim_with(|_| { n += 1; Ok(()) }, 4096, Skip, &num, &max));
+        assert_eq!(n, 0);
+        // What went to swap is credited from memory.swap.current, bounded by
+        // what the cgroup held.
+        assert_eq!(super::swapped_growth(100, 400, 1000), 300);
+        assert_eq!(super::swapped_growth(400, 100, 1000), 0);
+        assert_eq!(super::swapped_growth(0, 5000, 1000), 1000);
     }
 
     #[test]

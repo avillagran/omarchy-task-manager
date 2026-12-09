@@ -18,6 +18,7 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn getrandom(buf: *mut c_void, len: usize, flags: c_uint) -> isize;
     fn signal(sig: c_int, handler: usize) -> usize;
+    fn sysconf(name: c_int) -> c_long;
 }
 
 #[repr(C)]
@@ -112,6 +113,18 @@ pub fn try_lock(fd: &OwnedFd) -> io::Result<bool> {
 pub fn set_handler(sig: i32, handler: extern "C" fn(c_int)) -> bool {
     const SIG_ERR: usize = usize::MAX;
     unsafe { signal(sig as c_int, handler as usize) != SIG_ERR }
+}
+
+/// The kernel page size in bytes (4 KiB on x86_64, 16 KiB on Apple Silicon).
+pub fn page_size() -> u64 {
+    const SC_PAGESIZE: c_int = 30;
+    // SAFETY: sysconf takes no pointers and only reads process constants.
+    let n = unsafe { sysconf(SC_PAGESIZE) };
+    if n > 0 {
+        n as u64
+    } else {
+        4096
+    }
 }
 
 pub fn uid() -> u32 {

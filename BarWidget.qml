@@ -92,14 +92,16 @@ BarWidget {
   property string governorLevel: "calm"
   property bool govEnabled: true
   property bool govFilecacheGuard: false
-  property int govFgLowMb: 0
-  property string govFgUnit: ""
+  // MB/s of evicted file cache the kernel is reading back (the guard's signal).
+  property real govRefaultMbS: 0
+  // CPU QoS is on because the CPUs are contended (no memory pressure needed).
+  property bool govCpuBusy: false
   property int govReclaimedMb: 0
   property var govLimited: []
   property var govNapped: []
   property var govLimitedByUnit: ({})
   property var govNappedByUnit: ({})
-  property bool govHasEcoreNap: false
+  property bool govHasEcoNap: false
 
   readonly property color govTint: (!root.govEnabled || root.governorProfile === "off")
                                    ? Qt.darker(Color.popups.text, 1.4)
@@ -127,7 +129,7 @@ BarWidget {
       parts.push(root.tr("govNapping") + ": " + napNames.join(", "))
     }
     if (root.govFilecacheGuard) {
-      parts.push(root.tr("govCacheGuardDesc"))
+      parts.push(root.tr("govCacheGuardDesc").arg(root.govRefaultMbS.toFixed(1)))
     }
     return parts.join("  ·  ")
   }
@@ -977,9 +979,10 @@ BarWidget {
       var g = data.governor || {}
       root.governorLevel = (typeof g.level === "string") ? g.level : "calm"
       root.govEnabled = g.enabled !== false
-      root.govFilecacheGuard = !!g.filecache_guard
-      root.govFgLowMb = g.fg_low_mb || 0
-      root.govFgUnit = (typeof g.fg_unit === "string") ? g.fg_unit : ""
+      root.govFilecacheGuard = g.filecache_guard === true
+      root.govRefaultMbS = (typeof g.refault_mb_s === "number" && isFinite(g.refault_mb_s) && g.refault_mb_s > 0)
+                           ? g.refault_mb_s : 0
+      root.govCpuBusy = g.cpu_busy === true
       root.govReclaimedMb = g.reclaimed_mb || 0
       var limArr = Array.isArray(g.limited) ? g.limited : []
       var napArr = Array.isArray(g.napped) ? g.napped : []
@@ -997,7 +1000,7 @@ BarWidget {
       }
       root.govLimitedByUnit = limMap
       root.govNappedByUnit = napMap
-      root.govHasEcoreNap = hasEc
+      root.govHasEcoNap = hasEc
       root.suggestions = data.suggestions || []
       root.prefs = data.prefs || {}
       root.memUsedPct = root.memTotalMb > 0 ? Math.round((root.memTotalMb - root.memAvailMb) * 100 / root.memTotalMb) : 0
@@ -2058,15 +2061,15 @@ BarWidget {
           }
 
           // Live Governor HUD: shows what the engine is protecting and
-          // actively throttling right now (file-cache guard, focus memory.low,
-          // App Nap / E-cores, memory.high limits, zram reclaimed).
+          // actively throttling right now (refault guard, CPU QoS, App Nap,
+          // memory.high limits, memory sent to zram/swap).
           Rectangle {
             id: govHud
             visible: !root.prefsOpen && root.memTotalMb > 0
             Layout.fillWidth: true
             Layout.topMargin: Style.space(2)
             readonly property bool acting: root.govLimited.length > 0 || root.govNapped.length > 0
-                                           || root.govFilecacheGuard || root.govFgLowMb > 0
+                                           || root.govFilecacheGuard || root.govCpuBusy
                                            || root.governorLevel !== "calm"
             height: govHudCol.implicitHeight + Style.space(10)
             radius: Style.cornerRadius - 2
@@ -2097,9 +2100,10 @@ BarWidget {
                 Pill {
                   visible: root.memFileCacheMb > 0 || root.govFilecacheGuard
                   tint: root.govFilecacheGuard ? "#e0af68" : "#7dcfff"
-                  label: root.govFilecacheGuard
-                         ? root.tr("govCacheGuard") + " (" + root.fmtMem(root.memFileCacheMb) + ")"
-                         : root.tr("govCache") + " " + root.fmtMem(root.memFileCacheMb)
+                  label: (root.govFilecacheGuard
+                          ? root.tr("govCacheGuard") + " (" + root.fmtMem(root.memFileCacheMb) + ")"
+                          : root.tr("govCache") + " " + root.fmtMem(root.memFileCacheMb))
+                         + (root.govRefaultMbS >= 0.5 ? "  ↻ " + root.govRefaultMbS.toFixed(1) + " MB/s" : "")
                 }
                 Pill {
                   visible: root.zramBacked && root.memEffectiveAvailPct > (100 - root.memUsedPct + 3)
@@ -2107,14 +2111,14 @@ BarWidget {
                   label: root.tr("govEffFree").arg(Math.round(root.memEffectiveAvailPct))
                 }
                 Pill {
-                  visible: root.govFgLowMb > 0
+                  visible: root.govCpuBusy
                   tint: "#7aa2f7"
-                  label: root.tr("govFocusLow").arg(root.fmtMem(root.govFgLowMb))
+                  label: root.tr("govCpuBusy")
                 }
                 Pill {
                   visible: root.govNapped.length > 0
                   tint: "#bb9af7"
-                  label: (root.govHasEcoreNap ? root.tr("govNapCountEcore") : root.tr("govNapCount")).arg(root.govNapped.length)
+                  label: (root.govHasEcoNap ? root.tr("govNapCountEco") : root.tr("govNapCount")).arg(root.govNapped.length)
                 }
                 Pill {
                   visible: root.govReclaimedMb > 0
@@ -2790,7 +2794,6 @@ BarWidget {
                           spacing: Style.space(5)
                           readonly property var limInfo: app.unit ? root.govLimitedByUnit[app.unit] : null
                           readonly property var napInfo: app.unit ? root.govNappedByUnit[app.unit] : null
-                          readonly property bool fgProt: !!app.unit && app.unit === root.govFgUnit && root.govFgLowMb > 0
                           Text {
                             textFormat: Text.PlainText
                             Layout.fillWidth: true
@@ -2807,11 +2810,6 @@ BarWidget {
                             label: root.tr("pausedTag")
                           }
                           Pill {
-                            visible: !app.frozen && parent.fgProt
-                            tint: "#7aa2f7"
-                            label: root.tr("tagProtected")
-                          }
-                          Pill {
                             visible: !app.frozen && !!parent.limInfo
                             tint: "#e0af68"
                             label: parent.limInfo ? ("≤" + root.fmtMem(parent.limInfo.high_mb || 0)) : ""
@@ -2820,7 +2818,7 @@ BarWidget {
                             visible: !app.frozen && !!parent.napInfo
                             tint: "#bb9af7"
                             label: (parent.napInfo && parent.napInfo.uclamp !== null && parent.napInfo.uclamp !== undefined)
-                                   ? root.tr("tagEcore") : root.tr("tagNap")
+                                   ? root.tr("tagEco") : root.tr("tagNap")
                           }
                           Pill {
                             visible: (app.gpu_mb || 0) >= 16
@@ -3064,7 +3062,7 @@ BarWidget {
                         visible: !bg.frozen && !!parent.napInfo
                         tint: "#bb9af7"
                         label: (parent.napInfo && parent.napInfo.uclamp !== null && parent.napInfo.uclamp !== undefined)
-                               ? root.tr("tagEcore") : root.tr("tagNap")
+                               ? root.tr("tagEco") : root.tr("tagNap")
                       }
                     }
                     Text {

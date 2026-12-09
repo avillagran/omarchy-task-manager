@@ -129,18 +129,21 @@ class Classification(unittest.TestCase):
         self.assertEqual(P("batch", "calm"), (False, None))
         sq, r = P("batch", "elevated")
         self.assertTrue(sq)
-        self.assertEqual(swp(r), (180, 0))
+        # Proactive reclaim is anonymous-only (see SWAPPINESS_ANON_ONLY).
+        self.assertEqual(tm.SWAPPINESS_ELEVATED, tm.SWAPPINESS_ANON_ONLY)
+        self.assertEqual(swp(r), (tm.SWAPPINESS_ANON_ONLY, 0))
+        self.assertEqual(swp(P("batch", "critical")[1]), (tm.SWAPPINESS_ANON_ONLY, 0))
         self.assertFalse(P("service", "elevated")[0])
         self.assertTrue(P("service", "critical")[0])
         self.assertIsNotNone(P("service", "elevated")[1])
         sq, r = P("helper", "elevated")
         self.assertFalse(sq)
-        self.assertEqual(swp(r), (180, 30))
+        self.assertEqual(swp(r), (tm.SWAPPINESS_ANON_ONLY, 30))
         self.assertEqual(swp(P("helper", "critical")[1]), (200, 0))
         self.assertEqual(P("helper", "elevated", True), (False, None))
         sq, r = P("helper", "critical", True)
         self.assertTrue(not sq and r["gentle"] and r["min_idle_s"] == 0)
-        self.assertEqual(swp(P("interactive", "elevated")[1]), (180, 60))
+        self.assertEqual(swp(P("interactive", "elevated")[1]), (tm.SWAPPINESS_ANON_ONLY, 60))
         self.assertEqual(swp(P("interactive", "critical")[1]), (200, 20))
         self.assertFalse(P("interactive", "critical")[0])
         for cls in ("foreground", "protected"):
@@ -158,43 +161,97 @@ class Classification(unittest.TestCase):
 
 class Reclaim(unittest.TestCase):
     def test_swappiness_formatting_and_fallback(self):
-        self.assertEqual(tm.reclaim_swappiness(200, 4096, True), 200)
-        self.assertEqual(tm.reclaim_swappiness(250, 4096, True), 200)
-        self.assertIsNone(tm.reclaim_swappiness(200, 64, True))
-        self.assertIsNone(tm.reclaim_swappiness(0, 4096, True))
-        self.assertIsNone(tm.reclaim_swappiness(200, 4096, False))
+        anon, skip, plain, mx = tm.SWAPPINESS_ANON_ONLY, tm.RECLAIM_SKIP, tm.RECLAIM_PLAIN, tm.RECLAIM_MAX
+        # A number: only with free swap, a request, and kernel support;
+        # capped at 200, plain otherwise.
+        self.assertEqual(tm.reclaim_arg(200, 4096, True, True), 200)
+        self.assertEqual(tm.reclaim_arg(180, 4096, True, True), 180)
+        self.assertEqual(tm.reclaim_arg(200, 64, True, True), plain)
+        self.assertEqual(tm.reclaim_arg(0, 4096, True, True), plain)
+        self.assertEqual(tm.reclaim_arg(200, 4096, False, True), plain)
+        # Anonymous only: `max`, 200 on a kernel without it, and skipped
+        # (never plain) without swap room or any swappiness support.
+        self.assertEqual(tm.reclaim_arg(anon, 4096, True, True), mx)
+        self.assertEqual(tm.reclaim_arg(anon + 50, 4096, True, True), mx)
+        self.assertEqual(tm.reclaim_arg(anon, 4096, True, False), 200)
+        self.assertEqual(tm.reclaim_arg(anon, 4096, False, False), skip)
+        self.assertEqual(tm.reclaim_arg(anon, 64, True, True), skip)
         self.assertEqual(tm.reclaim_payload(268435456, 200), "268435456 swappiness=200")
-        self.assertEqual(tm.reclaim_payload(1024, None), "1024")
-        seen, flag = [], [True]
+        self.assertEqual(tm.reclaim_payload(4096, mx), "4096 swappiness=max")
+        self.assertEqual(tm.reclaim_payload(1024, plain), "1024")
 
-        def einval(v):
-            seen.append(v)
-            if "swappiness" in v:
-                raise OSError(errno.EINVAL, "bad")
-        self.assertTrue(tm.reclaim_with(einval, 4096, 180, flag))
+        def writer(seen, reject):
+            def write(v):
+                seen.append(v)
+                if reject(v):
+                    raise OSError(errno.EINVAL, "bad")
+            return write
+        # A number rejected with EINVAL: marked unsupported, retried plain.
+        seen, num, mxok = [], [True], [True]
+        self.assertTrue(tm.reclaim_with(writer(seen, lambda v: "swappiness" in v), 4096, 180, num, mxok))
         self.assertEqual(seen, ["4096 swappiness=180", "4096"])
-        self.assertEqual(flag, [False])
-        calls, flag = [], [True]
+        self.assertEqual((num, mxok), ([False], [True]))
+        # `max` rejected (Linux 6.8-6.15): retried as 200, numbers still fine.
+        seen, num, mxok = [], [True], [True]
+        self.assertTrue(tm.reclaim_with(writer(seen, lambda v: "=max" in v), 4096, mx, num, mxok))
+        self.assertEqual(seen, ["4096 swappiness=max", "4096 swappiness=200"])
+        self.assertEqual((num, mxok), ([True], [False]))
+        # No swappiness at all (before 6.8): an anonymous-only request gives
+        # up instead of evicting file cache with a plain reclaim.
+        seen, num, mxok = [], [True], [True]
+        self.assertFalse(tm.reclaim_with(writer(seen, lambda v: "swappiness" in v), 4096, mx, num, mxok))
+        self.assertEqual(seen, ["4096 swappiness=max", "4096 swappiness=200"])
+        self.assertEqual((num, mxok), ([False], [False]))
+        # EAGAIN (partial reclaim) is normal: no retry, still supported.
+        calls, num, mxok = [], [True], [True]
 
         def eagain(v):
             calls.append(v)
             raise OSError(errno.EAGAIN, "partial")
-        self.assertFalse(tm.reclaim_with(eagain, 4096, 200, flag))
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(flag, [True])
+        self.assertFalse(tm.reclaim_with(eagain, 4096, 200, num, mxok))
+        self.assertFalse(tm.reclaim_with(eagain, 4096, mx, num, mxok))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual((num, mxok), ([True], [True]))
+        # Skip writes nothing at all.
+        seen = []
+        self.assertFalse(tm.reclaim_with(writer(seen, lambda v: False), 4096, skip, num, mxok))
+        self.assertEqual(seen, [])
+        # Swap growth credited to a reclaim: never negative, never above what the cgroup held.
+        self.assertEqual(tm.swapped_growth(100, 164, 1000), 64)
+        self.assertEqual(tm.swapped_growth(164, 100, 1000), 0)
+        self.assertEqual(tm.swapped_growth(0, 5000, 1000), 1000)
 
     def test_cg_reclaim_counts_freed_bytes_and_stays_in_our_tree(self):
         root = tm.user_root()
+        cg = root + "/app.slice/app-x.scope"
         cur = iter([900 * M, 600 * M])
+        swp = iter([100 * M, 380 * M])
         writes = []
         with patch.object(tm, "mem_current", side_effect=lambda cg: next(cur)), \
+                patch.object(tm, "swap_current", side_effect=lambda cg: next(swp)), \
                 patch.object(tm, "swap_free_mb", return_value=4096), \
                 patch.object(tm, "write_kernel_io", side_effect=lambda p, v: writes.append((p, v))), \
-                patch.object(tm, "_SWAPPINESS", [True]):
-            # 300 MiB dropped for a 256 MiB request: credited at most the request.
-            self.assertEqual(tm.cg_reclaim(root + "/app.slice/app-x.scope", 256 * M, 200), 256 * M)
-        self.assertEqual(writes, [(tm.CGROOT + root + "/app.slice/app-x.scope/memory.reclaim",
-                                   "%d swappiness=200" % (256 * M))])
+                patch.object(tm, "_SWAPPINESS", [True]), patch.object(tm, "_SWAPPINESS_MAX", [True]):
+            # 300 MiB dropped for a 256 MiB request: credited at most the
+            # request; 280 MiB of it went to swap.
+            self.assertEqual(tm.cg_reclaim_stats(cg, 256 * M, 200), (256 * M, 280 * M))
+        self.assertEqual(writes, [(tm.CGROOT + cg + "/memory.reclaim", "%d swappiness=200" % (256 * M))])
+        # An anonymous-only request is sent as `swappiness=max`...
+        writes = []
+        with patch.object(tm, "mem_current", return_value=900 * M), \
+                patch.object(tm, "swap_current", return_value=0), \
+                patch.object(tm, "swap_free_mb", return_value=4096), \
+                patch.object(tm, "write_kernel_io", side_effect=lambda p, v: writes.append(v)), \
+                patch.object(tm, "_SWAPPINESS", [True]), patch.object(tm, "_SWAPPINESS_MAX", [True]):
+            self.assertEqual(tm.cg_reclaim(cg, 64 * M, tm.SWAPPINESS_ANON_ONLY), 0)
+            self.assertTrue(tm.reclaim_possible(tm.SWAPPINESS_ANON_ONLY, 4096))
+        self.assertEqual(writes, ["%d swappiness=max" % (64 * M)])
+        # ...and not sent at all when zram/swap has no room left.
+        with patch.object(tm, "swap_free_mb", return_value=32), patch.object(tm, "write_kernel_io") as w, \
+                patch.object(tm, "_SWAPPINESS", [True]), patch.object(tm, "_SWAPPINESS_MAX", [True]):
+            self.assertEqual(tm.cg_reclaim_stats(cg, 64 * M, tm.SWAPPINESS_ANON_ONLY), (0, 0))
+            self.assertFalse(tm.reclaim_possible(tm.SWAPPINESS_ANON_ONLY, 32))
+            w.assert_not_called()
         with patch.object(tm, "write_kernel_io") as w:
             self.assertEqual(tm.cg_reclaim("/system.slice/x.service", 256 * M, 200), 0)
             w.assert_not_called()
@@ -1889,6 +1946,227 @@ class SignoffBlockers(unittest.TestCase):
         self.assertTrue(rp["per_idle_cap"] and rp["min_idle_s"] > 0)
         self.assertEqual(tm.gov_reclaim_chunk(2048 * tm.MIB, 4.0, 1024 * tm.MIB, "elevated", False, base16), 0)
         self.assertGreater(tm.gov_reclaim_chunk(2048 * tm.MIB, 4.0, 1024 * tm.MIB, "critical", False, base16), 0)
+
+
+class FakeCgroups:
+    """An in-memory cgroup v2 tree, {cgroup: {file: content}}. Switching the
+    cpu controller on in a cgroup gives its children their cpu.* files, as
+    the kernel does; a clamp reads back quantized."""
+    CPU = {"cpu.weight": "100", "cpu.uclamp.max": "max", "cpu.max": "max 100000"}
+
+    def __init__(self, tree):
+        self.t = tree
+        self.writes = []
+        self.deny = set()
+
+    def read_trim(self, path, cap=None):
+        if not path.startswith(tm.CGROOT + "/"):
+            return None
+        rel, _, name = path[len(tm.CGROOT):].rpartition("/")
+        return self.t.get(rel, {}).get(name)
+
+    def children(self, rel):
+        if rel not in self.t:
+            return None
+        pre = rel + "/"
+        return [k[len(pre):] for k in self.t if k.startswith(pre) and "/" not in k[len(pre):]]
+
+    def write(self, rel, name, value):
+        self.writes.append((rel, name, value))
+        if not tm.cg_path_ok(rel) or rel not in self.t or (rel, name) in self.deny:
+            return False
+        f = self.t[rel]
+        if name == "cgroup.subtree_control":
+            ctl = set(f.get(name, "").split())
+            if value == "+cpu":
+                if "cpu" not in f.get("cgroup.controllers", "").split():
+                    return False
+                ctl.add("cpu")
+                for c in self.children(rel):
+                    self.t[rel + "/" + c].update(self.CPU)
+            elif value == "-cpu":
+                ctl.discard("cpu")
+                for c in self.children(rel):
+                    for k in self.CPU:
+                        self.t[rel + "/" + c].pop(k, None)
+            else:
+                return False
+            f[name] = " ".join(sorted(ctl))
+            return True
+        if name not in f:
+            return False
+        f[name] = "46.09" if (name, value) == ("cpu.uclamp.max", "46.00") else value
+        return True
+
+
+class GovernorQos(unittest.TestCase):
+    """cpu.weight plans against a cgroup tree shaped like Omarchy's: Chrome
+    directly under app.slice, launcher apps inside app-graphical.slice, where
+    the cpu controller is off until someone asks for it."""
+
+    def setUp(self):
+        app = tm.user_root() + "/app.slice"
+        self.gfx = app + "/app-graphical.slice"
+        self.chrome = app + "/chrome.scope"
+        self.editor, self.idle, self.term = (self.gfx + "/" + n for n in ("editor.scope", "idle.scope", "ghostty.scope"))
+        self.fake = FakeCgroups({
+            app: {"cgroup.controllers": "cpu memory pids", "cgroup.subtree_control": "cpu memory pids"},
+            self.chrome: dict(FakeCgroups.CPU),
+            self.gfx: dict(FakeCgroups.CPU, **{"cgroup.controllers": "cpu memory pids",
+                                               "cgroup.subtree_control": "memory pids"}),
+            self.editor: {}, self.idle: {}, self.term: {},
+        })
+        self.plan = {self.gfx: (300, None), self.editor: (300, None),
+                     self.idle: (20, 46), self.chrome: (20, 46)}
+        tm.gov_write_state({})
+        for name, fn in (("read_trim", self.fake.read_trim), ("cg_write", self.fake.write),
+                         ("cg_children", self.fake.children)):
+            p = patch.object(tm, name, side_effect=fn)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(tm.sys, "stderr")
+        p.start()
+        self.addCleanup(p.stop)
+        with patch.object(tm.MemProfile, "current", return_value=tm.MemProfile.for_total_mb(16 * 1024)):
+            self.gov = tm.Governor()
+
+    def cpu(self, cg):
+        f = self.fake.t[cg]
+        return f.get("cpu.weight"), f.get("cpu.uclamp.max")
+
+    def controller_on(self):
+        return "cpu" in self.fake.t[self.gfx]["cgroup.subtree_control"].split()
+
+    def test_plan_is_applied_where_weights_count_and_fully_undone(self):
+        g = self.gov
+        applied = g._apply_qos_plan(self.plan)
+        self.assertEqual(applied, {self.gfx: (300, None), self.editor: (300, None),
+                                   self.idle: (20, 46), self.chrome: (20, 46)})
+        # The slice's cpu controller was switched on so its apps can be
+        # weighted; the boost carries no clamp, the demotions do.
+        self.assertTrue(self.controller_on())
+        self.assertEqual(g.saved_ctrl, {self.gfx})
+        self.assertEqual(self.cpu(self.gfx), ("300", "max"))
+        self.assertEqual(self.cpu(self.editor), ("300", "max"))
+        self.assertEqual(self.cpu(self.idle), ("20", "46.09"))
+        self.assertEqual(self.cpu(self.chrome), ("20", "46.09"))
+        self.assertEqual(self.cpu(self.term), ("100", "max"))
+        # Ownership is on disk for the next start to undo.
+        st = tm.gov_state()
+        self.assertEqual(st["saved_ctrl"], [self.gfx])
+        self.assertEqual(st["saved_cpu"][self.chrome], {"orig": "100", "wrote": 20})
+        self.assertEqual(st["saved_uclamp"][self.idle], {"orig": "max", "wrote": "46.09"})
+        # The same plan again writes nothing.
+        n = len(self.fake.writes)
+        self.assertEqual(g._apply_qos_plan(self.plan), applied)
+        self.assertEqual(len(self.fake.writes), n)
+        # Nothing targeted any more: weights and clamps go back at once...
+        self.assertEqual(g._apply_qos_plan({}), {})
+        for cg in (self.gfx, self.editor, self.idle, self.chrome, self.term):
+            self.assertEqual(self.cpu(cg), ("100", "max"), cg)
+        self.assertEqual((g.saved_cpu, g.saved_uclamp), ({}, {}))
+        # ...and the controller after QOS_IDLE_TICKS quiet ticks.
+        for _ in range(tm.QOS_IDLE_TICKS - 2):
+            g._apply_qos_plan({})
+        self.assertTrue(self.controller_on())
+        g._apply_qos_plan({})
+        self.assertFalse(self.controller_on())
+        self.assertEqual(self.cpu(self.editor), (None, None))
+        self.assertEqual(g.saved_ctrl, set())
+        self.assertEqual(tm.gov_state()["saved_ctrl"], [])
+
+    def test_a_demotion_that_ends_drops_only_its_clamp(self):
+        g = self.gov
+        g._apply_qos_plan({self.chrome: (20, 46)})
+        self.assertEqual(self.cpu(self.chrome), ("20", "46.09"))
+        # Memory pressure is over but the CPUs are still contended: the
+        # weight stays, the clamp goes.
+        self.assertEqual(g._apply_qos_plan({self.chrome: (20, None)}), {self.chrome: (20, None)})
+        self.assertEqual(self.cpu(self.chrome), ("20", "max"))
+        self.assertEqual(g.saved_uclamp, {})
+        # Chrome gets the focus: boosted, the original weight still on record.
+        self.assertEqual(g._apply_qos_plan({self.chrome: (300, None)}), {self.chrome: (300, None)})
+        self.assertEqual(self.cpu(self.chrome), ("300", "max"))
+        self.assertEqual(g.saved_cpu[self.chrome], ("100", 300))
+
+    def test_settings_of_others_are_left_alone(self):
+        g, f = self.gov, self.fake.t
+        # A weight the user or systemd set is never replaced.
+        f[self.chrome]["cpu.weight"] = "50"
+        self.assertEqual(g._apply_qos_plan({self.chrome: (20, None)}), {})
+        self.assertEqual((self.cpu(self.chrome)[0], g.saved_cpu), ("50", {}))
+        # One of ours that changed since is theirs now: not restored.
+        f[self.chrome]["cpu.weight"] = "100"
+        g._apply_qos_plan({self.chrome: (20, None)})
+        f[self.chrome]["cpu.weight"] = "70"
+        g._apply_qos_plan({})
+        self.assertEqual((self.cpu(self.chrome)[0], g.saved_cpu), ("70", {}))
+        # A controller that cannot be switched on is not retried, and
+        # nothing is recorded as ours.
+        self.fake.deny.add((self.gfx, "cgroup.subtree_control"))
+        self.assertEqual(g._apply_qos_plan({self.editor: (300, None)}), {})
+        self.assertEqual((g.saved_ctrl, g.ctrl_failed), (set(), {self.gfx}))
+        n = len(self.fake.writes)
+        g._apply_qos_plan({self.editor: (300, None)})
+        self.assertEqual(len(self.fake.writes), n)
+        # Nor one the slice does not have.
+        g.ctrl_failed.clear()
+        self.fake.deny.clear()
+        f[self.gfx]["cgroup.controllers"] = "memory pids"
+        self.assertEqual(g._apply_qos_plan({self.editor: (300, None)}), {})
+        self.assertFalse(self.controller_on())
+        # Outside app.slice the controller is never ours to switch on: a
+        # cgroup that cannot be weighted there is skipped.
+        bg = tm.user_root() + "/background.slice"
+        f[bg] = {"cgroup.controllers": "cpu memory pids", "cgroup.subtree_control": "memory pids"}
+        f[bg + "/x.scope"] = {}
+        n = len(self.fake.writes)
+        self.assertEqual(g._apply_qos_plan({bg + "/x.scope": (25, None)}), {})
+        self.assertEqual(len(self.fake.writes), n)
+        self.assertEqual(g.saved_ctrl, set())
+
+    def test_release_restores_everything_after_a_crash(self):
+        self.gov._apply_qos_plan(self.plan)
+        # The daemon dies here; the next start (and `governor-release`)
+        # work from governor.json alone: 4 weights, 2 clamps, 1 controller.
+        self.assertEqual(tm.governor_release(), 7)
+        for cg in (self.gfx, self.chrome):
+            self.assertEqual(self.cpu(cg), ("100", "max"), cg)
+        self.assertFalse(self.controller_on())
+        st = tm.gov_state()
+        self.assertEqual((st["saved_cpu"], st["saved_uclamp"], st["saved_ctrl"]), ({}, {}, []))
+        self.assertEqual(tm.governor_release(), 0)
+        # A controller whose children now carry someone else's CPU setting
+        # stays on: switching it off would drop that setting.
+        tm.Governor()._apply_qos_plan(self.plan)
+        self.fake.t[self.term]["cpu.weight"] = "500"
+        self.assertEqual(tm.governor_release(), 6)
+        self.assertTrue(self.controller_on())
+        self.assertEqual(self.cpu(self.term), ("500", "max"))
+        self.assertEqual(self.cpu(self.editor), ("100", "max"))
+
+    def test_status_carries_the_new_signals_and_drops_the_old_ones(self):
+        g = self.gov
+        g.fc_guard, g.cpu_busy, g.refault_rate, g.reclaimed = True, True, 5.26, 300 * M
+        g.write_status([], [("a.scope", "chrome", 20, 46)])
+        st = tm.governor_status()
+        self.assertEqual((st["filecache_guard"], st["cpu_busy"], st["refault_mb_s"], st["reclaimed_mb"]),
+                         (True, True, 5.3, 300))
+        self.assertEqual(st["napped"], [{"unit": "a.scope", "name": "chrome", "weight": 20, "uclamp": 46}])
+        self.assertFalse({"fg_low_mb", "fg_unit"} & set(st))
+        # Hostile or stale values never reach the UI.
+        tm.gov_write_state({"level": "calm", "refault_mb_s": float("inf"), "cpu_busy": "yes",
+                            "filecache_guard": 1})
+        st = tm.governor_status()
+        self.assertEqual((st["refault_mb_s"], st["cpu_busy"], st["filecache_guard"]), (0.0, False, False))
+        # memory.low written by the removed focused-app protection is still
+        # put back once, on upgrade.
+        cg = tm.user_root() + "/app.slice"
+        self.fake.t[cg]["memory.low"] = str(256 * M)
+        tm.gov_write_state({"saved_low": {cg: {"orig": "0", "wrote": 256 * M}}})
+        self.assertEqual(tm.governor_release(), 1)
+        self.assertEqual(self.fake.t[cg]["memory.low"], "0")
+        self.assertNotIn("saved_low", tm.gov_state())
 
 
 if __name__ == "__main__":

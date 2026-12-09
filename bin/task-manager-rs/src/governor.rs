@@ -9,9 +9,9 @@
 //! user@UID.service subtree is delegated to the user, no root needed):
 //!
 //! * batch (windowless scopes: agents, builds) -> memory.high, tightened a
-//!   few % per tick while pressure is elevated, plus memory.reclaim with
-//!   swappiness=180 so their cold anonymous pages reach zram even though
-//!   Omarchy sets vm.swappiness=1;
+//!   few % per tick while pressure is elevated, plus an anonymous-only
+//!   memory.reclaim (`swappiness=max`) so their cold anonymous pages reach
+//!   zram even though Omarchy sets vm.swappiness=1;
 //! * services (windowless .service units) -> squeezed only when critical,
 //!   gently reclaimed when elevated;
 //! * helpers (windowless scopes of a windowed app: a browser's renderers) ->
@@ -22,6 +22,11 @@
 //! * the session (compositor, shell), the focused window's own scope and
 //!   anything frozen by us are never touched.
 //!
+//! CPU follows the same idea with cpu.weight (see `qos_policy` and
+//! `plan_cpu_weights`): while memory or the CPUs are contended, the focused
+//! app outweighs batch work; under memory pressure, idle apps with no window
+//! on screen are napped as well.
+//!
 //! Every limit we set is recorded in governor.json with the value it
 //! replaced, and restored when pressure clears, on daemon start, and by
 //! `task-manager governor-release`, and when the shell that runs the
@@ -31,7 +36,7 @@ use crate::json::{Map, Value};
 use crate::{
     cg_reclaim, cg_write, clients, comm, file_cache_mb, focus_state, marker_units, mem_info,
     monitors, pref_num, pref_str, read_trim, runtime, swap_free_mb, user_root, vm_swappiness,
-    FocusState, CGROOT, EXCLUDE_COMMS,
+    FocusState, CGROOT, EXCLUDE_COMMS, SWAPPINESS_ANON_ONLY,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -46,28 +51,49 @@ const SELF_PSI_HOLD: f64 = 25.0;
 pub const SELF_PSI_NO_RECLAIM: f64 = 10.0;
 /// Tighter refault cutoff during elevated pressure: stop before thrashing.
 pub const SELF_PSI_NO_RECLAIM_ELEVATED: f64 = 3.0;
-/// Per-leaf proactive reclaim chunk cap per tick (calm file-cache guard / elevated / critical).
+/// Per-leaf proactive reclaim chunk cap per tick (calm refault guard / elevated / critical).
 const RECLAIM_CHUNK_CALM: u64 = 32 * MIB;
 const RECLAIM_CHUNK_ELEVATED: u64 = 64 * MIB;
 const RECLAIM_CHUNK_CRITICAL: u64 = 128 * MIB;
-/// Per-tick calm budget when protecting clean file/.text cache under low swappiness.
+/// Per-tick calm budget while the kernel is re-reading file cache it evicted.
 const BUDGET_CALM_FILECACHE: u64 = 128 * MIB;
+/// File refault rate (MiB/s, smoothed) that turns the calm guard on and off,
+/// per governorProfile. A refault is a file page read back from disk soon
+/// after being evicted: the kernel is discarding cache that is still in use.
+pub const REFAULT_ON_AUTO: f64 = 4.0;
+pub const REFAULT_OFF_AUTO: f64 = 1.0;
+pub const REFAULT_ON_PROACTIVE: f64 = 2.0;
+pub const REFAULT_OFF_PROACTIVE: f64 = 0.5;
+/// Weight of the newest sample in the smoothed refault rate (2 s ticks).
+const REFAULT_SMOOTHING: f64 = 0.4;
+/// CPU pressure (`some avg10` of /proc/pressure/cpu, % of time a runnable
+/// task waited for a CPU) that turns CPU QoS on and off without any memory
+/// pressure, per governorProfile.
+pub const CPU_BUSY_ON_AUTO: f64 = 20.0;
+pub const CPU_BUSY_OFF_AUTO: f64 = 10.0;
+pub const CPU_BUSY_ON_PROACTIVE: f64 = 10.0;
+pub const CPU_BUSY_OFF_PROACTIVE: f64 = 5.0;
+/// Ticks without any QoS target before a cpu controller we enabled is
+/// switched back off (15 ticks = 30 s: a compositor hiccup must not flap it).
+const QOS_IDLE_TICKS: u32 = 15;
 /// Linux cgroup v2 App Nap / QoS cpu.weight targets (default = 100).
 pub const CPU_WEIGHT_FOREGROUND: u64 = 300;
 pub const CPU_WEIGHT_NAPPED: u64 = 20;
 pub const CPU_WEIGHT_BATCH_ELEVATED: u64 = 25;
 pub const CPU_WEIGHT_BATCH_CRITICAL: u64 = 10;
-pub const CPU_WEIGHT_SERVICE_ELEVATED: u64 = 25;
-pub const CPU_WEIGHT_SERVICE_CRITICAL: u64 = 15;
 /// How long a leaf's peak usage keeps protecting it (floor = peak / 2).
 const PEAK_WINDOW: Duration = Duration::from_secs(120);
 /// Emergency sweep: one memory.reclaim write, and the wall-clock deadline.
 const SWEEP_CHUNK: u64 = 256 * MIB;
 const SWEEP_DEADLINE: Duration = Duration::from_millis(1500);
-/// memory.reclaim swappiness (Linux 6.8+): how hard anonymous pages are
-/// preferred over file cache. vm.swappiness is 1 on Omarchy (>= 12 GB),
-/// which leaves Chrome/Electron/Rust heaps resident without these.
-pub const SWAPPINESS_ELEVATED: u32 = 180;
+/// memory.reclaim swappiness. vm.swappiness is 1 on Omarchy, which leaves
+/// Chrome/Electron/Rust heaps resident while file cache is evicted.
+/// Proactive reclaim (calm guard, elevated, batch) is anonymous-only: it
+/// exists to compress cold heaps, and dropping file cache neither raises
+/// MemAvailable nor spares the app a disk read when the user returns.
+/// Critical reclaim and the emergency sweep use 200: anonymous first, then
+/// the leaf's file pages, so what must go comes from idle apps.
+pub const SWAPPINESS_ELEVATED: u32 = SWAPPINESS_ANON_ONLY;
 pub const SWAPPINESS_CRITICAL: u32 = 200;
 /// Interpreters, shells and launchers: sharing one of these names with a
 /// window says nothing about being that app (a build's `bash`/`python3`
@@ -560,46 +586,55 @@ pub fn reclaim_chunk(cur: u64, self_psi: f64, budget_left: u64, level: Level, ge
     (cur / 20).min(max).min(budget_left)
 }
 
-// ---------- macOS-inspired file-cache guard, App Nap QoS, & foreground memory.low ----------
+// ---------- refault guard and CPU QoS (App Nap) ----------
 
-/// Target clean file + executable (.text) cache floor (% of total RAM) when
-/// vm.swappiness <= 10 would otherwise evict binaries before using free zram.
-pub fn filecache_floor_pct(total_mb: u64, mode: &str) -> f64 {
+/// (on, off) file-refault thresholds in MiB/s for this governorProfile; None
+/// when the calm guard never runs (conservative, off).
+pub fn refault_thresholds(mode: &str) -> Option<(f64, f64)> {
     match mode {
-        "proactive" => 22.0,
-        "auto" => {
-            if total_mb <= 20480 {
-                18.0
-            } else {
-                14.0
-            }
-        }
-        _ => 0.0,
+        "proactive" => Some((REFAULT_ON_PROACTIVE, REFAULT_OFF_PROACTIVE)),
+        "auto" => Some((REFAULT_ON_AUTO, REFAULT_OFF_AUTO)),
+        _ => None,
     }
 }
 
-/// True when low vm.swappiness has eroded clean file/.text cache below the
-/// healthy floor while >= 1 GiB of swap/zram sits free.
-pub fn filecache_low(
-    total_mb: u64,
-    file_cache_mb: u64,
-    mode: &str,
-    swappiness: Option<u32>,
-    free_swap_mb: u64,
-) -> bool {
-    let floor = filecache_floor_pct(total_mb, mode);
-    if floor <= 0.0 || total_mb == 0 || free_swap_mb < 1024 {
-        return false;
+/// File refault rate in MiB/s between two readings of
+/// `workingset_refault_file`; 0 when the counter went backwards or no time
+/// passed.
+pub fn refault_rate_mb_s(prev_pages: u64, cur_pages: u64, dt_s: f64, page_bytes: u64) -> f64 {
+    if dt_s <= 0.0 || cur_pages < prev_pages {
+        return 0.0;
     }
-    if !swappiness.is_some_and(|s| s <= 10) {
-        return false;
-    }
-    (file_cache_mb as f64 * 100.0 / total_mb as f64) < floor
+    (cur_pages - prev_pages) as f64 * page_bytes as f64 / MIB as f64 / dt_s
 }
 
-/// Calm-mode reclaim policy when the file-cache guard triggers: gently push
-/// cold anonymous pages from idle batch/helper/app scopes to zram before
-/// executable .text pages start refaulting from disk.
+/// Smoothed refault rate after one more sample.
+pub fn refault_smooth(prev: f64, sample: f64) -> f64 {
+    prev + (sample - prev) * REFAULT_SMOOTHING
+}
+
+/// Calm-mode guard: true while the kernel keeps re-reading file cache it
+/// just evicted and there is room in swap/zram to compress cold heaps into
+/// instead. Low vm.swappiness is what makes the kernel drop cache first, so
+/// the guard only runs under it. Hysteresis on the profile's thresholds.
+///
+/// It used to trigger on "file cache below 18% of RAM", a floor taken from
+/// macOS three minutes after boot. In steady state the same Mac keeps 13-14%
+/// with no trouble, and a low cache with free RAM is not erosion at all; the
+/// refault rate measures the damage itself.
+pub fn refault_guard(prev: bool, rate_mb_s: f64, mode: &str, swappiness: Option<u32>, free_swap_mb: u64) -> bool {
+    let Some((on, off)) = refault_thresholds(mode) else {
+        return false;
+    };
+    if free_swap_mb < 1024 || !swappiness.is_some_and(|s| s <= 10) {
+        return false;
+    }
+    rate_mb_s >= if prev { off } else { on }
+}
+
+/// Calm-mode reclaim policy while the refault guard is on: gently compress
+/// cold anonymous pages of idle batch/helper/app scopes so the kernel stops
+/// evicting file cache that is still in use.
 pub fn calm_filecache_reclaim(class: Class, app_focused: bool, p: &MemProfile) -> Option<ReclaimPolicy> {
     if app_focused {
         return None;
@@ -622,9 +657,13 @@ pub fn calm_filecache_reclaim(class: Class, app_focused: bool, p: &MemProfile) -
     }
 }
 
-/// Compute E-core `cpu.uclamp.max` percentage from per-CPU `cpu_capacity`
+/// Efficiency-core `cpu.uclamp.max` percentage from per-CPU `cpu_capacity`
 /// readings (ARM64/Apple Silicon heterogeneous P+E topologies). Returns None
 /// when all CPUs are homogeneous.
+///
+/// cpu.uclamp.max is a utilization clamp, not an affinity: it caps the
+/// frequency the group asks for and stops its tasks from counting as too big
+/// for an efficiency core. It does not pin them there.
 pub fn ecore_uclamp_from_caps(caps: &[u64]) -> Option<u32> {
     let min = caps.iter().copied().filter(|&c| c > 0).min()?;
     let max = caps.iter().copied().max()?;
@@ -635,7 +674,7 @@ pub fn ecore_uclamp_from_caps(caps: &[u64]) -> Option<u32> {
     Some(pct)
 }
 
-/// Cached E-core uclamp cap for this machine (None on homogeneous CPUs).
+/// Cached efficiency-core uclamp cap for this machine (None on homogeneous CPUs).
 pub fn ecore_uclamp_pct() -> Option<u32> {
     static UCLAMP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *UCLAMP.get_or_init(|| {
@@ -664,6 +703,24 @@ pub fn ecore_uclamp_pct() -> Option<u32> {
     })
 }
 
+/// CPU QoS gate without memory pressure: hysteresis on CPU pressure
+/// (`some avg10`). Conservative and off never open it.
+pub fn cpu_busy_next(prev: bool, cpu_psi_some: f64, mode: &str) -> bool {
+    let (on, off) = match mode {
+        "proactive" => (CPU_BUSY_ON_PROACTIVE, CPU_BUSY_OFF_PROACTIVE),
+        "auto" => (CPU_BUSY_ON_AUTO, CPU_BUSY_OFF_AUTO),
+        _ => return false,
+    };
+    cpu_psi_some >= if prev { off } else { on }
+}
+
+/// A window is on screen when it is pinned or its workspace is the active
+/// (or open special) workspace of some monitor. `active` holds
+/// (active workspace id, special workspace id or 0) per monitor.
+pub fn window_shown(ws: i64, pinned: bool, active: &[(i64, i64)]) -> bool {
+    pinned || active.iter().any(|&(a, special)| a == ws || (special != 0 && special == ws))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QosTarget {
     pub cpu_weight: Option<u64>,
@@ -674,84 +731,130 @@ impl QosTarget {
     pub const NONE: QosTarget = QosTarget { cpu_weight: None, uclamp_max_pct: None };
 }
 
-/// macOS App Nap / QoS policy for one leaf cgroup.
-/// - Focused app gets boosted `cpu.weight` under pressure (never uclamp-capped).
-/// - Batch builds & unfocused services yield CPU + confine to E-cores under pressure.
-/// - Unfocused non-terminal Interactive/Helper apps enter App Nap after their
-///   idle delay (and wake immediately on focus).
+/// What the desktop says about a leaf, for `qos_policy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QosFacts {
+    /// The leaf or its app (same comm) holds the focus.
+    pub app_focused: bool,
+    /// The leaf's app has a window on screen (see `window_shown`).
+    pub app_visible: bool,
+    /// Terminals and the audio stack: never napped.
+    pub exempt_from_nap: bool,
+    /// Seconds since the leaf (or its app) last had the focus.
+    pub idle_s: u64,
+}
+
+/// CPU QoS for one leaf cgroup, in the spirit of macOS App Nap.
+/// - The focused app is boosted (never clamped) while memory is under
+///   pressure OR the CPUs are contended (`cpu_busy`): a parallel build with
+///   plenty of free RAM is the common case.
+/// - Batch work yields CPU in the same two cases. Under CPU contention alone
+///   it yields by weight only: a weight costs a build nothing while nobody
+///   else wants the CPU, whereas the clamp would slow it down regardless.
+/// - Interactive/Helper apps are napped under memory pressure (or, in
+///   `proactive`, after a long idle) and only with no window on screen: on a
+///   tiling desktop an unfocused window is often still in use (a video next
+///   to the editor), and macOS only naps occluded apps too.
+/// - Services are never demoted: an input method or a desktop portal is a
+///   `.service` as well, and nothing tells those from a batch daemon.
 pub fn qos_policy(
     class: Class,
     level: Level,
-    app_focused: bool,
-    exempt_from_nap: bool,
-    idle_s: u64,
+    cpu_busy: bool,
+    f: QosFacts,
     p: &MemProfile,
     mode: &str,
     ecore_uclamp: Option<u32>,
 ) -> QosTarget {
-    if mode == "off" || class == Class::Protected {
+    if mode == "off" {
         return QosTarget::NONE;
     }
+    let pressured = level != Level::Calm;
+    let low = |w| QosTarget { cpu_weight: Some(w), uclamp_max_pct: ecore_uclamp };
     match class {
         Class::Foreground => {
-            if level != Level::Calm {
+            if pressured || cpu_busy {
                 QosTarget { cpu_weight: Some(CPU_WEIGHT_FOREGROUND), uclamp_max_pct: None }
             } else {
                 QosTarget::NONE
             }
         }
         Class::Batch => match level {
+            Level::Critical => low(CPU_WEIGHT_BATCH_CRITICAL),
+            Level::Elevated => low(CPU_WEIGHT_BATCH_ELEVATED),
+            Level::Calm if cpu_busy => {
+                QosTarget { cpu_weight: Some(CPU_WEIGHT_BATCH_ELEVATED), uclamp_max_pct: None }
+            }
             Level::Calm => QosTarget::NONE,
-            Level::Elevated => {
-                QosTarget { cpu_weight: Some(CPU_WEIGHT_BATCH_ELEVATED), uclamp_max_pct: ecore_uclamp }
-            }
-            Level::Critical => {
-                QosTarget { cpu_weight: Some(CPU_WEIGHT_BATCH_CRITICAL), uclamp_max_pct: ecore_uclamp }
-            }
         },
-        Class::Service => {
-            if app_focused || level == Level::Calm {
-                QosTarget::NONE
-            } else if level == Level::Critical {
-                QosTarget { cpu_weight: Some(CPU_WEIGHT_SERVICE_CRITICAL), uclamp_max_pct: ecore_uclamp }
-            } else {
-                QosTarget { cpu_weight: Some(CPU_WEIGHT_SERVICE_ELEVATED), uclamp_max_pct: ecore_uclamp }
-            }
-        }
         Class::Interactive | Class::Helper => {
-            if app_focused || exempt_from_nap {
+            if f.app_focused || f.exempt_from_nap || f.app_visible {
                 return QosTarget::NONE;
             }
             let min_idle = match level {
                 Level::Critical => p.idle_critical_s,
                 Level::Elevated => p.idle_elevated_s,
-                Level::Calm => {
-                    if mode == "proactive" {
-                        p.idle_elevated_s.saturating_mul(2)
-                    } else {
-                        return QosTarget::NONE;
-                    }
-                }
+                Level::Calm if mode == "proactive" => p.idle_elevated_s.saturating_mul(2),
+                Level::Calm => return QosTarget::NONE,
             };
-            if idle_s >= min_idle {
-                QosTarget { cpu_weight: Some(CPU_WEIGHT_NAPPED), uclamp_max_pct: ecore_uclamp }
+            if f.idle_s >= min_idle {
+                low(CPU_WEIGHT_NAPPED)
             } else {
                 QosTarget::NONE
             }
         }
-        Class::Protected => QosTarget::NONE,
+        Class::Service | Class::Protected => QosTarget::NONE,
     }
 }
 
-/// Dynamic `memory.low` protection for the focused `app.slice` leaf during
-/// pressure. Capped at `parent_low / 3` so `session.slice` (compositor/shell)
-/// keeps at least 75% of the delegated `user@UID.service/memory.low` budget.
-pub fn fg_memory_low(parent_low: u64, focused_cur: u64, level: Level) -> Option<u64> {
-    if level == Level::Calm || parent_low < 128 * MIB || focused_cur < 64 * MIB {
-        return None;
+fn parent_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
+}
+
+/// Where each CPU target goes. A weight only ranks a cgroup among its
+/// siblings, so a leaf nested in a slice (Omarchy puts launcher apps in
+/// app-graphical.slice, T3 Code its agents three slices deep) must be
+/// weighted where its group meets the other apps:
+/// * a slice whose leaves all want the same target gets it once, at the
+///   highest such slice below `app_slice`;
+/// * a boosted leaf (the focused app) also boosts every mixed slice above
+///   it, so its group outweighs the other top-level apps.
+///
+/// `targets` holds every live leaf (NONE = leave alone); leaves outside
+/// `app_slice` are weighted in place.
+pub fn plan_cpu_weights(targets: &BTreeMap<String, QosTarget>, app_slice: &str) -> BTreeMap<String, QosTarget> {
+    let prefix = format!("{app_slice}/");
+    let uniform = |node: &str, t: QosTarget| {
+        let under = format!("{node}/");
+        targets.iter().filter(|(k, _)| k.starts_with(&under)).all(|(_, x)| *x == t)
+    };
+    let mut plan = BTreeMap::new();
+    for (leaf, t) in targets {
+        let Some(w) = t.cpu_weight else {
+            continue;
+        };
+        if !leaf.starts_with(&prefix) {
+            plan.insert(leaf.clone(), *t);
+            continue;
+        }
+        let mut node = leaf.as_str();
+        loop {
+            let parent = parent_of(node);
+            if parent == app_slice || !parent.starts_with(&prefix) || !uniform(parent, *t) {
+                break;
+            }
+            node = parent;
+        }
+        plan.insert(node.to_string(), *t);
+        if w > 100 {
+            let mut anc = parent_of(node);
+            while anc != app_slice && anc.starts_with(&prefix) {
+                plan.entry(anc.to_string()).or_insert(*t);
+                anc = parent_of(anc);
+            }
+        }
     }
-    let target = (parent_low / 3).min(focused_cur / 2).max(64 * MIB) & !(64 * 1024 - 1);
-    if target == 0 { None } else { Some(target) }
+    plan
 }
 
 fn uclamp_eq(live: Option<&str>, wrote: &str) -> bool {
@@ -804,15 +907,68 @@ fn read_high(rel: &str) -> Option<u64> {
     read_trim(&format!("{CGROOT}{rel}/memory.high")).and_then(|s| s.parse().ok())
 }
 
+/// `some avg10` of a pressure file (PSI format).
+fn psi_some_avg10(text: &str) -> Option<f64> {
+    text.lines()
+        .find(|l| l.starts_with("some"))
+        .and_then(|l| l.split_whitespace().find_map(|t| t.strip_prefix("avg10=")))
+        .and_then(|v| v.parse().ok())
+}
+
 fn self_psi(rel: &str) -> f64 {
     read_trim(&format!("{CGROOT}{rel}/memory.pressure"))
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("some"))
-                .and_then(|l| l.split_whitespace().find_map(|t| t.strip_prefix("avg10=")))
-                .and_then(|v| v.parse().ok())
-        })
+        .and_then(|s| psi_some_avg10(&s))
         .unwrap_or(0.0)
+}
+
+/// System CPU pressure (0 when PSI is unavailable).
+fn cpu_psi_some() -> f64 {
+    read_trim("/proc/pressure/cpu").and_then(|s| psi_some_avg10(&s)).unwrap_or(0.0)
+}
+
+/// Cumulative `workingset_refault_file` of /proc/vmstat, in pages.
+fn parse_refault_file(vmstat: &str) -> Option<u64> {
+    vmstat
+        .lines()
+        .find_map(|l| l.strip_prefix("workingset_refault_file "))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+fn refault_file_pages() -> Option<u64> {
+    read_trim("/proc/vmstat").and_then(|s| parse_refault_file(&s))
+}
+
+fn has_controller(rel: &str, file: &str, name: &str) -> bool {
+    read_trim(&format!("{CGROOT}{rel}/{file}")).is_some_and(|s| s.split_whitespace().any(|c| c == name))
+}
+
+/// True when no child of `rel` carries a CPU setting (weight, quota, clamp)
+/// other than the defaults: switching the controller off would drop it.
+fn children_cpu_default(rel: &str) -> bool {
+    let Ok(rd) = fs::read_dir(format!("{CGROOT}{rel}")) else {
+        return false;
+    };
+    for e in rd.flatten() {
+        if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let child = format!("{rel}/{}", e.file_name().to_string_lossy());
+        if read_cpu_weight(&child).is_some_and(|w| w != 100)
+            || read_uclamp_max(&child).is_some_and(|u| u != "max")
+            || read_trim(&format!("{CGROOT}{child}/cpu.max")).is_some_and(|m| !m.starts_with("max"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Switch off a cpu controller we enabled, unless it is already off or a
+/// child now carries a CPU setting that is not ours to drop.
+fn disable_cpu_controller(rel: &str) -> bool {
+    has_controller(rel, "cgroup.subtree_control", "cpu")
+        && children_cpu_default(rel)
+        && cg_write(rel, "cgroup.subtree_control", "-cpu")
 }
 
 fn procs(rel: &str) -> Vec<u64> {
@@ -856,6 +1012,12 @@ fn write_mem_low(rel: &str, value: &str) -> bool {
     cg_write(rel, "memory.low", value)
 }
 
+/// False only when the cgroup is known to be gone (an unreadable one may
+/// still hold a setting of ours).
+fn still_there(rel: &str) -> bool {
+    crate::cg_exists(rel) != Some(false)
+}
+
 fn unit_of(rel: &str) -> String {
     rel.rsplit('/').next().unwrap_or(rel).to_string()
 }
@@ -880,6 +1042,9 @@ struct Desktop {
     blind: bool,
     windowed: BTreeSet<u64>,
     windowed_comms: BTreeSet<String>,
+    /// Pids (and their non-generic comms) with a window on screen.
+    visible: BTreeSet<u64>,
+    visible_comms: BTreeSet<String>,
     focus_state: FocusState,
     focus: Option<u64>,
     focus_comm: Option<String>,
@@ -887,7 +1052,19 @@ struct Desktop {
 
 fn desktop() -> Desktop {
     let mons = monitors();
-    let windowed: BTreeSet<u64> = clients(&mons).iter().map(|w| w.pid).collect();
+    let wins = clients(&mons);
+    let windowed: BTreeSet<u64> = wins.iter().map(|w| w.pid).collect();
+    let active: Vec<(i64, i64)> = mons.iter().map(|m| (m.ws, m.special_ws)).collect();
+    let visible: BTreeSet<u64> = wins
+        .iter()
+        .filter(|w| window_shown(w.ws, w.pinned, &active))
+        .map(|w| w.pid)
+        .collect();
+    let visible_comms: BTreeSet<String> = visible
+        .iter()
+        .map(|p| comm(*p))
+        .filter(|c| !GENERIC_COMMS.contains(&c.as_str()))
+        .collect();
     // No compositor answer (restarting, hung, stale signature) = we cannot
     // tell windows from background: everything would look like batch.
     let blind = mons.is_empty() || windowed.is_empty();
@@ -902,7 +1079,7 @@ fn desktop() -> Desktop {
     let focus_state = focus_state();
     let focus = focus_state.pid();
     let focus_comm = focus.map(comm).filter(|c| !GENERIC_COMMS.contains(&c.as_str()));
-    Desktop { blind, windowed, windowed_comms, focus_state, focus, focus_comm }
+    Desktop { blind, windowed, windowed_comms, visible, visible_comms, focus_state, focus, focus_comm }
 }
 
 impl Desktop {
@@ -913,6 +1090,11 @@ impl Desktop {
         let win_pid = pids.iter().any(|p| self.windowed.contains(p));
         let win_comm = comms.iter().any(|c| self.windowed_comms.contains(c));
         (classify(rel, comms, focus_pid, win_pid, win_comm), focus_pid, app_focused)
+    }
+
+    /// The leaf, or its app (same comm), has a window on screen.
+    fn app_visible(&self, pids: &[u64], comms: &[String]) -> bool {
+        pids.iter().any(|p| self.visible.contains(p)) || comms.iter().any(|c| self.visible_comms.contains(c))
     }
 }
 
@@ -987,6 +1169,25 @@ fn load_saved_str(v: &Value, key: &str) -> OwnedStr {
     out
 }
 
+/// Slices whose cpu controller we switched on.
+fn load_saved_ctrl(v: &Value) -> BTreeSet<String> {
+    v.get("saved_ctrl")
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .take(256)
+                .filter_map(|e| e.as_str())
+                .filter(|k| crate::cg_path_ok(k))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn ctrl_json(ctrl: &BTreeSet<String>) -> Value {
+    Value::from(ctrl.iter().map(|k| Value::from(k.as_str())).collect::<Vec<Value>>())
+}
+
 fn saved_json(saved: &Owned) -> Value {
     let m: Map = saved
         .iter()
@@ -1011,7 +1212,10 @@ pub fn release_all() -> usize {
     let saved = load_saved_u64(&v, "saved", "max");
     let saved_cpu = load_saved_u64(&v, "saved_cpu", "100");
     let saved_uclamp = load_saved_str(&v, "saved_uclamp");
+    // memory.low written by an earlier version (the focused-app protection,
+    // since removed): still restored so an upgrade leaves nothing behind.
     let saved_low = load_saved_u64(&v, "saved_low", "0");
+    let saved_ctrl = load_saved_ctrl(&v);
     let skip: BTreeSet<String> = marker_units().into_iter().collect();
     let mut n = 0;
     for (rel, (orig, wrote)) in &saved {
@@ -1049,18 +1253,24 @@ pub fn release_all() -> usize {
             n += 1;
         }
     }
+    // Last: the weights above live in files the controller provides.
+    for rel in &saved_ctrl {
+        if disable_cpu_controller(rel) {
+            n += 1;
+        }
+    }
     write_state(&json!({
         "level": "calm",
         "enabled": true,
         "saved": json!({}),
         "saved_cpu": json!({}),
         "saved_uclamp": json!({}),
-        "saved_low": json!({}),
+        "saved_ctrl": Vec::<Value>::new(),
         "limited": Vec::<Value>::new(),
         "napped": Vec::<Value>::new(),
         "filecache_guard": false,
-        "fg_low_mb": 0,
-        "fg_unit": "",
+        "refault_mb_s": 0.0,
+        "cpu_busy": false,
         "reclaimed_mb": 0
     }));
     n
@@ -1082,14 +1292,27 @@ pub struct Governor {
     saved: Owned,
     saved_cpu: Owned,
     saved_uclamp: OwnedStr,
-    saved_low: Owned,
+    /// Slices whose cpu controller we switched on to weight their children.
+    saved_ctrl: BTreeSet<String>,
     last_focus: BTreeMap<String, Instant>,
     /// Bytes reclaimed from a leaf since it (or its app) was last focused.
     idle_reclaimed: BTreeMap<String, u64>,
     /// (peak memory.current, when it was set): decays after PEAK_WINDOW.
     recent_peak: BTreeMap<String, (u64, Instant)>,
     started: Instant,
+    /// Bytes that went to swap/zram through our reclaim requests.
     reclaimed_total: u64,
+    /// CPU QoS gate without memory pressure (hysteresis on CPU pressure).
+    cpu_busy: bool,
+    /// Last `workingset_refault_file` reading, and the smoothed rate (MiB/s).
+    refault_prev: Option<(u64, Instant)>,
+    refault_rate: f64,
+    /// Calm refault guard (hysteresis).
+    fc_guard: bool,
+    /// Consecutive ticks without any QoS target.
+    qos_idle_ticks: u32,
+    /// Slices whose cpu controller could not be switched on (not retried).
+    ctrl_failed: BTreeSet<String>,
 }
 
 impl Governor {
@@ -1106,12 +1329,18 @@ impl Governor {
             saved: BTreeMap::new(),
             saved_cpu: BTreeMap::new(),
             saved_uclamp: BTreeMap::new(),
-            saved_low: BTreeMap::new(),
+            saved_ctrl: BTreeSet::new(),
             last_focus: BTreeMap::new(),
             idle_reclaimed: BTreeMap::new(),
             recent_peak: BTreeMap::new(),
             started: Instant::now(),
             reclaimed_total: 0,
+            cpu_busy: false,
+            refault_prev: None,
+            refault_rate: 0.0,
+            fc_guard: false,
+            qos_idle_ticks: 0,
+            ctrl_failed: BTreeSet::new(),
         }
     }
 
@@ -1144,19 +1373,21 @@ impl Governor {
         let mode = Self::mode();
         if mode == "off" {
             self.level = Level::Calm;
+            self.cpu_busy = false;
+            self.fc_guard = false;
             if !self.saved.is_empty()
                 || !self.saved_cpu.is_empty()
                 || !self.saved_uclamp.is_empty()
-                || !self.saved_low.is_empty()
+                || !self.saved_ctrl.is_empty()
             {
                 release_all();
                 self.saved.clear();
                 self.saved_cpu.clear();
                 self.saved_uclamp.clear();
-                self.saved_low.clear();
+                self.saved_ctrl.clear();
                 eprintln!("governor: disabled by pref, limits released");
             }
-            self.write_status(&[], &[], false, 0, "", false);
+            self.write_status(&[], &[], false);
             return;
         }
         let swp = u32::try_from(vm_swappiness()).ok();
@@ -1178,19 +1409,47 @@ impl Governor {
             self.level = lvl;
         }
 
-        let fc_guard = lvl == Level::Calm
-            && filecache_low(self.profile.total_mb, file_cache_mb(), &mode, swp, free_swp);
+        let now = Instant::now();
+        // File refault rate: how much evicted cache the kernel is reading back.
+        if let Some(pages) = refault_file_pages() {
+            if let Some((prev, at)) = self.refault_prev {
+                let dt = now.duration_since(at).as_secs_f64();
+                let sample = refault_rate_mb_s(prev, pages, dt, crate::sys::page_size());
+                self.refault_rate = refault_smooth(self.refault_rate, sample);
+            }
+            self.refault_prev = Some((pages, now));
+        }
+        let fc_guard =
+            lvl == Level::Calm && refault_guard(self.fc_guard, self.refault_rate, &mode, swp, free_swp);
+        if fc_guard != self.fc_guard {
+            eprintln!(
+                "governor: refault guard {} ({:.1} MiB/s of file cache read back)",
+                if fc_guard { "on" } else { "off" },
+                self.refault_rate
+            );
+            self.fc_guard = fc_guard;
+        }
+        let cpu_psi = cpu_psi_some();
+        let cpu_busy = cpu_busy_next(self.cpu_busy, cpu_psi, &mode);
+        if cpu_busy != self.cpu_busy {
+            eprintln!(
+                "governor: cpu qos {} (cpu pressure {cpu_psi:.0}%)",
+                if cpu_busy { "on" } else { "off" }
+            );
+            self.cpu_busy = cpu_busy;
+        }
         let ecore = ecore_uclamp_pct();
         let desk = desktop();
         let ours_frozen: BTreeSet<String> = marker_units().into_iter().collect();
-        let now = Instant::now();
 
         let mut limited: Vec<(String, String, u64, u64)> = Vec::new(); // (unit, label, cur, high)
-        let mut napped: Vec<(String, String, u64, Option<u32>)> = Vec::new(); // (unit, label, weight, uclamp)
         let mut budget = if fc_guard { BUDGET_CALM_FILECACHE } else { p.budget(lvl) };
         let mut cands: Vec<Cand> = Vec::new();
         let mut live: BTreeSet<String> = BTreeSet::new();
-        let mut fg_leaf: Option<(String, u64)> = None;
+        // Every live leaf's CPU target (NONE = leave alone), and the
+        // demoted ones with their pids (for the status list).
+        let mut targets: BTreeMap<String, QosTarget> = BTreeMap::new();
+        let mut demoted: Vec<(String, Vec<u64>)> = Vec::new();
 
         for rel in leaves() {
             let pids = procs(&rel);
@@ -1210,25 +1469,25 @@ impl Governor {
                 continue;
             }
             let cur = read_u64(&rel, "memory.current");
-            if class == Class::Foreground && !desk.blind && rel.contains("/app.slice/") {
-                fg_leaf = Some((rel.clone(), cur));
-            }
             let since = self.last_focus.get(&rel).copied().unwrap_or(self.started);
             let idle = now.duration_since(since);
-            let exempt_nap = comms.iter().any(|c| EXCLUDE_COMMS.contains(&c.as_str()));
 
-            // App Nap / QoS (cpu.weight + hybrid E-core cpu.uclamp.max).
+            // CPU QoS target; applied after the loop, where the leaf's
+            // group meets the other apps (see plan_cpu_weights).
             let qos = if desk.blind {
                 QosTarget::NONE
             } else {
-                qos_policy(class, lvl, app_focused, exempt_nap, idle.as_secs(), &p, &mode, ecore)
+                let facts = QosFacts {
+                    app_focused,
+                    app_visible: desk.app_visible(&pids, &comms),
+                    exempt_from_nap: comms.iter().any(|c| EXCLUDE_COMMS.contains(&c.as_str())),
+                    idle_s: idle.as_secs(),
+                };
+                qos_policy(class, lvl, cpu_busy, facts, &p, &mode, ecore)
             };
-            let active_w = self.apply_cpu_weight(&rel, qos.cpu_weight);
-            let active_u = self.apply_uclamp_max(&rel, qos.uclamp_max_pct);
-            if let Some(w) = active_w {
-                if w < 100 {
-                    napped.push((unit_of(&rel), label(&rel, &pids), w, active_u));
-                }
+            targets.insert(rel.clone(), qos);
+            if qos.cpu_weight.is_some_and(|w| w < 100) {
+                demoted.push((rel.clone(), pids.clone()));
             }
 
             let high = read_high(&rel);
@@ -1320,21 +1579,29 @@ impl Governor {
                 }
             }
         }
-        // Dynamic foreground memory.low protection (budget-aware; leaves
-        // >= 75% of user@UID.service/memory.low to session.slice).
-        let fg_low_mb = self.apply_fg_memory_low(fg_leaf.as_ref().map(|(r, c)| (r.as_str(), *c)), lvl);
-        let fg_unit = if fg_low_mb > 0 {
-            fg_leaf.as_ref().map(|(r, _)| unit_of(r)).unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        // Leaves that vanished (scope ended) take their limit with them.
-        self.saved.retain(|k, _| live.contains(k));
-        self.saved_cpu.retain(|k, _| live.contains(k));
-        self.saved_uclamp.retain(|k, _| live.contains(k));
+        // CPU QoS: each weight goes where its group meets the other apps.
         let app_slice = format!("{}/app.slice", user_root());
-        self.saved_low.retain(|k, _| k == &app_slice || live.contains(k));
+        let plan = plan_cpu_weights(&targets, &app_slice);
+        let applied = self.apply_qos_plan(&plan, &app_slice);
+        // (unit, label, weight, uclamp) of the leaves a demotion covers.
+        let mut napped: Vec<(String, String, u64, Option<u32>)> = Vec::new();
+        for (rel, pids) in &demoted {
+            let Some(w) = targets.get(rel).and_then(|t| t.cpu_weight) else {
+                continue;
+            };
+            let covering = applied
+                .iter()
+                .find(|(node, (aw, _))| *aw == w && (rel == *node || rel.starts_with(&format!("{node}/"))));
+            if let Some((_, (_, uclamp))) = covering {
+                napped.push((unit_of(rel), label(rel, pids), w, *uclamp));
+            }
+        }
+
+        // Cgroups that vanished (scope ended) take their settings with them.
+        self.saved.retain(|k, _| live.contains(k));
+        self.saved_cpu.retain(|k, _| still_there(k));
+        self.saved_uclamp.retain(|k, _| still_there(k));
+        self.saved_ctrl.retain(|k| still_there(k));
         self.last_focus.retain(|k, _| live.contains(k));
         self.idle_reclaimed.retain(|k, _| live.contains(k));
         self.recent_peak.retain(|k, _| live.contains(k));
@@ -1346,6 +1613,12 @@ impl Governor {
             if budget == 0 {
                 break;
             }
+            // Nowhere to compress into (or a kernel that cannot aim at
+            // anonymous pages): asking would only evict file cache, and
+            // must not use up the leaf's idle allowance either.
+            if !crate::reclaim_possible(c.pol.swappiness, free_swp) {
+                continue;
+            }
             let done = self.idle_reclaimed.get(&c.rel).copied().unwrap_or(0);
             let left = if c.pol.per_idle_cap {
                 p.idle_cap(c.cur, lvl).saturating_sub(done).min(budget)
@@ -1356,19 +1629,106 @@ impl Governor {
             if chunk == 0 {
                 continue;
             }
-            // EAGAIN (could not reclaim it all) is normal; count what moved.
-            let freed = cg_reclaim(&c.rel, chunk, c.pol.swappiness);
-            self.reclaimed_total += freed;
+            // EAGAIN (could not reclaim it all) is normal; count what really
+            // went to swap/zram, not dropped file cache.
+            self.reclaimed_total += cg_reclaim(&c.rel, chunk, c.pol.swappiness).swapped;
             if c.pol.per_idle_cap {
                 *self.idle_reclaimed.entry(c.rel.clone()).or_insert(0) += chunk;
             }
             budget = budget.saturating_sub(chunk);
         }
-        self.write_status(&limited, &napped, fc_guard, fg_low_mb, &fg_unit, true);
+        self.write_status(&limited, &napped, true);
+    }
+
+    /// Apply a CPU plan (node -> target): restore what is no longer
+    /// targeted, switch the cpu controller on where a node inside
+    /// `app_slice` cannot be weighted yet, write the weights and clamps.
+    /// Returns node -> (weight, uclamp) actually in force.
+    fn apply_qos_plan(
+        &mut self,
+        plan: &BTreeMap<String, QosTarget>,
+        app_slice: &str,
+    ) -> BTreeMap<String, (u64, Option<u32>)> {
+        let stale: Vec<String> = self.saved_cpu.keys().filter(|k| !plan.contains_key(*k)).cloned().collect();
+        for rel in stale {
+            self.apply_cpu_weight(&rel, None);
+        }
+        let stale: Vec<String> = self
+            .saved_uclamp
+            .keys()
+            .filter(|k| plan.get(*k).and_then(|t| t.uclamp_max_pct).is_none())
+            .cloned()
+            .collect();
+        for rel in stale {
+            self.apply_uclamp_max(&rel, None);
+        }
+        let prefix = format!("{app_slice}/");
+        let mut applied = BTreeMap::new();
+        for (node, t) in plan {
+            let Some(w) = t.cpu_weight else {
+                continue;
+            };
+            let parent = parent_of(node);
+            if read_cpu_weight(node).is_none() && (parent == app_slice || parent.starts_with(&prefix)) {
+                self.enable_cpu_controller(parent);
+            }
+            let Some(weight) = self.apply_cpu_weight(node, Some(w)) else {
+                continue;
+            };
+            let uclamp = self.apply_uclamp_max(node, t.uclamp_max_pct);
+            applied.insert(node.clone(), (weight, uclamp));
+        }
+        if plan.is_empty() {
+            self.qos_idle_ticks = self.qos_idle_ticks.saturating_add(1);
+            if self.qos_idle_ticks >= QOS_IDLE_TICKS && !self.saved_ctrl.is_empty() {
+                for rel in std::mem::take(&mut self.saved_ctrl) {
+                    if disable_cpu_controller(&rel) {
+                        eprintln!("governor: cpu controller off again in {}", unit_of(&rel));
+                    }
+                }
+                self.persist();
+            }
+        } else {
+            self.qos_idle_ticks = 0;
+        }
+        applied
+    }
+
+    /// Make `rel`'s children weightable: switch the cpu controller on in its
+    /// subtree when the slice has it available but nothing asked for it
+    /// (Omarchy's app-graphical.slice, where launcher apps live). Recorded
+    /// before the write, so it is switched back off on release.
+    fn enable_cpu_controller(&mut self, rel: &str) -> bool {
+        if !crate::cg_path_ok(rel) || self.ctrl_failed.contains(rel) {
+            return false;
+        }
+        if has_controller(rel, "cgroup.subtree_control", "cpu") {
+            return true;
+        }
+        if !has_controller(rel, "cgroup.controllers", "cpu") {
+            return false;
+        }
+        self.saved_ctrl.insert(rel.to_string());
+        self.persist();
+        if cg_write(rel, "cgroup.subtree_control", "+cpu") {
+            eprintln!("governor: cpu controller on in {} (its apps can now be weighted)", unit_of(rel));
+            true
+        } else {
+            self.saved_ctrl.remove(rel);
+            self.ctrl_failed.insert(rel.to_string());
+            self.persist();
+            false
+        }
     }
 
     fn apply_cpu_weight(&mut self, rel: &str, target: Option<u64>) -> Option<u64> {
-        let live = read_cpu_weight(rel)?;
+        let Some(live) = read_cpu_weight(rel) else {
+            // No cpu controller here (any more): nothing of ours is left.
+            if self.saved_cpu.remove(rel).is_some() {
+                self.persist();
+            }
+            return None;
+        };
         let ours = match self.saved_cpu.get(rel) {
             Some((_, w)) => live == *w,
             None => false,
@@ -1413,7 +1773,12 @@ impl Governor {
     }
 
     fn apply_uclamp_max(&mut self, rel: &str, target: Option<u32>) -> Option<u32> {
-        let live = read_uclamp_max(rel)?;
+        let Some(live) = read_uclamp_max(rel) else {
+            if self.saved_uclamp.remove(rel).is_some() {
+                self.persist();
+            }
+            return None;
+        };
         let ours = match self.saved_uclamp.get(rel) {
             Some((_, w)) => uclamp_eq(Some(&live), w),
             None => false,
@@ -1463,82 +1828,13 @@ impl Governor {
         }
     }
 
-    fn apply_fg_memory_low(&mut self, fg: Option<(&str, u64)>, lvl: Level) -> u64 {
-        let root = user_root();
-        let app_slice = format!("{root}/app.slice");
-        let parent_low = read_mem_low(&root).unwrap_or(0);
-        let desired = fg.and_then(|(rel, cur)| fg_memory_low(parent_low, cur, lvl).map(|v| (rel, v)));
-
-        // Release any previously protected scope that is no longer the focused target.
-        let keep_rel = desired.map(|(r, _)| r.to_string());
-        let stale: Vec<String> = self
-            .saved_low
-            .keys()
-            .filter(|k| {
-                if desired.is_none() {
-                    true
-                } else {
-                    *k != &app_slice && keep_rel.as_deref() != Some(k.as_str())
-                }
-            })
-            .cloned()
-            .collect();
-        for rel in stale {
-            if let Some((orig, wrote)) = self.saved_low.remove(&rel) {
-                if read_mem_low(&rel) == Some(wrote) {
-                    write_mem_low(&rel, &orig);
-                }
-                self.persist();
-            }
-        }
-
-        let Some((fg_rel, target)) = desired else {
-            return 0;
-        };
-        let mut set_one = |rel: &str| -> bool {
-            let Some(live) = read_mem_low(rel) else {
-                return false;
-            };
-            let ours = self.saved_low.get(rel).is_some_and(|(_, w)| live == *w);
-            if !ours && self.saved_low.remove(rel).is_some() {
-                self.persist();
-            }
-            if ours && live == target {
-                return true;
-            }
-            // Do not overwrite a user/systemd memory.low we didn't set.
-            if !ours && live != 0 {
-                return false;
-            }
-            let orig = self
-                .saved_low
-                .get(rel)
-                .map(|(o, _)| o.clone())
-                .unwrap_or_else(|| live.to_string());
-            self.saved_low.insert(rel.to_string(), (orig, target));
-            self.persist();
-            if write_mem_low(rel, &target.to_string()) {
-                true
-            } else {
-                self.saved_low.remove(rel);
-                self.persist();
-                false
-            }
-        };
-        if set_one(&app_slice) && set_one(fg_rel) {
-            target / MIB
-        } else {
-            0
-        }
-    }
-
     /// Ownership only (status untouched): called right before each write.
     fn persist(&self) {
         let mut v = read_state();
         v["saved"] = saved_json(&self.saved);
         v["saved_cpu"] = saved_json(&self.saved_cpu);
         v["saved_uclamp"] = saved_str_json(&self.saved_uclamp);
-        v["saved_low"] = saved_json(&self.saved_low);
+        v["saved_ctrl"] = ctrl_json(&self.saved_ctrl);
         write_state(&v);
     }
 
@@ -1546,9 +1842,6 @@ impl Governor {
         &self,
         limited: &[(String, String, u64, u64)],
         napped: &[(String, String, u64, Option<u32>)],
-        filecache_guard: bool,
-        fg_low_mb: u64,
-        fg_unit: &str,
         enabled: bool,
     ) {
         let saved = saved_json(&self.saved);
@@ -1576,12 +1869,12 @@ impl Governor {
             "saved": saved,
             "saved_cpu": saved_json(&self.saved_cpu),
             "saved_uclamp": saved_str_json(&self.saved_uclamp),
-            "saved_low": saved_json(&self.saved_low),
+            "saved_ctrl": ctrl_json(&self.saved_ctrl),
             "limited": lim,
             "napped": nap,
-            "filecache_guard": filecache_guard,
-            "fg_low_mb": fg_low_mb,
-            "fg_unit": crate::cap_str(fg_unit),
+            "filecache_guard": self.fc_guard,
+            "refault_mb_s": (self.refault_rate * 10.0).round() / 10.0,
+            "cpu_busy": self.cpu_busy,
             "reclaimed_mb": self.reclaimed_total / MIB,
         });
         write_state(&v);
@@ -1647,7 +1940,7 @@ pub fn reclaim_sweep(aggressive: bool) -> ReclaimResult {
     }
     cands.sort_by_key(|c| std::cmp::Reverse(c.1));
     let (requested, total, touched) = sweep_passes(&mut cands, p.sweep_budget_bytes(), p.min_leaf_bytes(), deadline, |rel, chunk| {
-        cg_reclaim(rel, chunk, SWAPPINESS_CRITICAL)
+        cg_reclaim(rel, chunk, SWAPPINESS_CRITICAL).freed
     });
     res.requested_mb = requested / MIB;
     res.reclaimed_mb = total / MIB;
@@ -1720,19 +2013,43 @@ pub fn cmd_explain() {
     let swp = u32::try_from(vm_swappiness()).ok();
     let free_swp = swap_free_mb();
     let p = MemProfile::current().tuned(&mode, swp, free_swp);
-    let fc = file_cache_mb();
-    let fc_low = filecache_low(p.total_mb, fc, &mode, swp, free_swp);
-    let ecore = ecore_uclamp_pct();
-    let parent_low = read_mem_low(&user_root()).unwrap_or(0);
+    // What the watch daemon last saw (rates need two readings over time).
+    let st = read_state();
     println!("mode: {mode}  {}", p.summary());
     println!(
-        "reclaim swappiness: {}  file_cache: {} MB (guard={})  e-core uclamp: {}  user memory.low: {} MB",
-        if crate::swappiness_supported() { "supported (or untested)" } else { "unsupported by this kernel" },
-        fc,
-        if fc_low { "active" } else { "idle" },
-        ecore.map(|v| format!("{v}%")).unwrap_or_else(|| "homogeneous".into()),
-        parent_low / MIB,
+        "anonymous-only reclaim: {}  swap free: {} MB  file cache: {} MB",
+        if crate::swappiness_max_supported() {
+            "swappiness=max (or untested)"
+        } else if crate::swappiness_supported() {
+            "swappiness=200 (this kernel has no `max`)"
+        } else {
+            "unsupported by this kernel"
+        },
+        free_swp,
+        file_cache_mb(),
     );
+    match refault_thresholds(&mode) {
+        Some((on, off)) => println!(
+            "refault guard: {} ({:.1} MiB/s of file cache read back; on >= {on}, off < {off}; needs vm.swappiness <= 10 and >= 1024 MB of free swap)",
+            if st["filecache_guard"].as_bool().unwrap_or(false) { "active" } else { "idle" },
+            st["refault_mb_s"].as_f64().unwrap_or(0.0),
+        ),
+        None => println!("refault guard: never runs in this profile"),
+    }
+    println!(
+        "cpu qos: {} without memory pressure (cpu pressure now {:.0}%)  efficiency-core uclamp: {}",
+        if st["cpu_busy"].as_bool().unwrap_or(false) { "on" } else { "off" },
+        cpu_psi_some(),
+        ecore_uclamp_pct().map(|v| format!("{v}%")).unwrap_or_else(|| "homogeneous CPUs".into()),
+    );
+    let root = format!("{}/", user_root());
+    let short = |k: &str| k.strip_prefix(&root).unwrap_or(k).to_string();
+    for (k, v) in load_saved_u64(&st, "saved_cpu", "100") {
+        println!("  cpu.weight {} (was {}) on {}", v.1, v.0, short(&k));
+    }
+    for k in load_saved_ctrl(&st) {
+        println!("  cpu controller switched on in {}", short(&k));
+    }
     let desk = desktop();
     println!(
         "windowed comms: {:?}  focused: {:?} {:?}{}",
@@ -1741,14 +2058,28 @@ pub fn cmd_explain() {
         desk.focus_comm,
         if desk.blind { "  [BLIND: no compositor answer]" } else { "" }
     );
+    let ecore = ecore_uclamp_pct();
+    let mut targets: BTreeMap<String, QosTarget> = BTreeMap::new();
     for rel in leaves() {
         let pids = procs(&rel);
-        let cur = read_u64(&rel, "memory.current");
-        if pids.is_empty() || cur < 64 * MIB {
+        if pids.is_empty() {
             continue;
         }
+        let cur = read_u64(&rel, "memory.current");
         let comms: Vec<String> = pids.iter().map(|p| comm(*p)).collect();
         let (class, focus_pid, app_focused) = desk.facts(&rel, &pids, &comms);
+        if !desk.blind && !frozen(&rel) {
+            let facts = QosFacts {
+                app_focused,
+                app_visible: desk.app_visible(&pids, &comms),
+                exempt_from_nap: comms.iter().any(|c| EXCLUDE_COMMS.contains(&c.as_str())),
+                idle_s: u64::MAX,
+            };
+            targets.insert(rel.clone(), qos_policy(class, Level::Elevated, true, facts, &p, &mode, ecore));
+        }
+        if cur < 64 * MIB {
+            continue;
+        }
         let mut why = Vec::new();
         if focus_pid {
             why.push("focused pid".to_string());
@@ -1757,6 +2088,9 @@ pub fn cmd_explain() {
         }
         if pids.iter().any(|p| desk.windowed.contains(p)) {
             why.push("window pid".to_string());
+        }
+        if desk.app_visible(&pids, &comms) {
+            why.push("on screen".to_string());
         }
         if let Some(c) = comms.iter().find(|c| desk.windowed_comms.contains(*c)) {
             why.push(format!("window comm {c:?}"));
@@ -1773,17 +2107,39 @@ pub fn cmd_explain() {
         let high = read_trim(&format!("{CGROOT}{rel}/memory.high")).unwrap_or_default();
         let weight = read_cpu_weight(&rel).unwrap_or(100);
         let uclamp = read_uclamp_max(&rel).unwrap_or_else(|| "max".into());
-        let low = read_mem_low(&rel).unwrap_or(0) / MIB;
         println!(
-            "{:>6} MB  {:<11} high={:<10} cpu={:<4} uclamp={:<6} low={:<4}M {}  [{}]",
+            "{:>6} MB  {:<11} high={:<10} cpu={:<4} uclamp={:<6} {}  [{}]",
             cur / MIB,
             format!("{class:?}"),
             high,
             weight,
             uclamp,
-            low,
             unit_of(&rel),
             why.join(", ")
+        );
+    }
+    // Where the CPU weights would go (nothing is written here).
+    let app_slice = format!("{}/app.slice", user_root());
+    let plan = plan_cpu_weights(&targets, &app_slice);
+    if !plan.is_empty() {
+        println!("cpu plan under memory pressure (apps with no window on screen taken as idle):");
+    }
+    for (node, t) in &plan {
+        let parent = parent_of(node);
+        let how = if read_cpu_weight(node).is_some() {
+            ""
+        } else if (parent == app_slice || parent.starts_with(&format!("{app_slice}/")))
+            && has_controller(parent, "cgroup.controllers", "cpu")
+        {
+            "  [the cpu controller would be switched on in its slice]"
+        } else {
+            "  [no cpu controller there: skipped]"
+        };
+        println!(
+            "  cpu.weight {}{} on {}{how}",
+            t.cpu_weight.unwrap_or(100),
+            t.uclamp_max_pct.map(|u| format!(" uclamp {u}%")).unwrap_or_default(),
+            short(node)
         );
     }
 }
@@ -1834,8 +2190,8 @@ pub fn status_json() -> String {
         "limited": lim,
         "napped": nap,
         "filecache_guard": v["filecache_guard"].as_bool().unwrap_or(false),
-        "fg_low_mb": v["fg_low_mb"].as_u64().unwrap_or(0),
-        "fg_unit": crate::cap_str(v["fg_unit"].as_str().unwrap_or("")),
+        "refault_mb_s": v["refault_mb_s"].as_f64().filter(|r| r.is_finite()).unwrap_or(0.0).clamp(0.0, 1e6),
+        "cpu_busy": v["cpu_busy"].as_bool().unwrap_or(false),
         "reclaimed_mb": v["reclaimed_mb"].as_u64().unwrap_or(0)
     })
     .to_string()
@@ -1945,14 +2301,18 @@ mod tests {
         assert_eq!(calm, Policy { squeeze: false, reclaim: None });
         let b = policy(Class::Batch, Level::Elevated, false, &p);
         assert!(b.squeeze);
-        assert_eq!(b.reclaim.map(|r| (r.swappiness, r.min_idle_s)), Some((180, 0)));
+        // Proactive reclaim is anonymous-only (see SWAPPINESS_ANON_ONLY).
+        assert_eq!(SWAPPINESS_ELEVATED, SWAPPINESS_ANON_ONLY);
+        assert_eq!(b.reclaim.map(|r| (r.swappiness, r.min_idle_s)), Some((SWAPPINESS_ANON_ONLY, 0)));
+        let b = policy(Class::Batch, Level::Critical, false, &p);
+        assert_eq!(b.reclaim.map(|r| r.swappiness), Some(SWAPPINESS_ANON_ONLY));
         assert!(!policy(Class::Service, Level::Elevated, false, &p).squeeze);
         assert!(policy(Class::Service, Level::Critical, false, &p).squeeze);
         assert!(policy(Class::Service, Level::Elevated, false, &p).reclaim.is_some());
         // Helpers: never squeezed; reclaimed early when unfocused...
         let h = policy(Class::Helper, Level::Elevated, false, &p);
         assert!(!h.squeeze);
-        assert_eq!(h.reclaim.map(|r| (r.swappiness, r.min_idle_s)), Some((180, 30)));
+        assert_eq!(h.reclaim.map(|r| (r.swappiness, r.min_idle_s)), Some((SWAPPINESS_ANON_ONLY, 30)));
         let h = policy(Class::Helper, Level::Critical, false, &p);
         assert_eq!(h.reclaim.map(|r| (r.swappiness, r.min_idle_s)), Some((200, 0)));
         // ...and while their app is in use only when critical, gently.
@@ -1961,7 +2321,7 @@ mod tests {
         assert!(!h.squeeze && h.reclaim.is_some_and(|r| r.gentle && r.min_idle_s == 0));
         let i = policy(Class::Interactive, Level::Elevated, false, &p);
         assert!(!i.squeeze);
-        assert_eq!(i.reclaim.map(|r| (r.swappiness, r.min_idle_s)), Some((180, 60)));
+        assert_eq!(i.reclaim.map(|r| (r.swappiness, r.min_idle_s)), Some((SWAPPINESS_ANON_ONLY, 60)));
         let i = policy(Class::Interactive, Level::Critical, false, &p);
         assert_eq!(i.reclaim.map(|r| (r.swappiness, r.min_idle_s)), Some((200, 20)));
         for c in [Class::Foreground, Class::Protected] {
@@ -2111,28 +2471,42 @@ mod tests {
     }
 
     #[test]
-    fn filecache_guard_activates_only_when_low_swappiness_erodes_cache() {
-        // 16 GB machine with vm.swappiness=1 and 4 GB free zram: file cache below 18% triggers guard.
-        assert!(filecache_low(16384, 2400, "auto", Some(1), 4096));
-        // Healthy 4.4 GB file cache (macOS floor) stays quiet.
-        assert!(!filecache_low(16384, 4400, "auto", Some(1), 4096));
-        // High swappiness (100) lets the kernel balance cache naturally: guard stays off.
-        assert!(!filecache_low(16384, 2000, "auto", Some(100), 4096));
-        // Conservative and off never run calm file-cache reclaim.
-        assert!(!filecache_low(16384, 1500, "conservative", Some(1), 4096));
-        assert!(!filecache_low(16384, 1500, "off", Some(1), 4096));
-        // Proactive uses a higher 22% floor.
-        assert!(filecache_low(16384, 3300, "proactive", Some(1), 4096));
-        assert!(!filecache_low(16384, 3300, "auto", Some(1), 4096));
-        // Low free swap disables the guard so we don't churn full zram.
-        assert!(!filecache_low(16384, 1500, "auto", Some(1), 512));
+    fn refault_guard_follows_the_refault_rate() {
+        // 1000 pages of 16 KiB read back in 2 s = 7.8 MiB/s; 4 KiB pages a quarter of that.
+        assert!((refault_rate_mb_s(5000, 6000, 2.0, 16384) - 7.8125).abs() < 1e-9);
+        assert!((refault_rate_mb_s(5000, 6000, 2.0, 4096) - 1.953125).abs() < 1e-9);
+        // A counter that went backwards, or no elapsed time, is no signal.
+        assert_eq!(refault_rate_mb_s(6000, 5000, 2.0, 4096), 0.0);
+        assert_eq!(refault_rate_mb_s(5000, 6000, 0.0, 4096), 0.0);
+        // Smoothing: one burst does not jump straight to its value.
+        assert!((refault_smooth(0.0, 10.0) - 4.0).abs() < 1e-9);
+        assert!((refault_smooth(4.0, 0.0) - 2.4).abs() < 1e-9);
+        assert_eq!(parse_refault_file("nr_free_pages 12\nworkingset_refault_anon 7\nworkingset_refault_file 108358180\n"), Some(108358180));
+        assert_eq!(parse_refault_file("nr_free_pages 12\n"), None);
+
+        // vm.swappiness=1 and 4 GiB of free zram: on at 4 MiB/s, holds down to 1.
+        assert!(!refault_guard(false, 3.9, "auto", Some(1), 4096));
+        assert!(refault_guard(false, 4.0, "auto", Some(1), 4096));
+        assert!(refault_guard(true, 1.0, "auto", Some(1), 4096));
+        assert!(!refault_guard(true, 0.9, "auto", Some(1), 4096));
+        // Proactive reacts earlier.
+        assert!(refault_guard(false, 2.0, "proactive", Some(1), 4096));
+        assert!(!refault_guard(false, 2.0, "auto", Some(1), 4096));
+        // Conservative and off never run it; nor does a kernel already
+        // balancing by itself (swappiness 100), an unreadable swappiness,
+        // or less than 1 GiB of swap to compress into.
+        assert!(!refault_guard(false, 50.0, "conservative", Some(1), 4096));
+        assert!(!refault_guard(false, 50.0, "off", Some(1), 4096));
+        assert!(!refault_guard(false, 50.0, "auto", Some(100), 4096));
+        assert!(!refault_guard(true, 50.0, "auto", None, 4096));
+        assert!(!refault_guard(true, 50.0, "auto", Some(1), 512));
 
         let p = p16();
         assert!(calm_filecache_reclaim(Class::Foreground, true, &p).is_none());
         assert!(calm_filecache_reclaim(Class::Protected, false, &p).is_none());
         assert!(calm_filecache_reclaim(Class::Helper, true, &p).is_none());
         let b = calm_filecache_reclaim(Class::Batch, false, &p).unwrap();
-        assert!(b.gentle && b.per_idle_cap && b.swappiness == SWAPPINESS_ELEVATED);
+        assert!(b.gentle && b.per_idle_cap && b.swappiness == SWAPPINESS_ANON_ONLY);
     }
 
     #[test]
@@ -2151,68 +2525,175 @@ mod tests {
     fn qos_app_nap_policies() {
         let p = p16();
         let ecore = Some(46);
-        // Foreground gets boosted under pressure, never uclamp-capped.
+        let hidden = |idle_s| QosFacts { app_focused: false, app_visible: false, exempt_from_nap: false, idle_s };
+        let focused = QosFacts { app_focused: true, app_visible: true, exempt_from_nap: false, idle_s: 0 };
+        let boost = QosTarget { cpu_weight: Some(CPU_WEIGHT_FOREGROUND), uclamp_max_pct: None };
+        let nap = QosTarget { cpu_weight: Some(CPU_WEIGHT_NAPPED), uclamp_max_pct: ecore };
+        let q = |class, level, cpu_busy, f, mode| qos_policy(class, level, cpu_busy, f, &p, mode, ecore);
+
+        // Foreground: boosted under memory pressure OR CPU contention, never clamped.
+        assert_eq!(q(Class::Foreground, Level::Elevated, false, focused, "auto"), boost);
+        assert_eq!(q(Class::Foreground, Level::Calm, true, focused, "auto"), boost);
+        assert_eq!(q(Class::Foreground, Level::Calm, false, focused, "auto"), QosTarget::NONE);
+        // Batch: full speed when nothing is contended; yields otherwise.
+        assert_eq!(q(Class::Batch, Level::Calm, false, hidden(999), "auto"), QosTarget::NONE);
+        let batch = |w| QosTarget { cpu_weight: Some(w), uclamp_max_pct: ecore };
+        assert_eq!(q(Class::Batch, Level::Elevated, false, hidden(0), "auto"), batch(CPU_WEIGHT_BATCH_ELEVATED));
+        assert_eq!(q(Class::Batch, Level::Critical, false, hidden(0), "auto"), batch(CPU_WEIGHT_BATCH_CRITICAL));
+        // CPU contention alone: by weight only. The clamp would slow a build
+        // down even with every other core idle.
         assert_eq!(
-            qos_policy(Class::Foreground, Level::Elevated, true, false, 0, &p, "auto", ecore),
-            QosTarget { cpu_weight: Some(CPU_WEIGHT_FOREGROUND), uclamp_max_pct: None }
+            q(Class::Batch, Level::Calm, true, hidden(0), "auto"),
+            QosTarget { cpu_weight: Some(CPU_WEIGHT_BATCH_ELEVATED), uclamp_max_pct: None }
         );
-        assert_eq!(
-            qos_policy(Class::Foreground, Level::Calm, true, false, 0, &p, "auto", ecore),
-            QosTarget::NONE
-        );
-        // Batch runs full speed in Calm, yields to E-cores under Elevated/Critical.
-        assert_eq!(qos_policy(Class::Batch, Level::Calm, false, false, 999, &p, "auto", ecore), QosTarget::NONE);
-        assert_eq!(
-            qos_policy(Class::Batch, Level::Elevated, false, false, 0, &p, "auto", ecore),
-            QosTarget { cpu_weight: Some(CPU_WEIGHT_BATCH_ELEVATED), uclamp_max_pct: ecore }
-        );
-        assert_eq!(
-            qos_policy(Class::Batch, Level::Critical, false, false, 0, &p, "auto", ecore),
-            QosTarget { cpu_weight: Some(CPU_WEIGHT_BATCH_CRITICAL), uclamp_max_pct: ecore }
-        );
-        // Idle unfocused Interactive enters App Nap after idle delay; wakes on focus.
-        assert_eq!(
-            qos_policy(Class::Interactive, Level::Elevated, false, false, 30, &p, "auto", ecore),
-            QosTarget::NONE
-        );
-        assert_eq!(
-            qos_policy(Class::Interactive, Level::Elevated, false, false, 60, &p, "auto", ecore),
-            QosTarget { cpu_weight: Some(CPU_WEIGHT_NAPPED), uclamp_max_pct: ecore }
-        );
-        assert_eq!(
-            qos_policy(Class::Interactive, Level::Elevated, true, false, 600, &p, "auto", ecore),
-            QosTarget::NONE
-        );
-        // Terminals (exempt_from_nap) are never napped.
-        assert_eq!(
-            qos_policy(Class::Interactive, Level::Critical, false, true, 600, &p, "proactive", ecore),
-            QosTarget::NONE
-        );
-        // Proactive naps long-idle unfocused apps even in Calm; auto does not.
-        assert_eq!(
-            qos_policy(Class::Interactive, Level::Calm, false, false, 120, &p, "proactive", ecore),
-            QosTarget { cpu_weight: Some(CPU_WEIGHT_NAPPED), uclamp_max_pct: ecore }
-        );
-        assert_eq!(
-            qos_policy(Class::Interactive, Level::Calm, false, false, 120, &p, "auto", ecore),
-            QosTarget::NONE
-        );
+        // Services are never demoted (an input method is a .service too).
+        assert_eq!(q(Class::Service, Level::Calm, true, hidden(999), "auto"), QosTarget::NONE);
+        assert_eq!(q(Class::Service, Level::Elevated, false, hidden(999), "auto"), QosTarget::NONE);
+        assert_eq!(q(Class::Service, Level::Critical, true, hidden(999), "proactive"), QosTarget::NONE);
+        // An app with no window on screen naps after its idle delay, under memory pressure...
+        assert_eq!(q(Class::Interactive, Level::Elevated, false, hidden(30), "auto"), QosTarget::NONE);
+        assert_eq!(q(Class::Interactive, Level::Elevated, false, hidden(60), "auto"), nap);
+        assert_eq!(q(Class::Helper, Level::Elevated, true, hidden(60), "auto"), nap);
+        assert_eq!(q(Class::Interactive, Level::Critical, false, hidden(20), "auto"), nap);
+        // ...not because a build is keeping the CPUs busy (music on another workspace).
+        assert_eq!(q(Class::Helper, Level::Calm, true, hidden(999), "auto"), QosTarget::NONE);
+        assert_eq!(q(Class::Interactive, Level::Calm, true, hidden(999), "auto"), QosTarget::NONE);
+        // Never while it has a window on screen, the focus, or is a terminal.
+        let on_screen = QosFacts { app_visible: true, ..hidden(600) };
+        assert_eq!(q(Class::Interactive, Level::Critical, true, on_screen, "proactive"), QosTarget::NONE);
+        assert_eq!(q(Class::Interactive, Level::Elevated, false, QosFacts { idle_s: 600, ..focused }, "auto"), QosTarget::NONE);
+        let terminal = QosFacts { exempt_from_nap: true, ..hidden(600) };
+        assert_eq!(q(Class::Interactive, Level::Critical, true, terminal, "proactive"), QosTarget::NONE);
+        // Proactive naps long-hidden apps even with nothing contended; auto does not.
+        assert_eq!(q(Class::Interactive, Level::Calm, false, hidden(120), "proactive"), nap);
+        assert_eq!(q(Class::Interactive, Level::Calm, false, hidden(119), "proactive"), QosTarget::NONE);
+        assert_eq!(q(Class::Interactive, Level::Calm, false, hidden(120), "auto"), QosTarget::NONE);
         // Protected and off are always untouched.
-        assert_eq!(qos_policy(Class::Protected, Level::Critical, false, false, 999, &p, "proactive", ecore), QosTarget::NONE);
-        assert_eq!(qos_policy(Class::Batch, Level::Critical, false, false, 999, &p, "off", ecore), QosTarget::NONE);
+        assert_eq!(q(Class::Protected, Level::Critical, true, hidden(999), "proactive"), QosTarget::NONE);
+        assert_eq!(q(Class::Batch, Level::Critical, true, hidden(999), "off"), QosTarget::NONE);
+        assert!(uclamp_eq(Some("46.09"), "46.00"));
+        assert!(!uclamp_eq(Some("max"), "46.00"));
     }
 
     #[test]
-    fn fg_memory_low_respects_session_budget() {
-        let g = 1024 * MIB;
-        assert_eq!(fg_memory_low(768 * MIB, 2 * g, Level::Calm), None);
-        assert_eq!(fg_memory_low(64 * MIB, 2 * g, Level::Elevated), None);
-        // 768 MiB parent -> at most 256 MiB (75% stays with session.slice).
-        let v = fg_memory_low(768 * MIB, 2 * g, Level::Elevated).unwrap();
-        assert_eq!(v, 256 * MIB);
-        // Small focused app gets half its current size (at least 64 MiB).
-        assert_eq!(fg_memory_low(768 * MIB, 200 * MIB, Level::Critical), Some(100 * MIB));
-        assert!(uclamp_eq(Some("46.09"), "46.00"));
-        assert!(!uclamp_eq(Some("max"), "46.00"));
+    fn cpu_gate_and_window_visibility() {
+        // Auto: on at 20% CPU pressure, holds down to 10%.
+        assert!(!cpu_busy_next(false, 19.9, "auto"));
+        assert!(cpu_busy_next(false, 20.0, "auto"));
+        assert!(cpu_busy_next(true, 10.0, "auto"));
+        assert!(!cpu_busy_next(true, 9.9, "auto"));
+        assert!(cpu_busy_next(false, 10.0, "proactive"));
+        // Conservative keeps CPU QoS tied to memory pressure; off is off.
+        assert!(!cpu_busy_next(true, 99.0, "conservative"));
+        assert!(!cpu_busy_next(true, 99.0, "off"));
+        assert_eq!(psi_some_avg10("some avg10=37.50 avg60=1.00 avg300=0.10 total=9\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0"), Some(37.5));
+        assert_eq!(psi_some_avg10(""), None);
+
+        // Monitors showing workspace 2, and workspace 5 with special -98 open.
+        let active = [(2, 0), (5, -98)];
+        assert!(window_shown(2, false, &active));
+        assert!(window_shown(5, false, &active));
+        assert!(window_shown(-98, false, &active), "open special workspace");
+        assert!(!window_shown(3, false, &active));
+        assert!(!window_shown(-99, false, &active), "closed special workspace");
+        assert!(window_shown(3, true, &active), "pinned windows follow the monitor");
+        // No monitor has a special workspace open: id 0 must not match "none".
+        assert!(!window_shown(0, false, &[(2, 0)]));
+    }
+
+    #[test]
+    fn cpu_weights_go_where_the_group_meets_other_apps() {
+        let app = "/u/app.slice";
+        let target = |w: Option<u64>, clamp| QosTarget { cpu_weight: w, uclamp_max_pct: clamp };
+        let plan = |t: &[(&str, Option<u64>)]| {
+            let targets: BTreeMap<String, QosTarget> = t.iter().map(|(k, w)| (k.to_string(), target(*w, None))).collect();
+            plan_cpu_weights(&targets, app)
+        };
+        let got = |t: &[(&str, Option<u64>)]| -> Vec<(String, u64)> {
+            plan(t).into_iter().map(|(k, t)| (k, t.cpu_weight.unwrap())).collect()
+        };
+        let want = |v: &[(&str, u64)]| -> Vec<(String, u64)> { v.iter().map(|(k, w)| (k.to_string(), *w)).collect() };
+
+        // A direct child of app.slice is weighted in place.
+        assert_eq!(
+            got(&[("/u/app.slice/chrome.scope", Some(300)), ("/u/app.slice/x.service", None)]),
+            want(&[("/u/app.slice/chrome.scope", 300)])
+        );
+        // Agents three slices deep, all batch: one weight, on the top slice.
+        assert_eq!(
+            got(&[
+                ("/u/app.slice/app-t3.slice/agents.slice/a1.slice/x.scope", Some(25)),
+                ("/u/app.slice/app-t3.slice/agents.slice/a1.slice/y.scope", Some(25)),
+                ("/u/app.slice/app-t3.slice/agents.slice/a2.slice/z.scope", Some(25)),
+                ("/u/app.slice/chrome.scope", None),
+            ]),
+            want(&[("/u/app.slice/app-t3.slice", 25)])
+        );
+        // A leaf left alone under the top slice: weigh the highest uniform slice below it.
+        assert_eq!(
+            got(&[
+                ("/u/app.slice/app-t3.slice/agents.slice/a1.slice/x.scope", Some(25)),
+                ("/u/app.slice/app-t3.slice/agents.slice/a2.slice/z.scope", Some(25)),
+                ("/u/app.slice/app-t3.slice/server.scope", None),
+            ]),
+            want(&[("/u/app.slice/app-t3.slice/agents.slice", 25)])
+        );
+        // Launcher apps share app-graphical.slice. The focused one is boosted
+        // inside it, and the slice is boosted against the other top-level
+        // apps; a napped sibling is demoted inside the slice only.
+        assert_eq!(
+            got(&[
+                ("/u/app.slice/app-graphical.slice/editor.scope", Some(300)),
+                ("/u/app.slice/app-graphical.slice/ghostty.scope", None),
+                ("/u/app.slice/app-graphical.slice/idle.scope", Some(20)),
+                ("/u/app.slice/chrome.scope", Some(20)),
+            ]),
+            want(&[
+                ("/u/app.slice/app-graphical.slice", 300),
+                ("/u/app.slice/app-graphical.slice/editor.scope", 300),
+                ("/u/app.slice/app-graphical.slice/idle.scope", 20),
+                ("/u/app.slice/chrome.scope", 20),
+            ])
+        );
+        // A slice of napped apps only is demoted as a whole (no controller needed).
+        assert_eq!(
+            got(&[
+                ("/u/app.slice/app-graphical.slice/a.scope", Some(20)),
+                ("/u/app.slice/app-graphical.slice/b.scope", Some(20)),
+                ("/u/app.slice/chrome.scope", Some(300)),
+            ]),
+            want(&[("/u/app.slice/app-graphical.slice", 20), ("/u/app.slice/chrome.scope", 300)])
+        );
+        // A sibling whose name merely starts the same is not "under" a slice.
+        assert_eq!(
+            got(&[("/u/app.slice/app-x.slice/a.scope", Some(20)), ("/u/app.slice/app-x.slice-b/c.scope", None)]),
+            want(&[("/u/app.slice/app-x.slice", 20)])
+        );
+        // Outside app.slice a leaf is weighted in place; nothing targets nothing.
+        assert_eq!(
+            got(&[("/u/background.slice/s.slice/b.scope", Some(25))]),
+            want(&[("/u/background.slice/s.slice/b.scope", 25)])
+        );
+        assert!(plan(&[("/u/app.slice/a.scope", None)]).is_empty());
+        // The clamp travels with the weight: a slice is one target only
+        // when its leaves agree on both.
+        let nap = target(Some(20), Some(46));
+        let mixed: BTreeMap<String, QosTarget> = [
+            ("/u/app.slice/s.slice/a.scope".to_string(), nap),
+            ("/u/app.slice/s.slice/b.scope".to_string(), nap),
+            ("/u/app.slice/t.slice/c.scope".to_string(), nap),
+            ("/u/app.slice/t.slice/d.scope".to_string(), target(Some(20), None)),
+        ]
+        .into_iter()
+        .collect();
+        let got: Vec<(String, QosTarget)> = plan_cpu_weights(&mixed, app).into_iter().collect();
+        assert_eq!(
+            got,
+            vec![
+                ("/u/app.slice/s.slice".to_string(), nap),
+                ("/u/app.slice/t.slice/c.scope".to_string(), nap),
+                ("/u/app.slice/t.slice/d.scope".to_string(), target(Some(20), None)),
+            ]
+        );
     }
 }
