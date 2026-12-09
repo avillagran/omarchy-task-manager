@@ -67,11 +67,10 @@ they come back like nothing happened.
 ## Install
 
 ```sh
-omarchy plugin add https://github.com/avillagran/omarchy-task-manager --enable
+omarchy plugin add https://github.com/avillagran/omarchy-task-manager --enable --yes && omarchy bar put io.github.avillagran.omarchy-task-manager --section right
 ```
 
-Then put the widget on the bar from the Omarchy shell settings (or
-`omarchy bar put io.github.avillagran.omarchy-task-manager --section right`).
+You can move or adjust the widget later from Omarchy shell bar settings.
 
 The plugin ships **source only**, no prebuilt binary, and two engines that
 speak the same commands and JSON:

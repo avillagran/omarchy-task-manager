@@ -4177,13 +4177,6 @@ def children_cpu_default(rel):
     return True
 
 
-def disable_cpu_controller(rel):
-    """Switch off a cpu controller we enabled, unless it is already off or a
-    child now carries a CPU setting that is not ours to drop."""
-    return (has_controller(rel, "cgroup.subtree_control", "cpu") and children_cpu_default(rel)
-            and cg_write(rel, "cgroup.subtree_control", "-cpu"))
-
-
 def cg_frozen(rel):
     ev = read_trim(CGROOT + rel + "/cgroup.events") or ""
     return "frozen 1" in ev.splitlines() or read_trim(CGROOT + rel + "/cgroup.freeze") == "1"
@@ -4239,8 +4232,7 @@ def gov_state():
 
 def gov_write_state(v):
     d = runtime()
-    if d:
-        d.write_atomic(GOV_STATE, json.dumps(v, separators=(",", ":")).encode())
+    return bool(d and d.write_atomic(GOV_STATE, json.dumps(v, separators=(",", ":")).encode()))
 
 
 def _gov_load_saved_u64(v, key, default_orig):
@@ -4287,26 +4279,34 @@ def gov_load_saved():
 
 def governor_release():
     """Restore every limit/QoS knob we set that still holds the value we wrote
-    (anything else was changed since, by a thaw or the user, and is theirs)."""
+    (anything else was changed since, by a thaw or the user, and is theirs).
+    Any entry whose restoration fails keeps its ownership in governor.json."""
     v = gov_state()
     skip = set(marker_units())
+    rem_saved, rem_cpu, rem_uclamp, rem_low, rem_ctrl = {}, {}, {}, {}, []
     n = 0
     for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved", "max").items():
         if unit_of(rel) in skip or cg_int(rel, "memory.high") != wrote:
             continue
         if cg_write(rel, "memory.high", orig):
             n += 1
+        else:
+            rem_saved[rel] = {"orig": orig, "wrote": wrote}
     for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved_cpu", "100").items():
         if cg_int(rel, "cpu.weight") != wrote:
             continue
         if cg_write(rel, "cpu.weight", orig):
             n += 1
+        else:
+            rem_cpu[rel] = {"orig": orig, "wrote": wrote}
     for rel, (orig, wrote) in _gov_load_saved_str(v, "saved_uclamp").items():
         live = read_trim(CGROOT + rel + "/cpu.uclamp.max")
         if not _uclamp_eq(live, wrote):
             continue
         if cg_write(rel, "cpu.uclamp.max", orig):
             n += 1
+        else:
+            rem_uclamp[rel] = {"orig": orig, "wrote": wrote}
     # memory.low written by an earlier version (the focused-app protection,
     # since removed): still restored so an upgrade leaves nothing behind.
     for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved_low", "0").items():
@@ -4314,14 +4314,23 @@ def governor_release():
             continue
         if cg_write(rel, "memory.low", orig):
             n += 1
+        else:
+            rem_low[rel] = {"orig": orig, "wrote": wrote}
     # Last: the weights above live in files the controller provides.
     for rel in sorted(_gov_load_saved_ctrl(v)):
-        if disable_cpu_controller(rel):
+        if not has_controller(rel, "cgroup.subtree_control", "cpu") or not children_cpu_default(rel):
+            continue
+        if cg_write(rel, "cgroup.subtree_control", "-cpu"):
             n += 1
-    gov_write_state({"level": "calm", "enabled": True, "saved": {}, "saved_cpu": {},
-                     "saved_uclamp": {}, "saved_ctrl": [], "limited": [], "napped": [],
-                     "filecache_guard": False, "refault_mb_s": 0.0, "cpu_busy": False,
-                     "reclaimed_mb": 0})
+        else:
+            rem_ctrl.append(rel)
+    out = {"level": "calm", "enabled": True, "saved": rem_saved, "saved_cpu": rem_cpu,
+           "saved_uclamp": rem_uclamp, "saved_ctrl": rem_ctrl, "limited": [], "napped": [],
+           "filecache_guard": False, "refault_mb_s": 0.0, "cpu_busy": False,
+           "reclaimed_mb": 0}
+    if rem_low:
+        out["saved_low"] = rem_low
+    gov_write_state(out)
     return n
 
 
@@ -4359,13 +4368,14 @@ class Governor:
         n = governor_release()
         if n:
             sys.stderr.write("governor: restored %d cgroup limit(s) left by a previous run\n" % n)
+        rem = gov_state()
         self.profile = MemProfile.current()
         sys.stderr.write("governor: %s\n" % self.profile.summary())
         self.level = "calm"
-        self.saved = {}
-        self.saved_cpu = {}
-        self.saved_uclamp = {}
-        self.saved_ctrl = set()     # slices whose cpu controller we switched on
+        self.saved = _gov_load_saved_u64(rem, "saved", "max")
+        self.saved_cpu = _gov_load_saved_u64(rem, "saved_cpu", "100")
+        self.saved_uclamp = _gov_load_saved_str(rem, "saved_uclamp")
+        self.saved_ctrl = _gov_load_saved_ctrl(rem)  # slices whose cpu controller we switched on
         self.last_focus = {}        # leaf -> time it (or its app) last held the focus
         self.focus_comm = {}        # comm -> time it last held the focus
         self.idle_reclaimed = {}
@@ -4393,11 +4403,14 @@ class Governor:
         """Ownership only (status untouched): called right before each write."""
         v = gov_state()
         v.update(self._owned())
-        gov_write_state(v)
+        return gov_write_state(v)
 
     def write_status(self, limited, napped=None, enabled=True):
+        prev = gov_state()
         v = {"level": self.level, "enabled": enabled}
         v.update(self._owned())
+        if isinstance(prev.get("saved_low"), dict) and prev["saved_low"]:
+            v["saved_low"] = prev["saved_low"]
         v.update({
             "limited": [{"unit": cap_str(u), "name": cap_str(n), "cur_mb": c // MIB, "high_mb": h // MIB}
                         for u, n, c, h in limited],
@@ -4445,12 +4458,15 @@ class Governor:
             self.cpu_busy = False
             self.fc_guard = False
             if self.saved or self.saved_cpu or self.saved_uclamp or self.saved_ctrl:
+                self.persist()
                 governor_release()
-                self.saved.clear()
-                self.saved_cpu.clear()
-                self.saved_uclamp.clear()
-                self.saved_ctrl.clear()
-                sys.stderr.write("governor: disabled by pref, limits released\n")
+                rem = gov_state()
+                self.saved = _gov_load_saved_u64(rem, "saved", "max")
+                self.saved_cpu = _gov_load_saved_u64(rem, "saved_cpu", "100")
+                self.saved_uclamp = _gov_load_saved_str(rem, "saved_uclamp")
+                self.saved_ctrl = _gov_load_saved_ctrl(rem)
+                if not (self.saved or self.saved_cpu or self.saved_uclamp or self.saved_ctrl):
+                    sys.stderr.write("governor: disabled by pref, limits released\n")
             self.write_status([], [], False)
             return
         swp = vm_swappiness()
@@ -4513,15 +4529,20 @@ class Governor:
             if weight is None:
                 continue
             applied[node] = (weight, self._apply_uclamp_max(node, uclamp))
-        if plan:
+        if plan or self.saved_cpu or self.saved_uclamp:
             self.qos_idle_ticks = 0
         else:
             self.qos_idle_ticks += 1
             if self.qos_idle_ticks >= QOS_IDLE_TICKS and self.saved_ctrl:
-                ctrl, self.saved_ctrl = sorted(self.saved_ctrl), set()
-                for rel in ctrl:
-                    if disable_cpu_controller(rel):
+                rem = set()
+                for rel in sorted(self.saved_ctrl):
+                    if not has_controller(rel, "cgroup.subtree_control", "cpu") or not children_cpu_default(rel):
+                        continue
+                    if cg_write(rel, "cgroup.subtree_control", "-cpu"):
                         sys.stderr.write("governor: cpu controller off again in %s\n" % unit_of(rel))
+                    else:
+                        rem.add(rel)
+                self.saved_ctrl = rem
                 self.persist()
         return applied
 
@@ -4537,7 +4558,9 @@ class Governor:
         if not has_controller(rel, "cgroup.controllers", "cpu"):
             return False
         self.saved_ctrl.add(rel)
-        self.persist()
+        if not self.persist():
+            self.saved_ctrl.discard(rel)
+            return False
         if cg_write(rel, "cgroup.subtree_control", "+cpu"):
             sys.stderr.write("governor: cpu controller on in %s (its apps can now be weighted)\n"
                              % unit_of(rel))
@@ -4560,20 +4583,30 @@ class Governor:
             self.persist()
         if target is None:
             if ours:
-                orig = self.saved_cpu.pop(rel)[0]
-                cg_write(rel, "cpu.weight", orig)
-                self.persist()
+                orig = rec[0]
+                if cg_write(rel, "cpu.weight", orig):
+                    self.saved_cpu.pop(rel, None)
+                    self.persist()
             return None
         if ours and live == target:
             return target
         if not ours and live != 100:
             return None         # a weight the user or systemd set is theirs
-        orig = rec[0] if ours else str(live)
+        prev = self.saved_cpu.get(rel)
+        orig = prev[0] if prev is not None else str(live)
         self.saved_cpu[rel] = (orig, target)
-        self.persist()
+        if not self.persist():
+            if prev is not None:
+                self.saved_cpu[rel] = prev
+            else:
+                self.saved_cpu.pop(rel, None)
+            return None
         if cg_write(rel, "cpu.weight", str(target)):
             return target
-        self.saved_cpu.pop(rel, None)
+        if prev is not None:
+            self.saved_cpu[rel] = prev
+        else:
+            self.saved_cpu.pop(rel, None)
         self.persist()
         return None
 
@@ -4589,26 +4622,43 @@ class Governor:
             self.persist()
         if target is None:
             if ours:
-                orig = self.saved_uclamp.pop(rel)[0]
-                cg_write(rel, "cpu.uclamp.max", orig)
-                self.persist()
+                orig = rec[0]
+                if cg_write(rel, "cpu.uclamp.max", orig):
+                    self.saved_uclamp.pop(rel, None)
+                    self.persist()
             return None
         want = "%d.00" % target
         if ours and _uclamp_eq(live, want):
             return target
         if not ours and live != "max":
             return None
-        orig = rec[0] if ours else live
+        prev = self.saved_uclamp.get(rel)
+        orig = prev[0] if prev is not None else live
         self.saved_uclamp[rel] = (orig, want)
-        self.persist()
+        if not self.persist():
+            if prev is not None:
+                self.saved_uclamp[rel] = prev
+            else:
+                self.saved_uclamp.pop(rel, None)
+            return None
         if cg_write(rel, "cpu.uclamp.max", want):
             # The kernel's quantized read-back value, for exact ownership.
             actual = read_trim(CGROOT + rel + "/cpu.uclamp.max")
             if actual and _valid_uclamp_val(actual):
                 self.saved_uclamp[rel] = (orig, actual)
-                self.persist()
+                if not self.persist() and not _uclamp_eq(actual, want):
+                    if cg_write(rel, "cpu.uclamp.max", orig):
+                        if prev is not None:
+                            self.saved_uclamp[rel] = prev
+                        else:
+                            self.saved_uclamp.pop(rel, None)
+                        self.persist()
+                        return None
             return target
-        self.saved_uclamp.pop(rel, None)
+        if prev is not None:
+            self.saved_uclamp[rel] = prev
+        else:
+            self.saved_uclamp.pop(rel, None)
         self.persist()
         return None
 
@@ -4682,20 +4732,39 @@ class Governor:
                     limited.append((unit_of(rel), gov_label(rel, pids), cur, high))
             elif action[0] == "set":
                 v = action[1] & ~(64 * 1024 - 1)
-                # Ownership is recorded BEFORE the write: a daemon killed in
-                # between must still find (and restore) this limit.
-                self.saved[rel] = (rec[0] if ours else "max", v)
-                self.persist()
+                # Ownership is recorded BEFORE the write and must persist
+                # before applying the limit.
+                prev = self.saved.get(rel)
+                self.saved[rel] = (prev[0] if prev is not None else "max", v)
+                if not self.persist():
+                    if prev is not None:
+                        self.saved[rel] = prev
+                    else:
+                        self.saved.pop(rel, None)
+                    if ours and high is not None:
+                        limited.append((unit_of(rel), gov_label(rel, pids), cur, high))
+                    continue
                 if not ours:
                     sys.stderr.write("governor: limiting %s (%s, %d MB) at %d MB [%s]\n"
                                      % (gov_label(rel, pids), unit_of(rel), cur // MIB, v // MIB, lvl))
                 if cg_write(rel, "memory.high", str(v)):
                     limited.append((unit_of(rel), gov_label(rel, pids), cur, v))
+                else:
+                    if prev is not None:
+                        self.saved[rel] = prev
+                    else:
+                        self.saved.pop(rel, None)
+                    self.persist()
+                    if ours and high is not None:
+                        limited.append((unit_of(rel), gov_label(rel, pids), cur, high))
             else:
-                cg_write(rel, "memory.high", rec[0] if ours else "max")
-                self.saved.pop(rel, None)
-                self.persist()
-                sys.stderr.write("governor: released %s (%s)\n" % (gov_label(rel, pids), unit_of(rel)))
+                orig = rec[0] if ours else "max"
+                if cg_write(rel, "memory.high", orig):
+                    self.saved.pop(rel, None)
+                    self.persist()
+                    sys.stderr.write("governor: released %s (%s)\n" % (gov_label(rel, pids), unit_of(rel)))
+                elif high is not None:
+                    limited.append((unit_of(rel), gov_label(rel, pids), cur, high))
         # CPU QoS: each weight goes where its group meets the other apps.
         plan = plan_cpu_weights(targets, user_root() + "/app.slice")
         applied = self._apply_qos_plan(plan)

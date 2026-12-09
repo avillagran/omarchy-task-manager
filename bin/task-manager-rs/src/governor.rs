@@ -965,12 +965,6 @@ fn children_cpu_default(rel: &str) -> bool {
 
 /// Switch off a cpu controller we enabled, unless it is already off or a
 /// child now carries a CPU setting that is not ours to drop.
-fn disable_cpu_controller(rel: &str) -> bool {
-    has_controller(rel, "cgroup.subtree_control", "cpu")
-        && children_cpu_default(rel)
-        && cg_write(rel, "cgroup.subtree_control", "-cpu")
-}
-
 fn procs(rel: &str) -> Vec<u64> {
     read_trim(&format!("{CGROOT}{rel}/cgroup.procs"))
         .map(|s| s.lines().filter_map(|l| l.parse().ok()).collect())
@@ -1110,10 +1104,8 @@ fn read_state() -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-fn write_state(v: &Value) {
-    if let Some(d) = runtime() {
-        let _ = d.write_atomic(STATE, v.to_string().as_bytes());
-    }
+fn write_state(v: &Value) -> bool {
+    runtime().is_some_and(|d| d.write_atomic(STATE, v.to_string().as_bytes()).is_ok())
 }
 
 /// cgroup -> (memory.high it had before us, value we last wrote).
@@ -1206,7 +1198,8 @@ fn saved_str_json(saved: &OwnedStr) -> Value {
 
 /// Restore every limit/QoS knob we set (daemon start/stop, governor-release).
 /// Only values still equal to what we wrote: anything else was changed since
-/// by someone else (thaw, the user) and is theirs now.
+/// by someone else (thaw, the user) and is theirs now. Ownership of any entry
+/// whose restoration fails is retained in governor.json for later retry.
 pub fn release_all() -> usize {
     let v = read_state();
     let saved = load_saved_u64(&v, "saved", "max");
@@ -1217,6 +1210,11 @@ pub fn release_all() -> usize {
     let saved_low = load_saved_u64(&v, "saved_low", "0");
     let saved_ctrl = load_saved_ctrl(&v);
     let skip: BTreeSet<String> = marker_units().into_iter().collect();
+    let mut rem_saved: Owned = BTreeMap::new();
+    let mut rem_cpu: Owned = BTreeMap::new();
+    let mut rem_uclamp: OwnedStr = BTreeMap::new();
+    let mut rem_low: Owned = BTreeMap::new();
+    let mut rem_ctrl: BTreeSet<String> = BTreeSet::new();
     let mut n = 0;
     for (rel, (orig, wrote)) in &saved {
         // A unit frozen by us owns its memory.high (freeze squeeze); thaw
@@ -1226,6 +1224,8 @@ pub fn release_all() -> usize {
         }
         if write_high(rel, orig) {
             n += 1;
+        } else {
+            rem_saved.insert(rel.clone(), (orig.clone(), *wrote));
         }
     }
     for (rel, (orig, wrote)) in &saved_cpu {
@@ -1234,6 +1234,8 @@ pub fn release_all() -> usize {
         }
         if write_cpu_weight(rel, orig) {
             n += 1;
+        } else {
+            rem_cpu.insert(rel.clone(), (orig.clone(), *wrote));
         }
     }
     for (rel, (orig, wrote)) in &saved_uclamp {
@@ -1243,6 +1245,8 @@ pub fn release_all() -> usize {
         }
         if write_uclamp_max(rel, orig) {
             n += 1;
+        } else {
+            rem_uclamp.insert(rel.clone(), (orig.clone(), wrote.clone()));
         }
     }
     for (rel, (orig, wrote)) in &saved_low {
@@ -1251,28 +1255,39 @@ pub fn release_all() -> usize {
         }
         if write_mem_low(rel, orig) {
             n += 1;
+        } else {
+            rem_low.insert(rel.clone(), (orig.clone(), *wrote));
         }
     }
     // Last: the weights above live in files the controller provides.
     for rel in &saved_ctrl {
-        if disable_cpu_controller(rel) {
+        if !has_controller(rel, "cgroup.subtree_control", "cpu") || !children_cpu_default(rel) {
+            continue;
+        }
+        if cg_write(rel, "cgroup.subtree_control", "-cpu") {
             n += 1;
+        } else {
+            rem_ctrl.insert(rel.clone());
         }
     }
-    write_state(&json!({
+    let mut out = json!({
         "level": "calm",
         "enabled": true,
-        "saved": json!({}),
-        "saved_cpu": json!({}),
-        "saved_uclamp": json!({}),
-        "saved_ctrl": Vec::<Value>::new(),
+        "saved": saved_json(&rem_saved),
+        "saved_cpu": saved_json(&rem_cpu),
+        "saved_uclamp": saved_str_json(&rem_uclamp),
+        "saved_ctrl": ctrl_json(&rem_ctrl),
         "limited": Vec::<Value>::new(),
         "napped": Vec::<Value>::new(),
         "filecache_guard": false,
         "refault_mb_s": 0.0,
         "cpu_busy": false,
         "reclaimed_mb": 0
-    }));
+    });
+    if !rem_low.is_empty() {
+        out["saved_low"] = saved_json(&rem_low);
+    }
+    let _ = write_state(&out);
     n
 }
 
@@ -1321,15 +1336,16 @@ impl Governor {
         if n > 0 {
             eprintln!("governor: restored {n} cgroup limit(s) left by a previous run");
         }
+        let rem = read_state();
         let profile = MemProfile::current();
         eprintln!("governor: {}", profile.summary());
         Governor {
             level: Level::Calm,
             profile,
-            saved: BTreeMap::new(),
-            saved_cpu: BTreeMap::new(),
-            saved_uclamp: BTreeMap::new(),
-            saved_ctrl: BTreeSet::new(),
+            saved: load_saved_u64(&rem, "saved", "max"),
+            saved_cpu: load_saved_u64(&rem, "saved_cpu", "100"),
+            saved_uclamp: load_saved_str(&rem, "saved_uclamp"),
+            saved_ctrl: load_saved_ctrl(&rem),
             last_focus: BTreeMap::new(),
             idle_reclaimed: BTreeMap::new(),
             recent_peak: BTreeMap::new(),
@@ -1380,12 +1396,20 @@ impl Governor {
                 || !self.saved_uclamp.is_empty()
                 || !self.saved_ctrl.is_empty()
             {
+                let _ = self.persist();
                 release_all();
-                self.saved.clear();
-                self.saved_cpu.clear();
-                self.saved_uclamp.clear();
-                self.saved_ctrl.clear();
-                eprintln!("governor: disabled by pref, limits released");
+                let rem = read_state();
+                self.saved = load_saved_u64(&rem, "saved", "max");
+                self.saved_cpu = load_saved_u64(&rem, "saved_cpu", "100");
+                self.saved_uclamp = load_saved_str(&rem, "saved_uclamp");
+                self.saved_ctrl = load_saved_ctrl(&rem);
+                if self.saved.is_empty()
+                    && self.saved_cpu.is_empty()
+                    && self.saved_uclamp.is_empty()
+                    && self.saved_ctrl.is_empty()
+                {
+                    eprintln!("governor: disabled by pref, limits released");
+                }
             }
             self.write_status(&[], &[], false);
             return;
@@ -1543,15 +1567,25 @@ impl Governor {
                     // aligned to 64 KiB reads back exactly on 4K/16K/64K
                     // pages, which is how ownership is recognised.
                     let v = v & !(64 * 1024 - 1);
-                    // Record ownership BEFORE the write: a daemon killed in
-                    // between must still find (and restore) this limit.
-                    let orig = self
-                        .saved
-                        .get(&rel)
+                    // Record ownership BEFORE the write and refuse to apply
+                    // the limit unless rollback state actually persisted.
+                    let prev = self.saved.get(&rel).cloned();
+                    let orig = prev
+                        .as_ref()
                         .map(|(o, _)| o.clone())
                         .unwrap_or_else(|| "max".to_string());
                     self.saved.insert(rel.clone(), (orig, v));
-                    self.persist();
+                    if !self.persist() {
+                        if let Some(p) = prev {
+                            self.saved.insert(rel.clone(), p);
+                        } else {
+                            self.saved.remove(&rel);
+                        }
+                        if let Some(h) = high.filter(|_| ours) {
+                            limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                        }
+                        continue;
+                    }
                     if !ours {
                         eprintln!(
                             "governor: limiting {} ({}, {} MB) at {} MB [{}]",
@@ -1564,6 +1598,16 @@ impl Governor {
                     }
                     if write_high(&rel, &v.to_string()) {
                         limited.push((unit_of(&rel), label(&rel, &pids), cur, v));
+                    } else {
+                        if let Some(p) = prev {
+                            self.saved.insert(rel.clone(), p);
+                        } else {
+                            self.saved.remove(&rel);
+                        }
+                        let _ = self.persist();
+                        if let Some(h) = high.filter(|_| ours) {
+                            limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                        }
                     }
                 }
                 HighAction::Release => {
@@ -1572,10 +1616,13 @@ impl Governor {
                         .get(&rel)
                         .map(|(o, _)| o.clone())
                         .unwrap_or_else(|| "max".into());
-                    write_high(&rel, &orig);
-                    self.saved.remove(&rel);
-                    self.persist();
-                    eprintln!("governor: released {} ({})", label(&rel, &pids), unit_of(&rel));
+                    if write_high(&rel, &orig) {
+                        self.saved.remove(&rel);
+                        let _ = self.persist();
+                        eprintln!("governor: released {} ({})", label(&rel, &pids), unit_of(&rel));
+                    } else if let Some(h) = high {
+                        limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                    }
                 }
             }
         }
@@ -1678,15 +1725,24 @@ impl Governor {
             let uclamp = self.apply_uclamp_max(node, t.uclamp_max_pct);
             applied.insert(node.clone(), (weight, uclamp));
         }
-        if plan.is_empty() {
+        if plan.is_empty() && self.saved_cpu.is_empty() && self.saved_uclamp.is_empty() {
             self.qos_idle_ticks = self.qos_idle_ticks.saturating_add(1);
             if self.qos_idle_ticks >= QOS_IDLE_TICKS && !self.saved_ctrl.is_empty() {
+                let mut rem = BTreeSet::new();
                 for rel in std::mem::take(&mut self.saved_ctrl) {
-                    if disable_cpu_controller(&rel) {
+                    if !has_controller(&rel, "cgroup.subtree_control", "cpu")
+                        || !children_cpu_default(&rel)
+                    {
+                        continue;
+                    }
+                    if cg_write(&rel, "cgroup.subtree_control", "-cpu") {
                         eprintln!("governor: cpu controller off again in {}", unit_of(&rel));
+                    } else {
+                        rem.insert(rel);
                     }
                 }
-                self.persist();
+                self.saved_ctrl = rem;
+                let _ = self.persist();
             }
         } else {
             self.qos_idle_ticks = 0;
@@ -1709,14 +1765,17 @@ impl Governor {
             return false;
         }
         self.saved_ctrl.insert(rel.to_string());
-        self.persist();
+        if !self.persist() {
+            self.saved_ctrl.remove(rel);
+            return false;
+        }
         if cg_write(rel, "cgroup.subtree_control", "+cpu") {
             eprintln!("governor: cpu controller on in {} (its apps can now be weighted)", unit_of(rel));
             true
         } else {
             self.saved_ctrl.remove(rel);
             self.ctrl_failed.insert(rel.to_string());
-            self.persist();
+            let _ = self.persist();
             false
         }
     }
@@ -1725,7 +1784,7 @@ impl Governor {
         let Some(live) = read_cpu_weight(rel) else {
             // No cpu controller here (any more): nothing of ours is left.
             if self.saved_cpu.remove(rel).is_some() {
-                self.persist();
+                let _ = self.persist();
             }
             return None;
         };
@@ -1734,14 +1793,16 @@ impl Governor {
             None => false,
         };
         if !ours && self.saved_cpu.remove(rel).is_some() {
-            self.persist();
+            let _ = self.persist();
         }
         match target {
             None => {
                 if ours {
-                    if let Some((orig, _)) = self.saved_cpu.remove(rel) {
-                        write_cpu_weight(rel, &orig);
-                        self.persist();
+                    if let Some((orig, _)) = self.saved_cpu.get(rel).cloned() {
+                        if write_cpu_weight(rel, &orig) {
+                            self.saved_cpu.remove(rel);
+                            let _ = self.persist();
+                        }
                     }
                 }
                 None
@@ -1754,18 +1815,29 @@ impl Governor {
                 if !ours && live != 100 {
                     return None;
                 }
-                let orig = self
-                    .saved_cpu
-                    .get(rel)
+                let prev = self.saved_cpu.get(rel).cloned();
+                let orig = prev
+                    .as_ref()
                     .map(|(o, _)| o.clone())
                     .unwrap_or_else(|| live.to_string());
                 self.saved_cpu.insert(rel.to_string(), (orig, w));
-                self.persist();
+                if !self.persist() {
+                    if let Some(p) = prev {
+                        self.saved_cpu.insert(rel.to_string(), p);
+                    } else {
+                        self.saved_cpu.remove(rel);
+                    }
+                    return None;
+                }
                 if write_cpu_weight(rel, &w.to_string()) {
                     Some(w)
                 } else {
-                    self.saved_cpu.remove(rel);
-                    self.persist();
+                    if let Some(p) = prev {
+                        self.saved_cpu.insert(rel.to_string(), p);
+                    } else {
+                        self.saved_cpu.remove(rel);
+                    }
+                    let _ = self.persist();
                     None
                 }
             }
@@ -1775,7 +1847,7 @@ impl Governor {
     fn apply_uclamp_max(&mut self, rel: &str, target: Option<u32>) -> Option<u32> {
         let Some(live) = read_uclamp_max(rel) else {
             if self.saved_uclamp.remove(rel).is_some() {
-                self.persist();
+                let _ = self.persist();
             }
             return None;
         };
@@ -1784,14 +1856,16 @@ impl Governor {
             None => false,
         };
         if !ours && self.saved_uclamp.remove(rel).is_some() {
-            self.persist();
+            let _ = self.persist();
         }
         match target {
             None => {
                 if ours {
-                    if let Some((orig, _)) = self.saved_uclamp.remove(rel) {
-                        write_uclamp_max(rel, &orig);
-                        self.persist();
+                    if let Some((orig, _)) = self.saved_uclamp.get(rel).cloned() {
+                        if write_uclamp_max(rel, &orig) {
+                            self.saved_uclamp.remove(rel);
+                            let _ = self.persist();
+                        }
                     }
                 }
                 None
@@ -1805,23 +1879,44 @@ impl Governor {
                 if !ours && live != "max" {
                     return None;
                 }
-                let orig = self
-                    .saved_uclamp
-                    .get(rel)
+                let prev = self.saved_uclamp.get(rel).cloned();
+                let orig = prev
+                    .as_ref()
                     .map(|(o, _)| o.clone())
                     .unwrap_or(live);
                 self.saved_uclamp.insert(rel.to_string(), (orig.clone(), want.clone()));
-                self.persist();
+                if !self.persist() {
+                    if let Some(p) = prev {
+                        self.saved_uclamp.insert(rel.to_string(), p);
+                    } else {
+                        self.saved_uclamp.remove(rel);
+                    }
+                    return None;
+                }
                 if write_uclamp_max(rel, &want) {
                     // Record the kernel's quantized read-back value for exact ownership.
                     if let Some(actual) = read_uclamp_max(rel).filter(|s| valid_uclamp_val(s)) {
-                        self.saved_uclamp.insert(rel.to_string(), (orig, actual));
-                        self.persist();
+                        self.saved_uclamp.insert(rel.to_string(), (orig.clone(), actual.clone()));
+                        if !self.persist() && !uclamp_eq(Some(&actual), &want) {
+                            if write_uclamp_max(rel, &orig) {
+                                if let Some(p) = prev {
+                                    self.saved_uclamp.insert(rel.to_string(), p);
+                                } else {
+                                    self.saved_uclamp.remove(rel);
+                                }
+                                let _ = self.persist();
+                                return None;
+                            }
+                        }
                     }
                     Some(pct)
                 } else {
-                    self.saved_uclamp.remove(rel);
-                    self.persist();
+                    if let Some(p) = prev {
+                        self.saved_uclamp.insert(rel.to_string(), p);
+                    } else {
+                        self.saved_uclamp.remove(rel);
+                    }
+                    let _ = self.persist();
                     None
                 }
             }
@@ -1829,13 +1924,13 @@ impl Governor {
     }
 
     /// Ownership only (status untouched): called right before each write.
-    fn persist(&self) {
+    fn persist(&self) -> bool {
         let mut v = read_state();
         v["saved"] = saved_json(&self.saved);
         v["saved_cpu"] = saved_json(&self.saved_cpu);
         v["saved_uclamp"] = saved_str_json(&self.saved_uclamp);
         v["saved_ctrl"] = ctrl_json(&self.saved_ctrl);
-        write_state(&v);
+        write_state(&v)
     }
 
     fn write_status(
@@ -1863,7 +1958,8 @@ impl Governor {
                 })
             })
             .collect();
-        let v = json!({
+        let prev = read_state();
+        let mut v = json!({
             "level": self.level.as_str(),
             "enabled": enabled,
             "saved": saved,
@@ -1877,7 +1973,10 @@ impl Governor {
             "cpu_busy": self.cpu_busy,
             "reclaimed_mb": self.reclaimed_total / MIB,
         });
-        write_state(&v);
+        if let Some(low) = prev.get("saved_low").filter(|m| m.as_object().is_some_and(|o| !o.is_empty())) {
+            v["saved_low"] = low.clone();
+        }
+        let _ = write_state(&v);
     }
 }
 
@@ -2694,6 +2793,41 @@ mod tests {
                 ("/u/app.slice/t.slice/c.scope".to_string(), nap),
                 ("/u/app.slice/t.slice/d.scope".to_string(), target(Some(20), None)),
             ]
+        );
+    }
+
+    #[test]
+    fn write_state_reports_failure_when_runtime_dir_unwritable() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = crate::safefs::test_base();
+        let dir = std::path::Path::new(&base).join("omarchy-task-manager");
+        let rel = format!("{}/app.slice/x.scope", user_root());
+        // Ensure child dir exists, then make it read-only (0o500) so write_atomic fails.
+        assert!(write_state(&json!({})));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut m = Map::new();
+        m.insert(rel.clone(), json!({"orig": "100", "wrote": 20}));
+        let bad_payload = json!({"saved_cpu": Value::Object(m)});
+        let failed = !write_state(&bad_payload);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed, "write_state must return false when runtime dir is unwritable");
+        let mut m_cpu = Map::new();
+        m_cpu.insert(rel.clone(), json!({"orig": "100", "wrote": 20}));
+        let mut m_uc = Map::new();
+        m_uc.insert(rel.clone(), json!({"orig": "max", "wrote": "50.00"}));
+        let ok_payload = json!({
+            "saved_cpu": Value::Object(m_cpu),
+            "saved_uclamp": Value::Object(m_uc)
+        });
+        assert!(write_state(&ok_payload));
+        let st = read_state();
+        assert_eq!(
+            load_saved_u64(&st, "saved_cpu", "100").get(&rel),
+            Some(&("100".to_string(), 20))
+        );
+        assert_eq!(
+            load_saved_str(&st, "saved_uclamp").get(&rel),
+            Some(&("max".to_string(), "50.00".to_string()))
         );
     }
 }

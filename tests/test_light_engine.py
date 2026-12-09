@@ -535,6 +535,130 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(tm.zram_free_mb_from(swaps), (7864316 - 1048576) // 1024)
         self.assertEqual(tm.zram_free_mb_from("Filename\tType\tSize\tUsed\tPriority\n/swap/swapfile\tfile\t16777212\t0\t10\n"), 0)
 
+    def test_governor_rollback_persistence_and_restore_retention(self):
+        rel = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/app-test.scope"
+        slice_rel = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice"
+        disk = {}
+        live_weight = {rel: 100}
+        live_uclamp = {rel: "max"}
+        live_high = {rel: 256 * tm.MIB}
+        live_ctrl = {slice_rel: "memory pids"}
+        writes = []
+        persist_ok = [False]
+        restore_ok = [False]
+
+        def fake_gov_state():
+            return dict(disk)
+
+        def fake_gov_write(v):
+            if not persist_ok[0]:
+                return False
+            disk.clear()
+            disk.update(v)
+            return True
+
+        def fake_cg_int(r, name):
+            if name == "cpu.weight":
+                return live_weight.get(r)
+            if name == "memory.high":
+                return live_high.get(r)
+            return None
+
+        def fake_read_trim(path):
+            if path == tm.CGROOT + rel + "/cpu.uclamp.max":
+                return live_uclamp.get(rel)
+            if path == tm.CGROOT + slice_rel + "/cgroup.controllers":
+                return "cpu memory pids"
+            if path == tm.CGROOT + slice_rel + "/cgroup.subtree_control":
+                return live_ctrl.get(slice_rel)
+            return None
+
+        def fake_cg_write(r, name, val):
+            writes.append((r, name, val))
+            is_restore = (name == "cpu.weight" and val == "100") or \
+                         (name == "cpu.uclamp.max" and val == "max") or \
+                         (name == "memory.high" and val == "max") or \
+                         (name == "cgroup.subtree_control" and val == "-cpu")
+            if is_restore and not restore_ok[0]:
+                return False
+            if name == "cpu.weight":
+                live_weight[r] = int(val)
+            elif name == "cpu.uclamp.max":
+                live_uclamp[r] = val
+            elif name == "memory.high":
+                live_high[r] = None if val == "max" else int(val)
+            elif name == "cgroup.subtree_control":
+                live_ctrl[r] = "cpu memory pids" if val == "+cpu" else "memory pids"
+            return True
+
+        with patch.object(tm, "gov_state", fake_gov_state), \
+             patch.object(tm, "gov_write_state", fake_gov_write), \
+             patch.object(tm, "cg_int", fake_cg_int), \
+             patch.object(tm, "read_trim", fake_read_trim), \
+             patch.object(tm, "cg_write", fake_cg_write), \
+             patch.object(tm, "children_cpu_default", lambda r: True), \
+             patch.object(tm, "marker_units", lambda: []):
+            gov = tm.Governor()
+
+            # 1. When persisting rollback state fails, refuse to apply any CPU limit or controller.
+            self.assertFalse(gov._enable_cpu_controller(slice_rel))
+            self.assertIsNone(gov._apply_cpu_weight(rel, 20))
+            self.assertIsNone(gov._apply_uclamp_max(rel, 50))
+            self.assertEqual(writes, [])
+            self.assertEqual(live_weight[rel], 100)
+            self.assertEqual(live_uclamp[rel], "max")
+            self.assertEqual(live_ctrl[slice_rel], "memory pids")
+            self.assertEqual(gov.saved_cpu, {})
+            self.assertEqual(gov.saved_uclamp, {})
+            self.assertEqual(gov.saved_ctrl, set())
+
+            # 2. Once persistence succeeds, limits apply and rollback state is recorded.
+            persist_ok[0] = True
+            self.assertTrue(gov._enable_cpu_controller(slice_rel))
+            self.assertEqual(gov._apply_cpu_weight(rel, 20), 20)
+            self.assertEqual(gov._apply_uclamp_max(rel, 50), 50)
+            self.assertEqual(live_weight[rel], 20)
+            self.assertEqual(live_uclamp[rel], "50.00")
+            self.assertIn(rel, disk["saved_cpu"])
+            self.assertIn(rel, disk["saved_uclamp"])
+            self.assertIn(slice_rel, disk["saved_ctrl"])
+
+            # 3. Failed restore in apply_*(None) retains ownership in memory and on disk.
+            restore_ok[0] = False
+            gov._apply_cpu_weight(rel, None)
+            gov._apply_uclamp_max(rel, None)
+            self.assertIn(rel, gov.saved_cpu)
+            self.assertIn(rel, gov.saved_uclamp)
+            self.assertIn(rel, disk["saved_cpu"])
+            self.assertIn(rel, disk["saved_uclamp"])
+
+            # 4. Failed restore in governor_release() retains ownership for every failed knob.
+            disk["saved"] = {rel: {"orig": "max", "wrote": 256 * tm.MIB}}
+            self.assertEqual(tm.governor_release(), 0)
+            self.assertIn(rel, disk["saved"])
+            self.assertIn(rel, disk["saved_cpu"])
+            self.assertIn(rel, disk["saved_uclamp"])
+            self.assertIn(slice_rel, disk["saved_ctrl"])
+
+            # 5. A restarted Governor inherits unrestored ownership instead of wiping it.
+            gov2 = tm.Governor()
+            self.assertIn(rel, gov2.saved)
+            self.assertIn(rel, gov2.saved_cpu)
+            self.assertIn(rel, gov2.saved_uclamp)
+            self.assertIn(slice_rel, gov2.saved_ctrl)
+
+            # 6. Once restoration succeeds, every knob restores and ownership clears cleanly.
+            restore_ok[0] = True
+            self.assertEqual(tm.governor_release(), 4)
+            self.assertEqual(live_weight[rel], 100)
+            self.assertEqual(live_uclamp[rel], "max")
+            self.assertIsNone(live_high[rel])
+            self.assertEqual(live_ctrl[slice_rel], "memory pids")
+            self.assertEqual(disk["saved"], {})
+            self.assertEqual(disk["saved_cpu"], {})
+            self.assertEqual(disk["saved_uclamp"], {})
+            self.assertEqual(disk["saved_ctrl"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
