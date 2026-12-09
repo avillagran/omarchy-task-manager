@@ -1,9 +1,14 @@
 # Task Manager
 
-![The Task Manager card: apps and background groups with CPU sparklines coloured by load, the governor holding back a background process, and the activity graph](preview.png)
+![Processes tab: unified RAM bar, live memory governor HUD, apps and background groups with CPU sparklines, and smooth CPU/RAM/core activity graph](preview.png)
 
-Your Omarchy bar gains a kill switch for RAM hogs. When memory runs out,
-apps freeze in place — greyed out, under the watchful eye of a blinking Omi —
+| GPUs (`2`) | Compositor FPS (`3`) |
+| --- | --- |
+| ![GPUs tab: radial load gauge, segmented VRAM/UMA bar, KPI sparklines, liquid-scrolling GPU activity graph, hardware engines, and GPU process table](preview-gpus.png) | ![Compositor FPS tab: live Wayland FPS and frame-time graphs, p50/p95/1%-low stats, Hyprland runtime toggles, and active layer surfaces](preview-fps.png) |
+
+Your Omarchy bar gains a kill switch for RAM hogs, a live multi-GPU
+monitor, and a Wayland compositor FPS lab. When memory runs out, apps
+freeze in place — greyed out, under the watchful eye of a blinking Omi —
 while the kernel squeezes their idle pages into compressed RAM. Click, and
 they come back like nothing happened.
 
@@ -46,9 +51,24 @@ they come back like nothing happened.
   column's colours (so a past spike still shows), full CPU/RAM history with
   per-core detail, and a System section showing what the daemons are up to.
   Per-app CPU is % of one core, like `top`.
-- **Keyboard first.** `↑↓` select, `Enter` focus, `Space` pause, `X` kill,
-  `→` tree, `K` click-kill, `G` graphs, `D` cores, `B` bar mode, `R` refresh,
-  `Esc` close. A legend line at the bottom of the card lists them all.
+- **Multi-GPU telemetry tab (`2`).** Live monitoring for NVIDIA (multi-GPU
+  discrete), Apple Silicon (`aurora`/`asahi` UMA), AMD (`amdgpu`), Intel
+  (`i915`/`xe`), and generic DRM/GEM: animated 270° radial load gauge,
+  segmented VRAM/UMA bar with controller badge, sculpted KPI cards (Power,
+  Temp, Fan, Jobs/s, Clock) with inline sparklines, smooth liquid-scrolling
+  multi-series activity graph with toggleable overlays, hardware engines
+  breakdown, and a sortable GPU process list.
+- **Compositor FPS & Frame-Time Lab (`3`).** Live Wayland `FrameAnimation`
+  FPS and frame-time graphs (avg, p50, p95, max, 1% low, drop %) plus
+  runtime Hyprland diagnostic toggles (blur, xray, shadows, direct scanout,
+  animations) with zero idle cost when closed.
+- **Hybrid-CPU P-core boost.** Keeps `session.slice` (Hyprland, Quickshell,
+  PipeWire) responsive under heavy load via per-thread `uclamp_min` scheduling
+  hints without leaving E-core contention to stall the compositor.
+- **Keyboard first.** `1`/`2`/`3` or `Tab` switch views, `↑↓` select, `Enter`
+  focus, `Space` pause, `X` kill, `→` tree, `K` click-kill, `G` graphs,
+  `D` cores, `B` bar mode, `R` refresh, `Esc` close. A legend line at the
+  bottom of the card lists them all.
 - **A list you can scan.** App icons, a RAM bar coloured by how full memory
   is, CPU and RAM in aligned columns that warm up with load, click a column
   title to sort, `/` to filter by name or PID, and quick filters (paused,
@@ -66,11 +86,25 @@ they come back like nothing happened.
 
 ## Install
 
+One rootless command installs the plugin, places it on the bar, and applies
+the user-space Omarchy cgroup patch so App Nap CPU QoS and proactive memory
+management work out of the box (no root required):
+
 ```sh
-omarchy plugin add https://github.com/avillagran/omarchy-task-manager --enable --yes && omarchy bar put io.github.avillagran.omarchy-task-manager --section right
+omarchy plugin add https://github.com/avillagran/omarchy-task-manager --enable --yes && omarchy bar put io.github.avillagran.omarchy-task-manager --section right && mkdir -p ~/.config/systemd/user/app-.scope.d && printf '[Scope]\nCPUWeight=100\n' > ~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf && systemctl --user daemon-reload
 ```
 
-You can move or adjust the widget later from Omarchy shell bar settings.
+What this one-liner does:
+
+1. **Installs & enables Task Manager** (`main`) and puts it in the right
+   section of the Omarchy bar (movable anytime from shell bar settings).
+2. **Enables persistent `+cpu` cgroup delegation in `app-graphical.slice`**
+   via a rootless user drop-in (`~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf`,
+   matching upstream [`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607))
+   so App Nap CPU weights apply to every newly launched graphical app across
+   reboots and reloads. *(Omarchy 4.6 already ships zram, `vm.swappiness=1`,
+   `session.slice` protection, and MGLRU on x86_64; Apple Silicon MGLRU
+   support is tracked in [`omacom/omarchy-pkgs#5281`](https://github.com/omacom/omarchy-pkgs/pull/5281).)*
 
 The plugin ships **source only**, no prebuilt binary, and two engines that
 speak the same commands and JSON:
@@ -80,7 +114,8 @@ speak the same commands and JSON:
 | Needs | nothing (stock `python3`) | `cargo`, builds locally |
 | List, pause/resume, kill, tree, veils | yes | yes |
 | Pressure safety net (auto-pause) | yes | yes |
-| Memory governor | yes | yes |
+| Memory governor + `session.slice` uclamp | yes | yes |
+| Multi-GPU telemetry & Compositor FPS lab | yes | yes |
 | Per-app CPU % | while the card is open | always |
 | Watch, resident | ~17 MB; ~0.05% CPU while memory is calm, ~0.3% while the governor works | ~3 MB, ~1% CPU |
 
@@ -94,7 +129,7 @@ light engine and the gear panel says why. Nothing is downloaded.
 ## Remove
 
 ```sh
-omarchy plugin remove io.github.avillagran.omarchy-task-manager --yes
+omarchy plugin remove io.github.avillagran.omarchy-task-manager --yes && rm -f ~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf && systemctl --user daemon-reload
 ```
 
 Removing or disabling the plugin stops the engine with the shell's widget:
