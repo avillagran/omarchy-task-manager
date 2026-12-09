@@ -1239,6 +1239,10 @@ BarWidget {
   property int selIdx: -1
   // Gear panel: shortcut, watchdog thresholds, display toggles.
   property bool prefsOpen: false
+  // Main content tabs: "procs" (processes + RAM/governor) | "fps" (compositor FPS lab).
+  property string activeTab: "procs"
+  readonly property bool procsTabVisible: !root.prefsOpen && root.activeTab === "procs"
+  readonly property bool fpsTabVisible: !root.prefsOpen && root.activeTab === "fps"
 
   // Cursor in popup-window coordinates, for the mascot's subtle look-at.
   // Fed by the popup's full-screen hover area and the card interceptor.
@@ -1260,18 +1264,25 @@ BarWidget {
 
   function handleCardKey(ev) {
     if (root.isSuperKey(ev.key)) { root.superHeld = true; return }
+    if (ev.key === Qt.Key_1) { root.prefsOpen = false; root.activeTab = "procs"; ev.accepted = true; return }
+    if (ev.key === Qt.Key_2) { root.prefsOpen = false; root.activeTab = "fps"; ev.accepted = true; return }
     if (ev.key === Qt.Key_K) { root.killByClick(); ev.accepted = true; return }
-    if (ev.key === Qt.Key_Slash) { searchField.forceActiveFocus(); ev.accepted = true; return }
+    if (ev.key === Qt.Key_Slash && root.procsTabVisible) { searchField.forceActiveFocus(); ev.accepted = true; return }
     if (ev.key === Qt.Key_Escape) {
       if (root.prefsOpen) { root.prefsOpen = false } else { root.closePopup() }
       ev.accepted = true; return
     }
-    if (ev.key === Qt.Key_R) { root.refresh(); ev.accepted = true; return }
+    if (ev.key === Qt.Key_R) {
+      if (root.fpsTabVisible) fpsTabView.refreshHypr()
+      else root.refresh()
+      ev.accepted = true; return
+    }
     if (ev.key === Qt.Key_O) {
       root.prefsOpen = !root.prefsOpen
       if (root.prefsOpen) root.readKeybind()
       ev.accepted = true; return
     }
+    if (!root.procsTabVisible) return
     if (ev.key === Qt.Key_G) { root.setPref("showGraphs", !root.pref("showGraphs", true)); ev.accepted = true; return }
     if (ev.key === Qt.Key_D) { root.setPref("graphDetail", !root.pref("graphDetail", false)); ev.accepted = true; return }
     if (ev.key === Qt.Key_B) { root.cycleBarMode(); ev.accepted = true; return }
@@ -2089,10 +2100,64 @@ BarWidget {
           }
         }
 
+        // Top segmented tab selector: Processes vs live Compositor FPS Lab.
+        Rectangle {
+          Layout.fillWidth: true
+          Layout.preferredHeight: 28
+          implicitHeight: 28
+          radius: 7
+          color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
+          border.color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.14)
+          border.width: 1
+
+          RowLayout {
+            anchors.fill: parent
+            anchors.margins: 2
+            spacing: 2
+            Repeater {
+              model: [
+                { id: "procs", label: root.tr("tabProcs") },
+                { id: "fps",   label: root.tr("tabFps") }
+              ]
+              delegate: Rectangle {
+                id: tabBtn
+                required property var modelData
+                readonly property bool selected: !root.prefsOpen && root.activeTab === modelData.id
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                radius: 5
+                color: tabBtn.selected
+                       ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.20)
+                       : (tabBtnMa.containsMouse ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08) : "transparent")
+                Text {
+                  textFormat: Text.PlainText
+                  anchors.centerIn: parent
+                  text: tabBtn.modelData.label
+                  color: tabBtn.selected ? Color.accent : root.dimText(0.75)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: tabBtn.selected
+                }
+                MouseArea {
+                  id: tabBtnMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: {
+                    root.prefsOpen = false
+                    root.activeTab = tabBtn.modelData.id
+                  }
+                }
+              }
+            }
+          }
+        }
+
         // Unified Memory + Live Governor HUD: fixed height (no layout jumps
         // under the cursor on 2s polls), stacked apps | cache | free bar,
         // and one scannable status line with full telemetry on hover.
         ColumnLayout {
+          visible: root.procsTabVisible
           Layout.fillWidth: true
           Layout.fillHeight: false
           spacing: Style.space(6)
@@ -2177,7 +2242,7 @@ BarWidget {
           // implicitHeight=0 cache bug, hover reveals full PSI/target detail).
           Rectangle {
             id: govHud
-            visible: !root.prefsOpen && root.memTotalMb > 0
+            visible: root.procsTabVisible && root.memTotalMb > 0
             Layout.fillWidth: true
             implicitHeight: 24
             Layout.preferredHeight: 24
@@ -2261,7 +2326,7 @@ BarWidget {
         // Engine banner: the full engine was wanted but did not build. The
         // light engine keeps everything working; say so, with the reason.
         Rectangle {
-          visible: root.engineState === "failed" && !root.lightChosen && !root.prefsOpen
+          visible: root.engineState === "failed" && !root.lightChosen && root.procsTabVisible
           Layout.fillWidth: true
           implicitHeight: engineCol.implicitHeight + Style.space(16)
           color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.12)
@@ -2713,7 +2778,7 @@ BarWidget {
         // swap). Capped to 2 compact rows with implicitHeight so they never
         // break layout sizing.
         Repeater {
-          model: root.prefsOpen ? [] : root.suggestions.filter(function(sg) { return sg.kind !== "pressure" && sg.kind !== "governor" }).slice(0, 2)
+          model: !root.procsTabVisible ? [] : root.suggestions.filter(function(sg) { return sg.kind !== "pressure" && sg.kind !== "governor" }).slice(0, 2)
           Rectangle {
             required property var modelData
             Layout.fillWidth: true
@@ -2746,7 +2811,7 @@ BarWidget {
 
         // Search + segmented quick filters, then the column titles.
         RowLayout {
-          visible: !root.prefsOpen
+          visible: root.procsTabVisible
           Layout.fillWidth: true
           Layout.fillHeight: false
           spacing: Style.space(6)
@@ -2844,7 +2909,7 @@ BarWidget {
           }
         }
         RowLayout {
-          visible: !root.prefsOpen
+          visible: root.procsTabVisible
           Layout.fillWidth: true
           Layout.fillHeight: false
           Layout.leftMargin: Style.space(8)
@@ -2865,7 +2930,7 @@ BarWidget {
         // each 2s poll — and it scrolls natively.
         ListView {
           id: listFlick
-          visible: !root.prefsOpen
+          visible: root.procsTabVisible
           Layout.fillWidth: true
           Layout.fillHeight: true
           Layout.minimumHeight: 110
@@ -3413,12 +3478,30 @@ BarWidget {
           }
         }
 
+        // Live Compositor FPS & Frame-Time Lab tab (zero cost when inactive).
+        CompositorFpsTab {
+          id: fpsTabView
+          visible: root.fpsTabVisible
+          active: root.popupOpen && root.fpsTabVisible
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          Layout.minimumHeight: 240
+          textColor: Color.popups.text
+          accentColor: Color.accent
+          borderColor: Color.popups.border
+          warnColor: Color.warning
+          critColor: Color.urgent
+          uiFont: Style.font.family
+          monoFont: root.iconFont
+          trFn: function(k) { return root.tr(k) }
+        }
+
         // --- activity section: historical CPU/RAM (collapsible, yields on tiny windows) ---
         Column {
           id: activitySection
           Layout.fillWidth: true
           spacing: Style.space(4)
-          visible: root.pref("showGraphs", true) && !root.prefsOpen && popupWin.height >= 460
+          visible: root.pref("showGraphs", true) && root.procsTabVisible && popupWin.height >= 460
 
           RowLayout {
             width: parent.width
@@ -3478,7 +3561,7 @@ BarWidget {
         }
 
         Row {
-          visible: root.frozenCount > 0
+          visible: root.procsTabVisible && root.frozenCount > 0
           Layout.alignment: Qt.AlignHCenter
           spacing: Style.space(8)
           Button {
@@ -3501,7 +3584,7 @@ BarWidget {
           Layout.fillHeight: false
           spacing: Style.space(8)
           Button {
-            visible: !root.pref("showGraphs", true) && !root.prefsOpen && popupWin.height >= 460
+            visible: !root.pref("showGraphs", true) && root.procsTabVisible && popupWin.height >= 460
             iconText: "▴ " + root.tr("activity")
             bordered: false
             onClicked: root.setPref("showGraphs", true)
@@ -3509,11 +3592,11 @@ BarWidget {
           Text {
             textFormat: Text.PlainText
             Layout.fillWidth: true
-            text: root.tr("keysHint")
+            text: root.fpsTabVisible ? root.tr("fpsKeysHint") : root.tr("keysHint")
             color: root.dimText(0.46)
             font.family: Style.font.family
             font.pixelSize: Style.font.caption - 1
-            horizontalAlignment: (!root.pref("showGraphs", true) && !root.prefsOpen && popupWin.height >= 460)
+            horizontalAlignment: (!root.pref("showGraphs", true) && root.procsTabVisible && popupWin.height >= 460)
                                  ? Text.AlignRight : Text.AlignHCenter
             elide: Text.ElideRight
           }

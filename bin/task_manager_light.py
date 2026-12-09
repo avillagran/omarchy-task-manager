@@ -3873,6 +3873,126 @@ def calm_filecache_reclaim(cls, app_focused, p):
     return None
 
 
+def session_uclamp_min_from_ecore(ecore_pct):
+    """Minimum `sched_util_min` percentage for session.slice threads on
+    heterogeneous P+E CPUs. Sitting just above efficiency-core capacity steers
+    Linux EAS to place Hyprland / Quickshell on performance cores without pinning."""
+    if ecore_pct is None:
+        return None
+    return max(35, min(75, int(ecore_pct) + 5))
+
+
+def session_uclamp_min_units(ecore_pct):
+    pct = session_uclamp_min_from_ecore(ecore_pct)
+    if pct is None:
+        return None
+    return min(1024, (pct * 1024 + 50) // 100)
+
+
+def _sched_attr_syscalls():
+    import platform
+    m = platform.machine()
+    if m == "aarch64":
+        return 274, 275
+    if m == "x86_64":
+        return 314, 315
+    return None, None
+
+
+import ctypes
+
+try:
+    _LIBC = ctypes.CDLL(None)
+except OSError:
+    _LIBC = None
+
+
+class _SchedAttr(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("sched_policy", ctypes.c_uint32),
+        ("sched_flags", ctypes.c_uint64),
+        ("sched_nice", ctypes.c_int32),
+        ("sched_priority", ctypes.c_uint32),
+        ("sched_runtime", ctypes.c_uint64),
+        ("sched_deadline", ctypes.c_uint64),
+        ("sched_period", ctypes.c_uint64),
+        ("sched_util_min", ctypes.c_uint32),
+        ("sched_util_max", ctypes.c_uint32),
+    ]
+
+
+def _get_task_uclamp_min(tid):
+    _, nr_get = _sched_attr_syscalls()
+    if nr_get is None or _LIBC is None:
+        return None
+    attr = _SchedAttr()
+    rc = _LIBC.syscall(nr_get, ctypes.c_int(tid), ctypes.byref(attr), ctypes.c_uint(ctypes.sizeof(attr)), ctypes.c_uint(0))
+    return int(attr.sched_util_min) if rc == 0 else None
+
+
+def _set_task_uclamp_min(tid, util_min):
+    nr_set, _ = _sched_attr_syscalls()
+    if nr_set is None or _LIBC is None:
+        return False
+    attr = _SchedAttr()
+    attr.size = ctypes.sizeof(attr)
+    attr.sched_flags = 0x08 | 0x10 | 0x20  # KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN
+    attr.sched_util_min = max(0, min(1024, int(util_min)))
+    rc = _LIBC.syscall(nr_set, ctypes.c_int(tid), ctypes.byref(attr), ctypes.c_uint(0))
+    return rc == 0
+
+
+def _session_slice_tids():
+    root = CGROOT + user_root() + "/session.slice"
+    stack = [(root, 0)]
+    pids, visited = [], 0
+    while stack and visited < 256:
+        d, depth = stack.pop()
+        visited += 1
+        try:
+            with open(os.path.join(d, "cgroup.procs")) as f:
+                for line in f:
+                    line = line.strip()
+                    if line.isdigit():
+                        pids.append(int(line))
+        except OSError:
+            pass
+        if depth < 3:
+            try:
+                for ent in os.scandir(d):
+                    if ent.is_dir(follow_symlinks=False):
+                        stack.append((ent.path, depth + 1))
+            except OSError:
+                pass
+    tids = []
+    for pid in pids:
+        if len(tids) >= 2048:
+            break
+        try:
+            for ent in os.scandir("/proc/%d/task" % pid):
+                if len(tids) >= 2048:
+                    break
+                if ent.name.isdigit():
+                    tids.append(int(ent.name))
+        except OSError:
+            pass
+    return tids
+
+
+def _load_saved_session_uclamp(v):
+    u = v.get("saved_session_uclamp")
+    return u if isinstance(u, int) and not isinstance(u, bool) and 0 < u <= 1024 else None
+
+
+def _release_session_task_uclamp(wrote):
+    n = 0
+    for tid in _session_slice_tids():
+        if _get_task_uclamp_min(tid) == wrote and _set_task_uclamp_min(tid, 0):
+            n += 1
+    return n
+
+
 def ecore_uclamp_from_caps(caps):
     """Efficiency-core `cpu.uclamp.max` percentage from per-CPU
     `cpu_capacity` readings; None when all CPUs are alike.
@@ -4250,7 +4370,7 @@ def _gov_load_saved_u64(v, key, default_orig):
     return out
 
 
-def _gov_load_saved_str(v, key):
+def _gov_load_saved_str(v, key, default_orig="max"):
     saved = v.get(key)
     out = {}
     if isinstance(saved, dict):
@@ -4259,7 +4379,7 @@ def _gov_load_saved_str(v, key):
                 continue
             orig = rec.get("orig")
             if not _valid_uclamp_val(orig):
-                orig = "max"
+                orig = default_orig
             wrote = rec.get("wrote")
             if not _valid_uclamp_val(wrote):
                 continue
@@ -4283,7 +4403,7 @@ def governor_release():
     Any entry whose restoration fails keeps its ownership in governor.json."""
     v = gov_state()
     skip = set(marker_units())
-    rem_saved, rem_cpu, rem_uclamp, rem_low, rem_ctrl = {}, {}, {}, {}, []
+    rem_saved, rem_cpu, rem_uclamp, rem_uclamp_min, rem_low, rem_ctrl = {}, {}, {}, {}, {}, []
     n = 0
     for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved", "max").items():
         if unit_of(rel) in skip or cg_int(rel, "memory.high") != wrote:
@@ -4307,6 +4427,17 @@ def governor_release():
             n += 1
         else:
             rem_uclamp[rel] = {"orig": orig, "wrote": wrote}
+    for rel, (orig, wrote) in _gov_load_saved_str(v, "saved_uclamp_min", "0.00").items():
+        live = read_trim(CGROOT + rel + "/cpu.uclamp.min")
+        if not _uclamp_eq(live, wrote):
+            continue
+        if cg_write(rel, "cpu.uclamp.min", orig):
+            n += 1
+        else:
+            rem_uclamp_min[rel] = {"orig": orig, "wrote": wrote}
+    saved_sess_uc = _load_saved_session_uclamp(v)
+    if saved_sess_uc is not None:
+        n += _release_session_task_uclamp(saved_sess_uc)
     # memory.low written by an earlier version (the focused-app protection,
     # since removed): still restored so an upgrade leaves nothing behind.
     for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved_low", "0").items():
@@ -4325,7 +4456,8 @@ def governor_release():
         else:
             rem_ctrl.append(rel)
     out = {"level": "calm", "enabled": True, "saved": rem_saved, "saved_cpu": rem_cpu,
-           "saved_uclamp": rem_uclamp, "saved_ctrl": rem_ctrl, "limited": [], "napped": [],
+           "saved_uclamp": rem_uclamp, "saved_uclamp_min": rem_uclamp_min, "saved_ctrl": rem_ctrl,
+           "limited": [], "napped": [],
            "filecache_guard": False, "refault_mb_s": 0.0, "cpu_busy": False,
            "reclaimed_mb": 0}
     if rem_low:
@@ -4375,6 +4507,8 @@ class Governor:
         self.saved = _gov_load_saved_u64(rem, "saved", "max")
         self.saved_cpu = _gov_load_saved_u64(rem, "saved_cpu", "100")
         self.saved_uclamp = _gov_load_saved_str(rem, "saved_uclamp")
+        self.saved_uclamp_min = _gov_load_saved_str(rem, "saved_uclamp_min", "0.00")
+        self.saved_session_uclamp = _load_saved_session_uclamp(rem)
         self.saved_ctrl = _gov_load_saved_ctrl(rem)  # slices whose cpu controller we switched on
         self.last_focus = {}        # leaf -> time it (or its app) last held the focus
         self.focus_comm = {}        # comm -> time it last held the focus
@@ -4396,6 +4530,8 @@ class Governor:
             "saved": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved.items()},
             "saved_cpu": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_cpu.items()},
             "saved_uclamp": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_uclamp.items()},
+            "saved_uclamp_min": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_uclamp_min.items()},
+            "saved_session_uclamp": self.saved_session_uclamp,
             "saved_ctrl": sorted(self.saved_ctrl),
         }
 
@@ -4457,15 +4593,17 @@ class Governor:
             self.level = "calm"
             self.cpu_busy = False
             self.fc_guard = False
-            if self.saved or self.saved_cpu or self.saved_uclamp or self.saved_ctrl:
+            if self.saved or self.saved_cpu or self.saved_uclamp or self.saved_uclamp_min or self.saved_session_uclamp is not None or self.saved_ctrl:
                 self.persist()
                 governor_release()
                 rem = gov_state()
                 self.saved = _gov_load_saved_u64(rem, "saved", "max")
                 self.saved_cpu = _gov_load_saved_u64(rem, "saved_cpu", "100")
                 self.saved_uclamp = _gov_load_saved_str(rem, "saved_uclamp")
+                self.saved_uclamp_min = _gov_load_saved_str(rem, "saved_uclamp_min", "0.00")
+                self.saved_session_uclamp = _load_saved_session_uclamp(rem)
                 self.saved_ctrl = _gov_load_saved_ctrl(rem)
-                if not (self.saved or self.saved_cpu or self.saved_uclamp or self.saved_ctrl):
+                if not (self.saved or self.saved_cpu or self.saved_uclamp or self.saved_uclamp_min or self.saved_session_uclamp is not None or self.saved_ctrl):
                     sys.stderr.write("governor: disabled by pref, limits released\n")
             self.write_status([], [], False)
             return
@@ -4499,6 +4637,9 @@ class Governor:
             sys.stderr.write("governor: cpu qos %s (cpu pressure %.0f%%)\n"
                              % ("on" if cpu_busy else "off", cpu_psi))
             self.cpu_busy = cpu_busy
+        # Heterogeneous P+E CPUs: keep session.slice threads (compositor + shell)
+        # above E-core capacity via sched_setattr(2) so EAS picks P-cores.
+        self._apply_session_task_uclamp(session_uclamp_min_units(ecore_uclamp_pct()))
         has_owned = bool(self.saved or self.saved_cpu or self.saved_uclamp or self.saved_ctrl)
         if lvl == "calm" and not fc_guard and not cpu_busy and not has_owned and m != "proactive":
             self.note_focus(now)
@@ -4661,6 +4802,28 @@ class Governor:
             self.saved_uclamp.pop(rel, None)
         self.persist()
         return None
+
+    def _apply_session_task_uclamp(self, target):
+        if target is None:
+            if self.saved_session_uclamp is not None:
+                wrote = self.saved_session_uclamp
+                self.saved_session_uclamp = None
+                _release_session_task_uclamp(wrote)
+                self.persist()
+            return
+        prev = self.saved_session_uclamp
+        if prev != target:
+            self.saved_session_uclamp = target
+            if not self.persist():
+                self.saved_session_uclamp = prev
+                return
+        for tid in _session_slice_tids():
+            cur = _get_task_uclamp_min(tid)
+            if cur is None or cur == target:
+                continue
+            if cur != 0 and prev != cur:
+                continue
+            _set_task_uclamp_min(tid, target)
 
     def full_tick(self, lvl, now, p=None, mode="auto", free_swp=None):
         p = p if p is not None else self.profile

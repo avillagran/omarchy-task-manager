@@ -54,6 +54,33 @@ const EEXIST: i32 = 17;
 // Same numbers on x86_64 and aarch64 (asm-generic table).
 const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
 const SYS_PIDFD_OPEN: c_long = 434;
+#[cfg(target_arch = "aarch64")]
+const SYS_SCHED_SETATTR: c_long = 274;
+#[cfg(target_arch = "aarch64")]
+const SYS_SCHED_GETATTR: c_long = 275;
+#[cfg(target_arch = "x86_64")]
+const SYS_SCHED_SETATTR: c_long = 314;
+#[cfg(target_arch = "x86_64")]
+const SYS_SCHED_GETATTR: c_long = 315;
+
+const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
+const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
+const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+
+#[repr(C)]
+#[derive(Default)]
+struct SchedAttr {
+    size: u32,
+    sched_policy: u32,
+    sched_flags: u64,
+    sched_nice: i32,
+    sched_priority: u32,
+    sched_runtime: u64,
+    sched_deadline: u64,
+    sched_period: u64,
+    sched_util_min: u32,
+    sched_util_max: u32,
+}
 
 pub const SIGINT: i32 = 2;
 pub const SIGKILL: i32 = 9;
@@ -191,4 +218,52 @@ impl Pidfd {
         let rc = unsafe { poll(&mut p, 1, timeout_ms) };
         rc > 0 && p.revents != 0
     }
+}
+
+/// Read a thread's `sched_util_min` (0..1024) via `sched_getattr(2)`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn get_task_uclamp_min(tid: u32) -> Option<u32> {
+    let mut attr = SchedAttr::default();
+    let sz = std::mem::size_of::<SchedAttr>() as c_uint;
+    let rc = unsafe {
+        syscall(
+            SYS_SCHED_GETATTR,
+            tid as c_int,
+            &mut attr as *mut SchedAttr,
+            sz,
+            0 as c_uint,
+        )
+    };
+    if rc == 0 { Some(attr.sched_util_min) } else { None }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn get_task_uclamp_min(_tid: u32) -> Option<u32> {
+    None
+}
+
+/// Set a thread's `sched_util_min` (0..1024) via `sched_setattr(2)` while
+/// keeping its existing scheduling policy and parameters untouched.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn set_task_uclamp_min(tid: u32, util_min: u32) -> bool {
+    let mut attr = SchedAttr {
+        size: std::mem::size_of::<SchedAttr>() as u32,
+        sched_flags: SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN,
+        sched_util_min: util_min.min(1024),
+        ..Default::default()
+    };
+    let rc = unsafe {
+        syscall(
+            SYS_SCHED_SETATTR,
+            tid as c_int,
+            &mut attr as *mut SchedAttr,
+            0 as c_uint,
+        )
+    };
+    rc == 0
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn set_task_uclamp_min(_tid: u32, _util_min: u32) -> bool {
+    false
 }
