@@ -299,6 +299,21 @@ Additional macOS-inspired rootless protections built into the governor:
   `/dev/dri/*` descriptors (`drm-resident-*`, deduplicated by client ID) so
   app memory totals reflect real unified GPU + RAM footprint.
 
+### Measured on 16 GB Apple M2 Pro (Omarchy / Asahi, 7.5 h session)
+
+Under a continuous heavy workload (Chrome 6.2 GB RSS + 377 MB GPU, T3 Code
+1.1 GB + 180 MB GPU, Hyprland/Quickshell 3.7 GB, background agents and
+services on 15.0 GB usable RAM) with `vm.swappiness=1`:
+
+- **RAM used:** 61.7%–65.0% (5.6 GB available) with **5.3 GB** of clean
+  file/`.text` cache kept hot (`0.1 MiB/s` refaults).
+- **Compressed RAM (`zram0`):** 1,206 MiB of cold background heaps packed into
+  415 MiB physical (**2.91×** effective ratio, ~791 MiB saved), with **0 B**
+  written to `/swap/swapfile`.
+- **Stalls & kills:** `pgsteal_direct = 0`, memory PSI `0.00` live (`1.45 s`
+  total over 7.5 h), **0** apps frozen, **0** OOM kills.
+- **Overhead:** Rust watch daemon at **3.6 MiB** RSS after ~5 h continuous run.
+
 ## When the shell itself is stuck
 
 The reset button (`task-manager-launch.sh shell-reset`) is the normal
