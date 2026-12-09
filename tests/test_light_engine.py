@@ -660,6 +660,46 @@ class LightEngine(unittest.TestCase):
             self.assertEqual(disk["saved_uclamp"], {})
             self.assertEqual(disk["saved_ctrl"], [])
 
+    def test_gpu_parsers_agx_aurora_nvidia_amd(self):
+        agx = ("busy_ns 4771720778894\njobs 38215202\npstate 7\npower_mw 944\n"
+               "util1 75\nutil2 75\nutil3 0\nutil4 75\n"
+               "temperature_raw 5858\ntemperature_scale 2\nrequested_frequency_hz 1338000000\n")
+        st = tm.parse_agx_stats(agx)
+        self.assertEqual(st["jobs"], 38215202)
+        self.assertEqual(st["pstate"], 7)
+        self.assertEqual(st["util_max"], 75.0)
+        self.assertEqual(st["clock_mhz"], 1338)
+        self.assertEqual(st["temp_c"], 45.8)
+        self.assertEqual(tm.parse_agx_stats("temperature_raw 2824\ntemperature_scale 1\n")["temp_c"], 44.1)
+        mm = tm.parse_agx_mem("user_resident 2942783416\nkernel_resident 13402112\nlimit 10803564544\n")
+        self.assertEqual((mm["user_resident"] + mm["kernel_resident"]) // tm.MIB, 2819)
+        self.assertEqual(tm._apple_gpu_name("apple,agx-t6020\x00apple,agx-g14x"), "Apple M2 Pro GPU")
+
+        fd = ("pos:\t0\ndrm-driver:\taurora\ndrm-client-id:\t17\n"
+              "drm-engine-vertex:\t724526118842 ns\ndrm-engine-fragment:\t6742127190332 ns\n"
+              "drm-engine-compute:\t932085489 ns\ndrm-resident-system:\t871271944\n")
+        p = tm.parse_drm_fdinfo_full(fd)
+        self.assertEqual(p["driver"], "aurora")
+        self.assertEqual(p["resident_bytes"], 871271944)
+        self.assertEqual(p["engines_ns"]["Fragment"], 6742127190332)
+        self.assertEqual(p["engines_ns"]["Vertex"], 724526118842)
+
+        csv = ("0, GPU-a, NVIDIA GeForce RTX 3070 Ti, 36, 12, 6792, 8192, 58.72, 87.50, 290.00, 1770, 2100, 59, P2\n"
+               "1, GPU-b, NVIDIA GeForce RTX 3080 Ti, 15, 4, 4057, 12288, 59.19, 52.48, 400.00, 210, 2100, 61, P2\n")
+        gpus = tm.parse_nvidia_gpus_csv(csv)
+        self.assertEqual(len(gpus), 2)
+        self.assertEqual(gpus[0]["mem_used_mb"], 6792)
+        self.assertEqual(gpus[1]["power_limit_w"], 400.0)
+
+        pmon = ("# gpu pid type sm mem enc dec jpg ofa fb ccpm command\n"
+                "    0 1846783 C 34 11 - - - - 4430 0 python\n"
+                "    1 1723 G 2 0 - - - - 210 0 Hyprland\n")
+        procs = tm.parse_nvidia_pmon(pmon)
+        self.assertEqual(len(procs), 2)
+        self.assertEqual(procs[0]["gpu_pct"], 34.0)
+        self.assertEqual(procs[0]["mem_mb"], 4430)
+        self.assertEqual(tm.parse_pp_dpm_sclk("0: 500Mhz \n1: 1800Mhz *\n2: 2450Mhz \n"), (1800, 2450))
+
 
 if __name__ == "__main__":
     unittest.main()

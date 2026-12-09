@@ -5899,6 +5899,559 @@ def cmd_shell_reset(force):
     hypr_dispatch('hl.dsp.exec_cmd("omarchy-launch-shell")')
 
 
+# ---------- GPUs (NVIDIA, Apple Silicon AGX, AMD, Intel, generic DRM) ----------
+
+GPU_SAMPLE = "gpu_sample.json"
+_APPLE_GPU_NAMES = {
+    "apple,agx-t8103": "Apple M1 GPU",
+    "apple,agx-t6000": "Apple M1 Pro GPU",
+    "apple,agx-t6001": "Apple M1 Max GPU",
+    "apple,agx-t6002": "Apple M1 Ultra GPU",
+    "apple,agx-t8112": "Apple M2 GPU",
+    "apple,agx-t6020": "Apple M2 Pro GPU",
+    "apple,agx-t6021": "Apple M2 Max GPU",
+    "apple,agx-t6022": "Apple M2 Ultra GPU",
+    "apple,agx-t8122": "Apple M3 GPU",
+    "apple,agx-t6030": "Apple M3 Pro GPU",
+    "apple,agx-t6031": "Apple M3 Max GPU",
+    "apple,agx-t6034": "Apple M3 Max GPU",
+    "apple,agx-t8132": "Apple M4 GPU",
+    "apple,agx-t6040": "Apple M4 Pro GPU",
+    "apple,agx-t6041": "Apple M4 Max GPU",
+}
+_DRM_ENGINE_MAP = {
+    "fragment": "Fragment",
+    "vertex": "Vertex",
+    "compute": "Compute",
+    "ccs": "Compute",
+    "render": "Render",
+    "rcs": "Render",
+    "3d": "Render",
+    "gfx": "Render",
+    "video": "Video",
+    "vcs": "Video",
+    "vcn": "Video",
+    "dec": "Video",
+    "enc": "Video",
+    "media": "Video",
+    "copy": "Copy",
+    "bcs": "Copy",
+    "dma": "Copy",
+    "sdma": "Copy",
+}
+
+
+def _apple_gpu_name(compatible):
+    for tok in compatible.replace("\x00", " ").split():
+        if tok in _APPLE_GPU_NAMES:
+            return _APPLE_GPU_NAMES[tok]
+    return "Apple Silicon GPU"
+
+
+def parse_agx_stats(text):
+    out = {"busy_ns": 0, "jobs": 0, "pstate": None, "power_mw": None,
+           "util_max": 0.0, "temp_c": None, "clock_mhz": None}
+    traw = tscale = None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        k, v = parts[0], parts[1]
+        try:
+            if k == "busy_ns":
+                out["busy_ns"] = int(v)
+            elif k == "jobs":
+                out["jobs"] = int(v)
+            elif k == "pstate":
+                out["pstate"] = int(v)
+            elif k == "power_mw":
+                out["power_mw"] = int(v)
+            elif k in ("util1", "util2", "util3", "util4"):
+                u = max(0.0, min(100.0, float(v)))
+                if u > out["util_max"]:
+                    out["util_max"] = u
+            elif k == "temperature_raw":
+                traw = float(v)
+            elif k == "temperature_scale":
+                tscale = float(v)
+            elif k == "requested_frequency_hz":
+                out["clock_mhz"] = int(v) // 1000000
+        except ValueError:
+            continue
+    if traw and tscale and traw > 0 and tscale > 0:
+        c = traw / (tscale * 64.0)
+        if 0.0 <= c <= 150.0:
+            out["temp_c"] = round(c, 1)
+    return out
+
+
+def parse_agx_mem(text):
+    out = {"user_resident": 0, "kernel_resident": 0, "limit": 0}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in out:
+            try:
+                out[parts[0]] = int(parts[1])
+            except ValueError:
+                pass
+    return out
+
+
+def parse_drm_fdinfo_full(text):
+    driver = client_id = ""
+    res_bytes = 0
+    engines = {}
+    found = False
+    for line in text.splitlines():
+        if line.startswith("drm-driver:"):
+            driver = line[11:].strip()
+        elif line.startswith("drm-client-id:"):
+            client_id = line[14:].strip()
+        elif line.startswith("drm-resident-"):
+            _, sep, rest = line.partition(":")
+            if not sep:
+                continue
+            parts = rest.split()
+            if not parts:
+                continue
+            try:
+                val = int(parts[0])
+            except ValueError:
+                continue
+            if val < 0:
+                continue
+            u = parts[1] if len(parts) > 1 else ""
+            if u in ("", "B"):
+                b = val
+            elif u in ("KiB", "kB"):
+                b = val * 1024
+            elif u in ("MiB", "MB"):
+                b = val * 1024 * 1024
+            elif u in ("GiB", "GB"):
+                b = val * 1024 * 1024 * 1024
+            else:
+                continue
+            res_bytes += b
+            found = True
+        elif line.startswith("drm-engine-"):
+            key, sep, rest = line[11:].partition(":")
+            if not sep:
+                continue
+            parts = rest.split()
+            if not parts:
+                continue
+            try:
+                val = int(parts[0])
+            except ValueError:
+                continue
+            if val < 0:
+                continue
+            u = parts[1] if len(parts) > 1 else "ns"
+            mult = {"ns": 1, "us": 1000, "ms": 1000000, "s": 1000000000}.get(u)
+            if mult is None:
+                continue
+            raw_e = key.strip().lower()
+            ename = _DRM_ENGINE_MAP.get(raw_e, (raw_e[:1].upper() + raw_e[1:]) if raw_e else "Engine")
+            engines[ename] = engines.get(ename, 0) + val * mult
+            found = True
+    if found and driver and client_id:
+        return {"driver": driver, "client_id": client_id, "resident_bytes": res_bytes, "engines_ns": engines}
+    return None
+
+
+def parse_pp_dpm_sclk(text):
+    cur = mx = None
+    for line in text.splitlines():
+        active = "*" in line
+        for tok in line.split():
+            if tok.endswith(("Mhz", "MHz")):
+                try:
+                    mhz = int(tok[:-3])
+                except ValueError:
+                    continue
+                if mx is None or mhz > mx:
+                    mx = mhz
+                if active:
+                    cur = mhz
+    return cur, mx
+
+
+def _opt_float(s):
+    t = s.strip()
+    if not t or t == "-" or t.lower() in ("n/a", "[n/a]"):
+        return None
+    try:
+        v = float(t)
+        return v if v == v and abs(v) != float("inf") else None
+    except ValueError:
+        return None
+
+
+def _opt_int(s):
+    v = _opt_float(s)
+    return int(round(max(0.0, v))) if v is not None else None
+
+
+def _gpu_proc_detail(pid, fallback):
+    c = read_trim("/proc/%d/comm" % pid) or fallback
+    detail = ""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            raw = f.read(4096)
+        parts = [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p][:4]
+        if parts:
+            first = parts[0].rsplit("/", 1)[-1]
+            if len(parts) > 1:
+                arg = parts[1].rsplit("/", 1)[-1]
+                detail = ("%s %s" % (first, arg)) if (not arg.startswith("--") and arg != first) else first
+            else:
+                detail = first
+    except OSError:
+        pass
+    name = cap_str(c or fallback)
+    clean_detail = "" if (not detail or detail == name) else cap_str(detail)
+    return name, clean_detail
+
+
+def parse_nvidia_gpus_csv(text):
+    out = []
+    for line in text.splitlines():
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) < 14:
+            continue
+        try:
+            idx = int(cols[0])
+        except ValueError:
+            continue
+        util = max(0.0, min(100.0, _opt_float(cols[3]) or 0.0))
+        mu = _opt_float(cols[4])
+        if mu is not None:
+            mu = round(max(0.0, min(100.0, mu)), 1)
+        t = _opt_float(cols[7])
+        pw = _opt_float(cols[8])
+        pl = _opt_float(cols[9])
+        ps = cols[13] if cols[13] and cols[13].lower() != "n/a" else None
+        engs = [{"name": "SM", "pct": round(util, 1)}]
+        if mu is not None:
+            engs.append({"name": "Mem", "pct": mu})
+        out.append({
+            "id": "nvidia:%d" % idx, "index": idx, "name": cols[2],
+            "vendor": "nvidia", "driver": "nvidia", "unified": False,
+            "util_pct": round(util, 1), "mem_util_pct": mu,
+            "mem_used_mb": _opt_int(cols[5]) or 0, "mem_total_mb": _opt_int(cols[6]) or 0,
+            "temp_c": round(t, 1) if t is not None else None,
+            "power_w": round(pw, 1) if pw is not None else None,
+            "power_limit_w": round(pl, 1) if pl is not None else None,
+            "clock_mhz": _opt_int(cols[10]), "clock_max_mhz": _opt_int(cols[11]),
+            "fan_pct": _opt_int(cols[12]), "pstate": ps, "jobs_per_s": None,
+            "engines": engs,
+        })
+    return out
+
+
+def parse_nvidia_pmon(text):
+    out = []
+    for line in text.splitlines():
+        t = line.strip()
+        if not t or t.startswith("#"):
+            continue
+        cols = t.split()
+        if len(cols) < 11:
+            continue
+        try:
+            gidx, pid = int(cols[0]), int(cols[1])
+        except ValueError:
+            continue
+        kind = cols[2]
+        sm = max(0.0, min(100.0, _opt_float(cols[3]) or 0.0))
+        mem = max(0.0, min(100.0, _opt_float(cols[4]) or 0.0))
+        enc = _opt_float(cols[5])
+        dec = _opt_float(cols[6])
+        if enc is not None:
+            enc = round(max(0.0, min(100.0, enc)), 1)
+        if dec is not None:
+            dec = round(max(0.0, min(100.0, dec)), 1)
+        fb = (_opt_int(cols[9]) or 0) if len(cols) >= 12 else (_opt_int(cols[7]) or 0)
+        cmd_col = cols[11] if len(cols) >= 12 else cols[-1]
+        name, detail = _gpu_proc_detail(pid, cmd_col)
+        engs = {}
+        if sm > 0:
+            engs["SM"] = round(sm, 1)
+        if mem > 0:
+            engs["Mem"] = round(mem, 1)
+        if enc and enc > 0:
+            engs["Enc"] = enc
+        if dec and dec > 0:
+            engs["Dec"] = dec
+        gpct = round(max(sm, enc or 0.0, dec or 0.0), 1)
+        out.append({
+            "gpu_id": "nvidia:%d" % gidx, "pid": pid, "name": name, "detail": detail,
+            "kind": kind, "gpu_pct": gpct, "mem_mb": fb,
+            "enc_pct": enc, "dec_pct": dec, "engines": engs,
+        })
+    return out
+
+
+def _run_cmd_capture(argv, secs=2.0):
+    if not os.path.isfile(argv[0]):
+        return None
+    import subprocess
+    try:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, close_fds=True)
+    except OSError:
+        return None
+    try:
+        out, _ = p.communicate(timeout=secs)
+        if p.returncode != 0:
+            return None
+        return out[:262144].decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        return None
+
+
+def _collect_nvidia():
+    if not os.path.isdir("/proc/driver/nvidia/gpus"):
+        return [], []
+    csv = _run_cmd_capture([
+        "/usr/bin/nvidia-smi",
+        "--query-gpu=index,uuid,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.current.graphics,clocks.max.graphics,fan.speed,pstate",
+        "--format=csv,noheader,nounits",
+    ])
+    if not csv:
+        return [], []
+    gpus = parse_nvidia_gpus_csv(csv)
+    if not gpus:
+        return [], []
+    pmon = _run_cmd_capture(["/usr/bin/nvidia-smi", "pmon", "-c", "1", "-s", "um"])
+    procs = parse_nvidia_pmon(pmon) if pmon else []
+    for g in gpus:
+        me = md = 0.0
+        for p in procs:
+            if p["gpu_id"] == g["id"]:
+                if p["enc_pct"]:
+                    me = max(me, p["enc_pct"])
+                if p["dec_pct"]:
+                    md = max(md, p["dec_pct"])
+        if me > 0:
+            g["engines"].append({"name": "Enc", "pct": round(me, 1)})
+        if md > 0:
+            g["engines"].append({"name": "Dec", "pct": round(md, 1)})
+    return gpus, procs
+
+
+def _read_hwmon(dev_path):
+    hw = os.path.join(dev_path, "hwmon")
+    try:
+        entries = os.listdir(hw)
+    except OSError:
+        return None, None, None, None
+    for name in sorted(entries):
+        p = os.path.join(hw, name)
+        t = _opt_float(read_trim(os.path.join(p, "temp1_input")) or "")
+        pw = _opt_float(read_trim(os.path.join(p, "power1_average")) or read_trim(os.path.join(p, "power1_input")) or "")
+        pl = _opt_float(read_trim(os.path.join(p, "power1_cap")) or "")
+        pwm = _opt_int(read_trim(os.path.join(p, "pwm1")) or "")
+        return (round(t / 1000.0, 1) if t is not None else None,
+                round(pw / 1000000.0, 1) if pw is not None else None,
+                round(pl / 1000000.0, 1) if pl is not None else None,
+                (min(255, pwm) * 100) // 255 if pwm is not None else None)
+    return None, None, None, None
+
+
+def _collect_drm(skip_nvidia, prev, dt_s, next_agx, next_procs):
+    gpus = []
+    driver_to_gpu = {}
+    try:
+        cards = sorted(c for c in os.listdir("/sys/class/drm") if c.startswith("card") and c[4:].isdigit())
+    except OSError:
+        return [], []
+    for card in cards:
+        dev = os.path.join("/sys/class/drm", card, "device")
+        if not os.path.exists(dev):
+            continue
+        try:
+            driver = os.path.basename(os.readlink(os.path.join(dev, "driver")))
+        except OSError:
+            continue
+        if not driver or driver in ("apple-drm", "simpledrm") or (skip_nvidia and driver == "nvidia"):
+            continue
+        has_agx = os.path.isfile(os.path.join(dev, "agx_stats"))
+        has_amd = os.path.isfile(os.path.join(dev, "gpu_busy_percent")) or os.path.isfile(os.path.join(dev, "mem_info_vram_total"))
+        has_render = False
+        try:
+            has_render = any(n.startswith("renderD") for n in os.listdir(os.path.join(dev, "drm")))
+        except OSError:
+            pass
+        if not has_agx and not has_amd and not has_render:
+            continue
+        idx = len(gpus)
+        driver_to_gpu.setdefault(driver, idx)
+        gid = "drm:" + card
+        if has_agx:
+            st = parse_agx_stats(read_trim(os.path.join(dev, "agx_stats")) or "")
+            mm = parse_agx_mem(read_trim(os.path.join(dev, "gpu_memory")) or "")
+            try:
+                with open(os.path.join(dev, "of_node/compatible"), "rb") as f:
+                    compat = f.read(512).decode("utf-8", "replace")
+            except OSError:
+                compat = ""
+            jps = None
+            if dt_s is not None:
+                pj = (prev.get("agx") or {}).get(card, {}).get("jobs")
+                if isinstance(pj, int) and st["jobs"] >= pj:
+                    jps = int(round((st["jobs"] - pj) / dt_s))
+            next_agx[card] = {"jobs": st["jobs"], "busy_ns": st["busy_ns"]}
+            used_mb = (mm["user_resident"] + mm["kernel_resident"]) // MIB
+            total_mb = mm["limit"] // MIB
+            gpus.append({
+                "id": gid, "index": idx, "name": _apple_gpu_name(compat),
+                "vendor": "apple", "driver": driver, "unified": True,
+                "util_pct": round(st["util_max"], 1),
+                "mem_util_pct": round((used_mb / total_mb) * 100.0, 1) if total_mb else None,
+                "mem_used_mb": used_mb, "mem_total_mb": total_mb,
+                "temp_c": st["temp_c"],
+                "power_w": round(st["power_mw"] / 1000.0, 1) if st["power_mw"] is not None else None,
+                "power_limit_w": None, "clock_mhz": st["clock_mhz"],
+                "clock_max_mhz": max(st["clock_mhz"], 1398) if st["clock_mhz"] is not None else None,
+                "fan_pct": None,
+                "pstate": ("P%d" % st["pstate"]) if st["pstate"] is not None else None,
+                "jobs_per_s": jps, "engines": [],
+            })
+        else:
+            vhex = read_trim(os.path.join(dev, "vendor")) or ""
+            vendor, dname = {"0x1002": ("amd", "AMD Radeon GPU"), "0x8086": ("intel", "Intel Graphics"),
+                             "0x10de": ("nvidia", "NVIDIA GPU")}.get(vhex, ("drm", "DRM GPU"))
+            name = read_trim(os.path.join(dev, "product_name")) or ("%s (%s)" % (dname, driver))
+            util = max(0.0, min(100.0, _opt_float(read_trim(os.path.join(dev, "gpu_busy_percent")) or "") or 0.0))
+            vu = _opt_int(read_trim(os.path.join(dev, "mem_info_vram_used")) or "") or 0
+            vt = _opt_int(read_trim(os.path.join(dev, "mem_info_vram_total")) or "") or 0
+            sclk = read_trim(os.path.join(dev, "pp_dpm_sclk"))
+            if sclk:
+                cmhz, cmax = parse_pp_dpm_sclk(sclk)
+            else:
+                cmhz = _opt_int(read_trim("/sys/class/drm/%s/gt_cur_freq_mhz" % card)
+                                or read_trim(os.path.join(dev, "tile0/gt0/freq0/cur_freq")) or "")
+                cmax = _opt_int(read_trim("/sys/class/drm/%s/gt_max_freq_mhz" % card)
+                                or read_trim(os.path.join(dev, "tile0/gt0/freq0/max_freq")) or "")
+            tc, pw, pl, fp = _read_hwmon(dev)
+            unified = (vt == 0) or (vendor == "intel" and vt < 512 * MIB)
+            gpus.append({
+                "id": gid, "index": idx, "name": name, "vendor": vendor, "driver": driver, "unified": unified,
+                "util_pct": round(util, 1),
+                "mem_util_pct": round((vu / vt) * 100.0, 1) if vt else None,
+                "mem_used_mb": vu // MIB, "mem_total_mb": vt // MIB,
+                "temp_c": tc, "power_w": pw, "power_limit_w": pl,
+                "clock_mhz": cmhz, "clock_max_mhz": cmax, "fan_pct": fp,
+                "pstate": None, "jobs_per_s": None, "engines": [],
+            })
+    if not gpus:
+        return [], []
+    prev_procs = prev.get("procs") if isinstance(prev.get("procs"), dict) else {}
+    by_gp = {}
+    gpu_eng = {}
+    try:
+        pids = [int(n) for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        pids = []
+    for pid in pids:
+        fd_dir = "/proc/%d/fd" % pid
+        try:
+            it = os.scandir(fd_dir)
+        except OSError:
+            continue
+        seen_c = set()
+        count = 0
+        with it:
+            for e in it:
+                count += 1
+                if count > 1024:
+                    break
+                try:
+                    target = os.readlink(e.path)
+                except OSError:
+                    continue
+                if not target.startswith("/dev/dri/"):
+                    continue
+                txt = read_trim("/proc/%d/fdinfo/%s" % (pid, e.name))
+                if not txt:
+                    continue
+                info = parse_drm_fdinfo_full(txt)
+                if not info:
+                    continue
+                ck = (info["driver"], info["client_id"])
+                if ck in seen_c:
+                    continue
+                seen_c.add(ck)
+                gidx = driver_to_gpu.get(info["driver"])
+                if gidx is None:
+                    continue
+                skey = "%d:%s:%s" % (pid, info["driver"], info["client_id"])
+                rec = by_gp.setdefault((gidx, pid), [0, {}])
+                rec[0] += info["resident_bytes"]
+                if info["engines_ns"]:
+                    next_procs[skey] = dict(info["engines_ns"])
+                prev_e = prev_procs.get(skey) if isinstance(prev_procs.get(skey), dict) else {}
+                for ename, ns in info["engines_ns"].items():
+                    if dt_s is not None and isinstance(prev_e.get(ename), int) and ns >= prev_e[ename]:
+                        pct = max(0.0, min(100.0, (ns - prev_e[ename]) / (dt_s * 1e7)))
+                        if pct >= 0.05:
+                            rec[1][ename] = rec[1].get(ename, 0.0) + pct
+                            gpu_eng[(gidx, ename)] = gpu_eng.get((gidx, ename), 0.0) + pct
+    for gidx, g in enumerate(gpus):
+        engs = [{"name": en, "pct": round(min(100.0, pct), 1)}
+                for (gi, en), pct in gpu_eng.items() if gi == gidx]
+        engs.sort(key=lambda x: -x["pct"])
+        if engs and engs[0]["pct"] > g["util_pct"] and (g["util_pct"] < 1.0 or g["vendor"] == "intel"):
+            g["util_pct"] = engs[0]["pct"]
+        g["engines"] = engs
+    procs = []
+    for (gidx, pid), (rbytes, emap) in by_gp.items():
+        mmb = rbytes // MIB
+        mpct = min(100.0, max(emap.values())) if emap else 0.0
+        if mmb == 0 and mpct < 0.1:
+            continue
+        has_c = emap.get("Compute", 0.0) >= 0.1
+        has_g = any(k != "Compute" and v >= 0.1 for k, v in emap.items())
+        kind = "C+G" if (has_c and has_g) else ("C" if has_c else "G")
+        name, detail = _gpu_proc_detail(pid, "")
+        engs = {k: round(min(100.0, v), 1) for k, v in emap.items()}
+        procs.append({
+            "gpu_id": gpus[gidx]["id"], "pid": pid, "name": name, "detail": detail,
+            "kind": kind, "gpu_pct": round(mpct, 1), "mem_mb": mmb,
+            "enc_pct": None, "dec_pct": engs.get("Video"), "engines": engs,
+        })
+    return gpus, procs
+
+
+def cmd_gpus():
+    now = int(time.time() * 1000)
+    prev = read_json(runtime(), GPU_SAMPLE)
+    if not isinstance(prev, dict):
+        prev = {}
+    pts = prev.get("ts_ms")
+    dt_s = ((now - pts) / 1000.0) if (isinstance(pts, int) and now >= pts) else None
+    if dt_s is not None and not (0.2 <= dt_s <= 30.0):
+        dt_s = None
+    gpus, procs = _collect_nvidia()
+    next_agx, next_procs = {}, {}
+    dg, dp = _collect_drm(bool(gpus), prev, dt_s, next_agx, next_procs)
+    base = len(gpus)
+    for i, g in enumerate(dg):
+        g["index"] = base + i
+        gpus.append(g)
+    procs.extend(dp)
+    if next_agx or next_procs:
+        d = runtime()
+        if d:
+            d.write_atomic(GPU_SAMPLE, json.dumps({"ts_ms": now, "agx": next_agx, "procs": next_procs},
+                                                  separators=(",", ":")).encode())
+    procs.sort(key=lambda p: (-p["gpu_pct"], -p["mem_mb"], p["pid"]))
+    print(json.dumps({"gpus": gpus, "procs": procs[:128]}, separators=(",", ":")))
+
+
 # ---------- main ----------
 
 def usage():
@@ -5951,6 +6504,8 @@ def main(args):
         cmd_binds()
     elif cmd == "history":
         cmd_history()
+    elif cmd == "gpus" and len(args) == 1:
+        cmd_gpus()
     elif cmd == "pref" and len(args) == 3:
         cmd_pref(args[1], args[2])
     elif cmd == "shell-reset" and args[1:] in ([], ["force"], ["list"]):

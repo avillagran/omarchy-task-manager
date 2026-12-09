@@ -689,6 +689,98 @@ BarWidget {
     onTriggered: root.refreshHistory()
   }
 
+  // --- GPUs tab state & on-demand 2s poll (zero idle overhead when closed or on Processes tab) ---
+  property string activeTab: "processes"   // "processes" | "gpus"
+  property var gpusData: []
+  property var gpuProcsData: []
+  property var gpuHistory: ({})
+  property string selectedGpuId: ""
+  property bool gpuLoading: false
+
+  Timer {
+    id: gpuTimer
+    interval: 2000
+    repeat: true
+    running: root.popupOpen && !root.prefsOpen && root.activeTab === "gpus"
+    onTriggered: root.refreshGpus()
+  }
+
+  Process {
+    id: gpuProc
+    command: root.capped(root.capJson, 6, [root.binPath, "gpus"])
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.gpuLoading = false
+        try {
+          var d = JSON.parse(root.clip(text, root.capJson) || "{}")
+          var gs = Array.isArray(d.gpus) ? d.gpus : []
+          var ps = Array.isArray(d.procs) ? d.procs : []
+          root.gpusData = gs
+          root.gpuProcsData = ps
+          if (gs.length > 0) {
+            var found = false
+            for (var i = 0; i < gs.length; i++) {
+              if (gs[i].id === root.selectedGpuId) { found = true; break }
+            }
+            if (!found) root.selectedGpuId = gs[0].id
+            var histCopy = Object.assign({}, root.gpuHistory)
+            for (var j = 0; j < gs.length; j++) {
+              var g = gs[j]
+              var prev = histCopy[g.id] || {}
+              var mp = (g.mem_total_mb > 0) ? Math.min(100, (g.mem_used_mb || 0) * 100 / g.mem_total_mb) : 0
+              histCopy[g.id] = {
+                util: root.gpuHistPush(prev.util, g.util_pct),
+                mem: root.gpuHistPush(prev.mem, mp),
+                power: root.gpuHistPush(prev.power, g.power_w),
+                temp: root.gpuHistPush(prev.temp, g.temp_c),
+                fan: root.gpuHistPush(prev.fan, g.fan_pct),
+                jobs: root.gpuHistPush(prev.jobs, g.jobs_per_s),
+                clock: root.gpuHistPush(prev.clock, g.clock_mhz)
+              }
+            }
+            root.gpuHistory = histCopy
+          }
+        } catch (e) {}
+      }
+    }
+    onExited: root.gpuLoading = false
+  }
+
+  // Ring buffer behind the GPU graphs and KPI sparklines.
+  readonly property int gpuHistSlots: 60
+  function gpuHistPush(arr, v) {
+    var out = arr ? arr.slice() : []
+    out.push(v || 0)
+    if (out.length > root.gpuHistSlots) out.shift()
+    return out
+  }
+  // Busiest GPU of the last poll (live badge on the GPUs tab).
+  readonly property real gpuPeakPct: {
+    var m = 0
+    for (var i = 0; i < root.gpusData.length; i++) m = Math.max(m, root.gpusData[i].util_pct || 0)
+    return m
+  }
+  // Step the selected GPU with the arrow keys (2+ GPUs).
+  function cycleGpu(step) {
+    var n = root.gpusData.length
+    if (n < 2) return
+    var idx = 0
+    for (var i = 0; i < n; i++) if (root.gpusData[i].id === root.selectedGpuId) { idx = i; break }
+    root.selectedGpuId = root.gpusData[(idx + step + n) % n].id
+  }
+
+  function refreshGpus() {
+    if (!root.engineReady || gpuProc.running) return
+    if (root.gpusData.length === 0) root.gpuLoading = true
+    gpuProc.running = true
+  }
+
+  onActiveTabChanged: {
+    if (root.popupOpen && root.activeTab === "gpus") root.refreshGpus()
+  }
+
   // Delayed refresh after an action so cgroup/compositor state settles.
   Timer {
     id: settleTimer
@@ -1227,6 +1319,7 @@ BarWidget {
       if (!root.veilOwner) root.veilOwner = Shared.claim(root)
       root.refresh()
       root.refreshHistory()
+      if (root.activeTab === "gpus") root.refreshGpus()
       root.readKeybind()
       root.selIdx = (root.apps.length + root.background.length) ? 0 : -1
       Qt.callLater(function() { if (root.popupOpen) card.forceActiveFocus() })
@@ -1266,12 +1359,28 @@ BarWidget {
       if (root.prefsOpen) { root.prefsOpen = false } else { root.closePopup() }
       ev.accepted = true; return
     }
-    if (ev.key === Qt.Key_R) { root.refresh(); ev.accepted = true; return }
+    if (ev.key === Qt.Key_R) {
+      root.refresh()
+      if (root.activeTab === "gpus") root.refreshGpus()
+      ev.accepted = true; return
+    }
+    if (ev.key === Qt.Key_1 && !root.prefsOpen) { root.activeTab = "processes"; ev.accepted = true; return }
+    if (ev.key === Qt.Key_2 && !root.prefsOpen) { root.activeTab = "gpus"; ev.accepted = true; return }
+    if (ev.key === Qt.Key_Tab && !root.prefsOpen) {
+      root.activeTab = (root.activeTab === "processes") ? "gpus" : "processes"
+      ev.accepted = true; return
+    }
     if (ev.key === Qt.Key_O) {
       root.prefsOpen = !root.prefsOpen
       if (root.prefsOpen) root.readKeybind()
       ev.accepted = true; return
     }
+    if (root.activeTab === "gpus" && !root.prefsOpen
+        && (ev.key === Qt.Key_Left || ev.key === Qt.Key_Right)) {
+      root.cycleGpu(ev.key === Qt.Key_Right ? 1 : -1)
+      ev.accepted = true; return
+    }
+    if (root.activeTab !== "processes") return
     if (ev.key === Qt.Key_G) { root.setPref("showGraphs", !root.pref("showGraphs", true)); ev.accepted = true; return }
     if (ev.key === Qt.Key_D) { root.setPref("graphDetail", !root.pref("graphDetail", false)); ev.accepted = true; return }
     if (ev.key === Qt.Key_B) { root.cycleBarMode(); ev.accepted = true; return }
@@ -1336,6 +1445,11 @@ BarWidget {
     function hide(): void { root.closePopup() }
     function toggle(): void { root.writePopupState(!root.popupOpen) }
     function monitor(style: string): void { root.toggleMonitor(style) }
+    function tab(name: string): void {
+      root.activeTab = (name === "gpus") ? "gpus" : "processes"
+      root.prefsOpen = false
+      root.writePopupState(true)
+    }
   }
 
   // --- optional Hyprland additions (keybinds, veil rule) -------------------
@@ -1934,100 +2048,260 @@ BarWidget {
         anchors.margins: Style.space(12)
         spacing: Style.space(8)
 
-        RowLayout {
+        // Header: brand + drag zone on the left, window actions on the right,
+        // and the view switcher centered on the CARD (not on the leftover
+        // space). On narrow cards it slides toward the title, then the title
+        // collapses to the mascot, then the tabs drop their glyphs.
+        Item {
+          id: hdr
           Layout.fillWidth: true
           Layout.fillHeight: false
-          spacing: Style.space(4)
+          implicitHeight: Math.max(28, hdrTitle.implicitHeight + Style.space(8))
           z: 5  // button hints overlap the rows below
+          readonly property real gap: Style.space(12)
+          // Tabs lose their glyphs before anything overlaps.
+          readonly property bool veryTight: hdrDrag.width < 290
+          // Title + switcher no longer fit side by side: keep only the mascot.
+          readonly property bool tight: hdrDrag.width < 20 + Style.space(8) + hdrTitle.implicitWidth
+                                                         + hdr.gap + viewSwitch.width + Style.space(8)
 
-          // Drag zone (left): grab the header to move the card.
-          Item {
-            Layout.fillWidth: true
-            Layout.preferredHeight: hdrTitle.implicitHeight + Style.space(8)
-            HoverHandler { cursorShape: Qt.SizeAllCursor }
-            DragHandler {
-              target: null
-              onActiveChanged: if (active) popupWin.startSystemMove()
-            }
-            Row {
-              spacing: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
-              // Brand mascot: themed with accent and timer-gated while hidden.
-              OmiFace {
-                width: 20
-                height: 20
-                tint: Color.accent
-                active: root.popupOpen
-                cursorX: root.cursorX
-                cursorY: root.cursorY
-                cursorValid: root.cursorValid
+          RowLayout {
+            anchors.fill: parent
+            spacing: Style.space(4)
+
+            // Drag zone (left): grab the header to move the card.
+            Item {
+              id: hdrDrag
+              Layout.fillWidth: true
+              Layout.fillHeight: true
+              HoverHandler { cursorShape: Qt.SizeAllCursor }
+              DragHandler {
+                target: null
+                onActiveChanged: if (active) popupWin.startSystemMove()
+              }
+              Row {
+                id: hdrBrand
+                spacing: Style.space(8)
                 anchors.verticalCenter: parent.verticalCenter
-              }
-              Text {
-                textFormat: Text.PlainText
-                id: hdrTitle
-                text: root.tr("title")
-                color: Color.popups.text
-                font.family: Style.font.family
-                font.pixelSize: Style.font.subtitle
-                font.bold: true
+                // Brand mascot: themed with accent and timer-gated while hidden.
+                OmiFace {
+                  width: 20
+                  height: 20
+                  tint: Color.accent
+                  active: root.popupOpen
+                  cursorX: root.cursorX
+                  cursorY: root.cursorY
+                  cursorValid: root.cursorValid
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  id: hdrTitle
+                  visible: !hdr.tight
+                  text: root.tr("title")
+                  color: Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.subtitle
+                  font.bold: true
+                }
               }
             }
-          }
-          // Group 1: desktop actions (monitors, click-kill, shell reset).
-          IconBtn {
-            glyph: "\uF108"
-            active: root.monitorsDrawerOpen || root.monitorsOpen
-            hint: root.tr("monitorsHint")
-            onClicked: root.monitorsDrawerOpen = !root.monitorsDrawerOpen
-          }
-          IconBtn {
-            glyph: "\uF05B"
-            hint: root.tr("killClickHint")
-            onClicked: root.killByClick()
-          }
-          IconBtn {
-            id: shellResetBtn
-            glyph: root.forceArmed ? "\uF0E7" : "\uF021"
-            danger: root.forceArmed
-            hint: root.forceArmed ? root.tr("shellResetForceHint") : root.tr("shellResetHint")
-            onClicked: root.shellReset(shellResetBtn.mods)
-          }
-          Rectangle {
-            Layout.preferredWidth: 1
-            Layout.preferredHeight: 14
-            Layout.leftMargin: 2
-            Layout.rightMargin: 2
-            color: root.dimText(0.16)
-          }
-          // Group 2: window & settings (pin, prefs).
-          IconBtn {
-            glyph: "\uF08D"
-            active: root.pinned
-            hint: root.tr("pinHint")
-            onClicked: root.pinned = !root.pinned
-          }
-          IconBtn {
-            glyph: "\uF013"
-            active: root.prefsOpen
-            hint: root.tr("prefsBtnHint")
-            onClicked: {
-              root.prefsOpen = !root.prefsOpen
-              if (root.prefsOpen) root.readKeybind()
+            // Group 1: desktop actions (monitors, click-kill, shell reset).
+            IconBtn {
+              glyph: "\uF108"
+              active: root.monitorsDrawerOpen || root.monitorsOpen
+              hint: root.tr("monitorsHint")
+              onClicked: root.monitorsDrawerOpen = !root.monitorsDrawerOpen
+            }
+            IconBtn {
+              glyph: "\uF05B"
+              hint: root.tr("killClickHint")
+              onClicked: root.killByClick()
+            }
+            IconBtn {
+              id: shellResetBtn
+              glyph: root.forceArmed ? "\uF0E7" : "\uF021"
+              danger: root.forceArmed
+              hint: root.forceArmed ? root.tr("shellResetForceHint") : root.tr("shellResetHint")
+              onClicked: root.shellReset(shellResetBtn.mods)
+            }
+            Rectangle {
+              Layout.preferredWidth: 1
+              Layout.preferredHeight: 14
+              Layout.leftMargin: 2
+              Layout.rightMargin: 2
+              color: root.dimText(0.16)
+            }
+            // Group 2: window & settings (pin, prefs).
+            IconBtn {
+              glyph: "\uF08D"
+              active: root.pinned
+              hint: root.tr("pinHint")
+              onClicked: root.pinned = !root.pinned
+            }
+            IconBtn {
+              glyph: "\uF013"
+              active: root.prefsOpen
+              hint: root.tr("prefsBtnHint")
+              onClicked: {
+                root.prefsOpen = !root.prefsOpen
+                if (root.prefsOpen) root.readKeybind()
+              }
+            }
+            Rectangle {
+              Layout.preferredWidth: 1
+              Layout.preferredHeight: 14
+              Layout.leftMargin: 2
+              Layout.rightMargin: 2
+              color: root.dimText(0.16)
+            }
+            IconBtn {
+              glyph: "\uDB80\uDD56"
+              active: false
+              hint: root.tr("closeHint")
+              onClicked: root.closePopup()
             }
           }
+
+          // View switcher: Processes | GPUs, each with a live badge. While
+          // preferences are open it becomes a single "back" crumb, so the
+          // panel reads as its own mode rather than as a third tab.
           Rectangle {
-            Layout.preferredWidth: 1
-            Layout.preferredHeight: 14
-            Layout.leftMargin: 2
-            Layout.rightMargin: 2
-            color: root.dimText(0.16)
-          }
-          IconBtn {
-            glyph: "\uDB80\uDD56"
-            active: false
-            hint: root.tr("closeHint")
-            onClicked: root.closePopup()
+            id: viewSwitch
+            readonly property real slotMin: hdrBrand.width + hdr.gap
+            readonly property real slotMax: hdrDrag.width - width - Style.space(8)
+            // Card-centered while it fits; once the title has collapsed it
+            // centers in the free slot between the mascot and the buttons.
+            x: Math.round(Math.max(slotMin, Math.min(hdr.width / 2 - width / 2,
+                                                     hdr.tight ? (slotMin + slotMax) / 2 : slotMax)))
+            anchors.verticalCenter: parent.verticalCenter
+            width: (root.prefsOpen ? prefsCrumb.implicitWidth : tabRow.implicitWidth) + 4
+            height: 28
+            radius: Style.cornerRadius - 1
+            color: root.dimText(0.05)
+            border.width: 1
+            border.color: root.dimText(0.13)
+
+            Row {
+              id: tabRow
+              visible: !root.prefsOpen
+              anchors.centerIn: parent
+              spacing: 2
+              Repeater {
+                model: 2
+                delegate: Rectangle {
+                  id: tabSeg
+                  required property int index
+                  readonly property string key: index === 0 ? "processes" : "gpus"
+                  readonly property bool on: root.activeTab === key
+                  // Processes: paused-app count. GPUs: busiest GPU while the
+                  // tab is polling, else the GPU count once known (2+).
+                  readonly property bool live: key === "gpus" && on && root.gpusData.length > 0
+                  readonly property string badge: key === "processes"
+                                                  ? (root.frozenCount > 0 ? String(root.frozenCount) : "")
+                                                  : (live ? Math.round(root.gpuPeakPct) + "%"
+                                                          : (root.gpusData.length > 1 ? String(root.gpusData.length) : ""))
+                  readonly property color badgeTint: key === "processes" ? Color.warning
+                                                     : (live ? root.usageColor(root.gpuPeakPct) : Color.popups.text)
+                  width: segRowTab.implicitWidth + (hdr.veryTight ? 16 : 22)
+                  height: 24
+                  radius: Style.cornerRadius - 3
+                  color: on ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
+                            : (tabMa.containsMouse ? root.dimText(0.08) : "transparent")
+                  border.width: 1
+                  border.color: on ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.60) : "transparent"
+
+                  Row {
+                    id: segRowTab
+                    anchors.centerIn: parent
+                    spacing: 6
+                    Text {
+                      textFormat: Text.PlainText
+                      visible: !hdr.veryTight
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: tabSeg.index === 0 ? "\uDB80\uDE79" : "\uDB82\uDCAE"
+                      color: tabSeg.on ? Color.accent : root.dimText(tabMa.containsMouse ? 0.85 : 0.55)
+                      font.family: root.iconFont
+                      font.pixelSize: Style.font.body
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: tabSeg.index === 0 ? root.tr("tabProcesses") : root.tr("tabGpus")
+                      color: tabSeg.on ? Color.accent : root.dimText(tabMa.containsMouse ? 0.95 : 0.72)
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      font.bold: tabSeg.on
+                    }
+                    Rectangle {
+                      visible: tabSeg.badge !== ""
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: Math.max(16, tabBadge.implicitWidth + 8)
+                      height: 15
+                      radius: 7.5
+                      color: Qt.rgba(tabSeg.badgeTint.r, tabSeg.badgeTint.g, tabSeg.badgeTint.b, 0.18)
+                      Text {
+                        id: tabBadge
+                        textFormat: Text.PlainText
+                        anchors.centerIn: parent
+                        text: tabSeg.badge
+                        color: tabSeg.badgeTint
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption - 2
+                        font.bold: true
+                      }
+                    }
+                  }
+                  MouseArea {
+                    id: tabMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.activeTab = tabSeg.key
+                  }
+                }
+              }
+            }
+
+            Rectangle {
+              id: prefsCrumb
+              visible: root.prefsOpen
+              anchors.centerIn: parent
+              implicitWidth: crumbRow.implicitWidth + 22
+              width: implicitWidth
+              height: 24
+              radius: Style.cornerRadius - 3
+              color: crumbMa.containsMouse ? root.dimText(0.08) : "transparent"
+              Row {
+                id: crumbRow
+                anchors.centerIn: parent
+                spacing: 6
+                Text {
+                  textFormat: Text.PlainText
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "\uDB80\uDD41"
+                  color: root.dimText(crumbMa.containsMouse ? 0.95 : 0.60)
+                  font.family: root.iconFont
+                  font.pixelSize: Style.font.body
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: root.tr("prefsTitle")
+                  color: Color.accent
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+              }
+              MouseArea {
+                id: crumbMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.prefsOpen = false
+              }
+            }
           }
         }
 
@@ -2093,6 +2367,7 @@ BarWidget {
         // under the cursor on 2s polls), stacked apps | cache | free bar,
         // and one scannable status line with full telemetry on hover.
         ColumnLayout {
+          visible: root.activeTab === "processes" || root.prefsOpen
           Layout.fillWidth: true
           Layout.fillHeight: false
           spacing: Style.space(6)
@@ -2713,7 +2988,7 @@ BarWidget {
         // swap). Capped to 2 compact rows with implicitHeight so they never
         // break layout sizing.
         Repeater {
-          model: root.prefsOpen ? [] : root.suggestions.filter(function(sg) { return sg.kind !== "pressure" && sg.kind !== "governor" }).slice(0, 2)
+          model: (root.prefsOpen || root.activeTab !== "processes") ? [] : root.suggestions.filter(function(sg) { return sg.kind !== "pressure" && sg.kind !== "governor" }).slice(0, 2)
           Rectangle {
             required property var modelData
             Layout.fillWidth: true
@@ -2744,9 +3019,50 @@ BarWidget {
           }
         }
 
+        // --- GPUs tab view (graphical multi-GPU telemetry & process table) ---
+        GpuView {
+          id: gpuView
+          visible: !root.prefsOpen && root.activeTab === "gpus"
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          gpus: root.gpusData
+          gpuProcs: root.gpuProcsData
+          gpuHistory: root.gpuHistory
+          selectedGpuId: root.selectedGpuId
+          onSelectedGpuIdChanged: if (selectedGpuId !== root.selectedGpuId) root.selectedGpuId = selectedGpuId
+          loading: root.gpuLoading
+          textColor: Color.popups.text
+          accentColor: Color.accent
+          warningColor: Color.warning
+          urgentColor: Color.urgent
+          mutedColor: Color.muted
+          bgColor: Color.popups.background
+          borderColor: Color.popups.border
+          fontFamily: Style.font.family
+          monoFamily: Style.font.family
+          iconFamily: root.iconFont
+          sampleSeconds: gpuTimer.interval / 1000
+          historySlots: root.gpuHistSlots
+          cornerRadius: Style.cornerRadius
+          bodySize: Style.font.body
+          captionSize: Style.font.caption
+          titleSize: Style.font.subtitle
+          trFn: function(k) { return root.tr(k) }
+          fmtMemFn: function(mb) { return root.fmtMem(mb) }
+          usageColorFn: function(pct) { return root.usageColor(pct) }
+          onKillPidRequested: function(pid) {
+            if (root.engineReady && pid > 0) {
+              Quickshell.execDetached([root.binPath, "kill-pid", String(pid)])
+              settleTimer.restart()
+              Qt.callLater(function() { root.refreshGpus() })
+            }
+          }
+          onRefreshRequested: root.refreshGpus()
+        }
+
         // Search + segmented quick filters, then the column titles.
         RowLayout {
-          visible: !root.prefsOpen
+          visible: !root.prefsOpen && root.activeTab === "processes"
           Layout.fillWidth: true
           Layout.fillHeight: false
           spacing: Style.space(6)
@@ -2844,7 +3160,7 @@ BarWidget {
           }
         }
         RowLayout {
-          visible: !root.prefsOpen
+          visible: !root.prefsOpen && root.activeTab === "processes"
           Layout.fillWidth: true
           Layout.fillHeight: false
           Layout.leftMargin: Style.space(8)
@@ -2865,7 +3181,7 @@ BarWidget {
         // each 2s poll — and it scrolls natively.
         ListView {
           id: listFlick
-          visible: !root.prefsOpen
+          visible: !root.prefsOpen && root.activeTab === "processes"
           Layout.fillWidth: true
           Layout.fillHeight: true
           Layout.minimumHeight: 110
@@ -3418,7 +3734,7 @@ BarWidget {
           id: activitySection
           Layout.fillWidth: true
           spacing: Style.space(4)
-          visible: root.pref("showGraphs", true) && !root.prefsOpen && popupWin.height >= 460
+          visible: root.pref("showGraphs", true) && !root.prefsOpen && root.activeTab === "processes" && popupWin.height >= 460
 
           RowLayout {
             width: parent.width
@@ -3431,19 +3747,52 @@ BarWidget {
               font.pixelSize: Style.font.caption
               font.bold: true
             }
-            Text {
-              textFormat: Text.PlainText
-              text: "● CPU " + root.cpuNow.toFixed(0) + "%"
-              color: Color.accent
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
+            // Legend: same dot + name + live value language as the GPU graph.
+            Row {
+              spacing: 5
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 7; height: 7; radius: 3.5
+                color: Color.accent
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: "CPU"
+                color: root.dimText(0.80)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: root.cpuNow.toFixed(0) + "%"
+                color: Color.accent
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
             }
-            Text {
-              textFormat: Text.PlainText
-              text: "● RAM " + root.memNow.toFixed(0) + "%"
-              color: root.dimText(0.60)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
+            Row {
+              spacing: 5
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 7; height: 7; radius: 3.5
+                color: root.dimText(0.55)
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: "RAM"
+                color: root.dimText(0.80)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: root.memNow.toFixed(0) + "%"
+                color: root.dimText(0.80)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
             }
             Text {
               textFormat: Text.PlainText
@@ -3474,6 +3823,10 @@ BarWidget {
             showCores: root.pref("graphDetail", false)
             textColor: Color.popups.text
             accentColor: Color.accent
+            bgColor: Color.popups.background
+            showAxis: true
+            fontFamily: Style.font.family
+            labelSize: Math.max(9, Style.font.caption - 2)
           }
         }
 
@@ -3501,7 +3854,7 @@ BarWidget {
           Layout.fillHeight: false
           spacing: Style.space(8)
           Button {
-            visible: !root.pref("showGraphs", true) && !root.prefsOpen && popupWin.height >= 460
+            visible: !root.pref("showGraphs", true) && !root.prefsOpen && root.activeTab === "processes" && popupWin.height >= 460
             iconText: "▴ " + root.tr("activity")
             bordered: false
             onClicked: root.setPref("showGraphs", true)
@@ -3509,11 +3862,12 @@ BarWidget {
           Text {
             textFormat: Text.PlainText
             Layout.fillWidth: true
-            text: root.tr("keysHint")
+            text: root.activeTab !== "gpus" ? root.tr("keysHint")
+                  : (root.gpusData.length > 1 ? root.tr("gpuKeysHintMulti") : root.tr("gpuKeysHint"))
             color: root.dimText(0.46)
             font.family: Style.font.family
             font.pixelSize: Style.font.caption - 1
-            horizontalAlignment: (!root.pref("showGraphs", true) && !root.prefsOpen && popupWin.height >= 460)
+            horizontalAlignment: (!root.pref("showGraphs", true) && !root.prefsOpen && root.activeTab === "processes" && popupWin.height >= 460)
                                  ? Text.AlignRight : Text.AlignHCenter
             elide: Text.ElideRight
           }

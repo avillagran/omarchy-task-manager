@@ -22,6 +22,7 @@
 mod json;
 mod anr;
 mod governor;
+mod gpu;
 mod hypr;
 mod safefs;
 mod shell;
@@ -4367,6 +4368,7 @@ fn main() {
         "popup" if args.len() <= 3 => cmd_popup(args.get(2).map(String::as_str)),
         "binds" => cmd_binds(),
         "history" => cmd_history(),
+        "gpus" if args.len() == 2 => gpu::cmd_gpus(),
         "pref" if args.len() == 4 => cmd_pref(&args[2], &args[3]),
         "shell-reset" => match args.get(2).map(String::as_str) {
             Some("list") => shell::cmd_shell_reset_list(),
