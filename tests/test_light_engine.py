@@ -536,8 +536,9 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(tm.zram_free_mb_from("Filename\tType\tSize\tUsed\tPriority\n/swap/swapfile\tfile\t16777212\t0\t10\n"), 0)
 
     def test_governor_rollback_persistence_and_restore_retention(self):
-        rel = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/app-test.scope"
-        slice_rel = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice"
+        root = tm.user_root()
+        slice_rel = root + "/app.slice/app-graphical.slice"
+        rel = slice_rel + "/app-test.scope"
         disk = {}
         live_weight = {rel: 100}
         live_uclamp = {rel: "max"}
