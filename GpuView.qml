@@ -6,8 +6,9 @@
 // load gauge, memory bar, KPI cards), activity graph + engine bars, and the
 // GPU process table. Sections yield by priority on small cards.
 //
-// Standalone (QtQuick only, colors passed in). No animations and no timers:
-// every Canvas repaints only when its data, size, or theme colors change.
+// Standalone (QtQuick only, colors passed in). Smooth conveyor-belt graph
+// scrolling and eased gauge/bar transitions run ONLY while the tab is visible
+// (zero idle cost when closed or on another tab), capped at ~60 fps.
 pragma ComponentBehavior: Bound
 import QtQuick 6.11
 import QtQuick.Layouts
@@ -15,16 +16,39 @@ import QtQuick.Layouts
 Item {
   id: gv
 
-  // Data fed by BarWidget.qml (`task-manager gpus` every 2s while tab is active).
+  // Data fed by BarWidget.qml (`task-manager gpus` every 1s while tab is active).
   property var gpus: []
   property var gpuProcs: []
   // { gpuId: { util: [], mem: [], power: [], temp: [], fan: [], jobs: [], clock: [] } }
   property var gpuHistory: ({})
   property string selectedGpuId: ""
   property bool loading: false
-  // Poll cadence and ring-buffer length behind gpuHistory (time axis labels).
-  property int sampleSeconds: 2
+  // Poll cadence, monotonic sample counter, and ring-buffer length behind gpuHistory.
+  property real sampleSeconds: 1
+  property int sampleSeq: 0
   property int historySlots: 60
+
+  // Smooth animation state (strictly gated on gv.visible -> zero idle CPU).
+  property real slideT: 1.0
+  property real animUtilPct: gv.utilPct
+  property string _lastAnimGpuId: ""
+  property double _lastSlidePaintMs: 0
+  property double _lastGaugePaintMs: 0
+  signal slideTick()
+
+  Behavior on animUtilPct {
+    enabled: gv.visible
+    NumberAnimation { duration: 680; easing.type: Easing.OutCubic }
+  }
+  NumberAnimation {
+    id: slideAnim
+    target: gv
+    property: "slideT"
+    from: 0.0
+    to: 1.0
+    duration: Math.max(250, Math.round(gv.sampleSeconds * 1000))
+    easing.type: Easing.Linear
+  }
 
   // Theme & typography tokens passed from BarWidget (Omarchy Commons.Color / Style).
   property color textColor: "#c0caf5"
@@ -207,21 +231,111 @@ Item {
     return parts.join(" · ")
   }
 
-  // Smooth path through n points: quadratic segments through the midpoints,
-  // so the curve never overshoots the 0-100% band.
-  function tracePath(ctx, n, xAt, yAt) {
-    ctx.moveTo(xAt(0), yAt(0))
+  // Fritsch-Carlson monotone cubic Hermite tangents for uniformly spaced samples:
+  // passes through every data point exactly and never overshoots [0, 100%].
+  function smoothTangents(ys) {
+    let n = ys.length
+    let m = new Array(n)
+    if (n < 2) { if (n === 1) m[0] = 0; return m }
+    let d = new Array(n - 1)
+    for (let i = 0; i < n - 1; i++) d[i] = ys[i + 1] - ys[i]
+    m[0] = d[0]
+    m[n - 1] = d[n - 2]
     for (let i = 1; i < n - 1; i++) {
-      ctx.quadraticCurveTo(xAt(i), yAt(i), (xAt(i) + xAt(i + 1)) / 2, (yAt(i) + yAt(i + 1)) / 2)
+      if (d[i - 1] * d[i] <= 0) m[i] = 0
+      else m[i] = (2 * d[i - 1] * d[i]) / (d[i - 1] + d[i])
     }
-    if (n > 1) ctx.lineTo(xAt(n - 1), yAt(n - 1))
+    for (let i = 0; i < n - 1; i++) {
+      if (Math.abs(d[i]) < 1e-6) {
+        m[i] = 0
+        m[i + 1] = 0
+      } else {
+        let a = m[i] / d[i], b = m[i + 1] / d[i]
+        let s = a * a + b * b
+        if (s > 9) {
+          let tau = 3 / Math.sqrt(s)
+          m[i] = tau * a * d[i]
+          m[i + 1] = tau * b * d[i]
+        }
+      }
+    }
+    return m
+  }
+  function traceHermite(ctx, xAt, ys, m) {
+    let n = ys.length
+    if (n < 2) return
+    ctx.moveTo(xAt(0), ys[0])
+    for (let i = 0; i < n - 1; i++) {
+      let x0 = xAt(i), x1 = xAt(i + 1), dx3 = (x1 - x0) / 3
+      ctx.bezierCurveTo(x0 + dx3, ys[i] + m[i] / 3, x1 - dx3, ys[i + 1] - m[i + 1] / 3, x1, ys[i + 1])
+    }
+  }
+  // Exact Y on the entering last Hermite segment at fractional conveyor position t in [0, 1].
+  function hermiteTailY(ys, m, t) {
+    let n = ys.length
+    if (n === 0) return 0
+    if (n === 1) return ys[0]
+    let u = Math.max(0, Math.min(1, t))
+    let mt = 1 - u
+    let y0 = ys[n - 2], y1 = ys[n - 1]
+    let c1 = y0 + m[n - 2] / 3, c2 = y1 - m[n - 1] / 3
+    return mt * mt * mt * y0 + 3 * mt * mt * u * c1 + 3 * mt * u * u * c2 + u * u * u * y1
   }
 
+  onVisibleChanged: {
+    if (!gv.visible) {
+      slideAnim.stop()
+      gv.slideT = 1.0
+    } else {
+      gv._lastAnimGpuId = gv.activeGpu ? gv.activeGpu.id : ""
+      gaugeCanvas.requestPaint()
+      histCanvas.requestPaint()
+      gv.slideTick()
+    }
+  }
+  onSelectedGpuIdChanged: {
+    slideAnim.stop()
+    gv.slideT = 1.0
+    gv._lastAnimGpuId = gv.activeGpu ? gv.activeGpu.id : ""
+    histCanvas.requestPaint()
+    gv.slideTick()
+  }
+  onSampleSeqChanged: {
+    let gid = gv.activeGpu ? gv.activeGpu.id : ""
+    if (gv.visible && plot.count >= 2 && gid !== "" && gid === gv._lastAnimGpuId) {
+      gv.slideT = 0.0
+      slideAnim.restart()
+    } else {
+      slideAnim.stop()
+      gv.slideT = 1.0
+    }
+    gv._lastAnimGpuId = gid
+    gv._lastSlidePaintMs = 0
+    histCanvas.requestPaint()
+    gv.slideTick()
+  }
+  onSlideTChanged: {
+    if (!gv.visible) return
+    let now = Date.now()
+    if (gv.slideT <= 0.001 || gv.slideT >= 0.999 || (now - gv._lastSlidePaintMs) >= 16) {
+      gv._lastSlidePaintMs = now
+      histCanvas.requestPaint()
+      gv.slideTick()
+    }
+  }
+  onAnimUtilPctChanged: {
+    if (!gv.visible) return
+    let now = Date.now()
+    if (Math.abs(gv.animUtilPct - gv.utilPct) < 0.05 || (now - gv._lastGaugePaintMs) >= 16) {
+      gv._lastGaugePaintMs = now
+      gaugeCanvas.requestPaint()
+    }
+  }
   onActiveGpuChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint() }
-  onActiveHistChanged: { histCanvas.requestPaint() }
-  onTextColorChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint() }
-  onAccentColorChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint() }
-  onBgColorChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint() }
+  onActiveHistChanged: { if (!slideAnim.running) { histCanvas.requestPaint(); gv.slideTick() } }
+  onTextColorChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint(); gv.slideTick() }
+  onAccentColorChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint(); gv.slideTick() }
+  onBgColorChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint(); gv.slideTick() }
   onShowUtilChanged: histCanvas.requestPaint()
   onShowMemChanged: histCanvas.requestPaint()
   onShowPowerChanged: histCanvas.requestPaint()
@@ -229,13 +343,17 @@ Item {
 
   // --- building blocks -----------------------------------------------------
 
-  // Mini history sparkline: gradient area + line + latest-sample dot.
+  // Mini history sparkline: smoothly scrolling Hermite curve + latest-sample dot.
   component Spark: Canvas {
     id: sp
     property var series: []
     property real lo: 0
     property real hi: 100        // hi <= lo: auto-scale to the window peak
     property color tintColor: gv.accentColor
+    Connections {
+      target: gv
+      function onSlideTick() { if (sp.opacity > 0 && gv.visible) sp.requestPaint() }
+    }
     onSeriesChanged: requestPaint()
     onTintColorChanged: requestPaint()
     onLoChanged: requestPaint()
@@ -246,24 +364,33 @@ Item {
       let ctx = getContext("2d")
       ctx.reset()
       let w = width, h = height
-      let arr = sp.series || []
+      let raw = sp.series || []
+      let slots = 30
+      let arr = raw.length > slots + 1 ? raw.slice(raw.length - (slots + 1)) : raw
       let n = arr.length
       if (w < 30 || h < 6 || n < 2) return
       let lo = sp.lo
       let hi = sp.hi > lo ? sp.hi : Math.max(lo + 1, gv.peakOf(arr) * 1.15)
       let c = sp.tintColor
       let xr = w - 3
-      let xstep = (xr - 1) / Math.max(n - 1, 19)
-      let xAt = function(i) { return xr - (n - 1 - i) * xstep }
-      let yAt = function(i) {
+      let xstep = (xr - 1) / (slots - 1)
+      let shift = (1.0 - gv.slideT) * xstep
+      let xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
+      let ys = new Array(n)
+      for (let i = 0; i < n; i++) {
         let f = Math.max(0, Math.min(1, (arr[i] - lo) / (hi - lo)))
-        return h - 2 - f * (h - 5)
+        ys[i] = h - 2 - f * (h - 5)
       }
+      let m = gv.smoothTangents(ys)
       let grad = ctx.createLinearGradient(0, 0, 0, h)
       grad.addColorStop(0.0, gv.tint(c, 0.30))
       grad.addColorStop(1.0, gv.tint(c, 0.0))
+      ctx.save()
       ctx.beginPath()
-      gv.tracePath(ctx, n, xAt, yAt)
+      ctx.rect(0, 0, xr + 0.5, h)
+      ctx.clip()
+      ctx.beginPath()
+      gv.traceHermite(ctx, xAt, ys, m)
       ctx.lineTo(xAt(n - 1), h)
       ctx.lineTo(xAt(0), h)
       ctx.closePath()
@@ -273,11 +400,13 @@ Item {
       ctx.lineWidth = 1.25
       ctx.lineJoin = "round"
       ctx.beginPath()
-      gv.tracePath(ctx, n, xAt, yAt)
+      gv.traceHermite(ctx, xAt, ys, m)
       ctx.stroke()
+      ctx.restore()
+      let tipY = gv.hermiteTailY(ys, m, gv.slideT)
       ctx.fillStyle = c
       ctx.beginPath()
-      ctx.arc(xAt(n - 1), yAt(n - 1), 1.9, 0, Math.PI * 2, false)
+      ctx.arc(xr, tipY, 1.9, 0, Math.PI * 2, false)
       ctx.fill()
     }
     Component.onCompleted: requestPaint()
@@ -390,6 +519,10 @@ Item {
           height: parent.height
           radius: 1.5
           color: kc.tintColor
+          Behavior on width {
+            enabled: gv.visible
+            NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
+          }
         }
       }
     }
@@ -560,8 +693,21 @@ Item {
           readonly property var g: gv.gpus[index] || ({})
           readonly property bool isSel: !!gv.activeGpu && gv.activeGpu.id === g.id
           readonly property real uPct: gv.clampPct(g.util_pct)
+          property real animUPct: uPct
+          Behavior on animUPct {
+            enabled: gv.visible
+            NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
+          }
+          property double _lastRingMs: 0
+          onAnimUPctChanged: {
+            if (!gv.visible) return
+            let now = Date.now()
+            if (Math.abs(animUPct - uPct) < 0.05 || (now - _lastRingMs) >= 16) {
+              _lastRingMs = now
+              ring.requestPaint()
+            }
+          }
           readonly property real vPct: g.mem_total_mb > 0 ? gv.clampPct((g.mem_used_mb / g.mem_total_mb) * 100) : 0
-          onUPctChanged: ring.requestPaint()
           onIsSelChanged: ring.requestPaint()
           Layout.fillWidth: true
           implicitHeight: 58
@@ -589,17 +735,17 @@ Item {
                   let ctx = getContext("2d")
                   ctx.reset()
                   let cx = width / 2, cy = height / 2, r = width / 2 - 3
-                  let col = gv.usageColorFn(gcard.uPct)
+                  let col = gv.usageColorFn(gcard.animUPct)
                   ctx.lineWidth = 3.5
                   ctx.lineCap = "round"
                   ctx.strokeStyle = gv.dim(0.12)
                   ctx.beginPath()
                   ctx.arc(cx, cy, r, 0, Math.PI * 2, false)
                   ctx.stroke()
-                  if (gcard.uPct > 0.5) {
+                  if (gcard.animUPct > 0.5) {
                     ctx.strokeStyle = col
                     ctx.beginPath()
-                    ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * gcard.uPct / 100, false)
+                    ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * gcard.animUPct / 100, false)
                     ctx.stroke()
                   }
                 }
@@ -608,8 +754,8 @@ Item {
               Text {
                 textFormat: Text.PlainText
                 anchors.centerIn: parent
-                text: Math.round(gcard.uPct)
-                color: gv.usageColorFn(gcard.uPct)
+                text: Math.round(gcard.animUPct)
+                color: gv.usageColorFn(gcard.animUPct)
                 font.family: gv.monoFamily
                 font.pixelSize: gv.cap1
                 font.bold: true
@@ -664,6 +810,10 @@ Item {
                     height: parent.height
                     radius: 2
                     color: gv.usageColorFn(gcard.vPct)
+                    Behavior on width {
+                      enabled: gv.visible
+                      NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
+                    }
                   }
                 }
                 Text {
@@ -733,7 +883,7 @@ Item {
               onPaint: {
                 let ctx = getContext("2d")
                 ctx.reset()
-                let pct = gv.utilPct
+                let pct = gv.animUtilPct
                 let R = width / 2 - 1
                 let cx = width / 2, cy = R + 1
                 let r = R - 12
@@ -822,8 +972,8 @@ Item {
                 Text {
                   id: gaugeValue
                   textFormat: Text.PlainText
-                  text: Math.round(gv.utilPct)
-                  color: gv.usageColorFn(gv.utilPct)
+                  text: Math.round(gv.animUtilPct)
+                  color: gv.usageColorFn(gv.animUtilPct)
                   font.family: gv.monoFamily
                   font.pixelSize: gauge.size >= 120 ? 30 : (gauge.size >= 100 ? 25 : 21)
                   font.bold: true
@@ -986,6 +1136,10 @@ Item {
                 width: gv.memPct > 0 ? Math.max(12, parent.width * gv.memPct / 100) : 0
                 height: parent.height
                 radius: 6
+                Behavior on width {
+                  enabled: gv.visible
+                  NumberAnimation { duration: 650; easing.type: Easing.OutCubic }
+                }
                 gradient: Gradient {
                   orientation: Gradient.Horizontal
                   GradientStop { position: 0.0; color: gv.mix(gv.bgColor, memBar.fillColor, 0.55) }
@@ -1197,7 +1351,7 @@ Item {
             readonly property real xstep: (xr - 1) / Math.max(1, gv.historySlots - 1)
             readonly property int count: (gv.activeHist && gv.activeHist.util) ? gv.activeHist.util.length : 0
             property int hoverIdx: -1
-            function xOf(i) { return plot.xr - (plot.count - 1 - i) * plot.xstep }
+            function xOf(i) { return plot.xr - (plot.count - 1 - i) * plot.xstep + (1.0 - gv.slideT) * plot.xstep }
             function yOf(v) { return plot.y1 - gv.clampPct(v) / 100 * (plot.y1 - plot.y0) }
             function powerPctOf(w) { return gv.powerCap > 0 ? (w / gv.powerCap) * 100 : 0 }
             onCountChanged: if (plot.hoverIdx >= plot.count) plot.hoverIdx = -1
@@ -1229,8 +1383,9 @@ Item {
                   ctx.lineTo(w, gy)
                   ctx.stroke()
                 }
-                // Time divisions every 30 s, counted back from "now".
-                let div = Math.max(1, Math.round(30 / Math.max(1, gv.sampleSeconds)))
+                // Time divisions every 15s (at 1s poll) or 30s, counted back from "now".
+                let divSec = (gv.historySlots * gv.sampleSeconds) <= 90 ? 15 : 30
+                let div = Math.max(1, Math.round(divSec / Math.max(0.5, gv.sampleSeconds)))
                 ctx.strokeStyle = gv.tint(fg, 0.05)
                 for (let d = div; d < gv.historySlots; d += div) {
                   let gx = Math.round(plot.xr - d * plot.xstep) + 0.5
@@ -1242,20 +1397,32 @@ Item {
                 if (n < 2) return
 
                 let xAt = function(i) { return plot.xOf(i) }
+                let buildYs = function(arr, map) {
+                  let ys = new Array(n)
+                  for (let i = 0; i < n; i++) ys[i] = plot.yOf(map ? map(arr[i]) : arr[i])
+                  return ys
+                }
                 let line = function(arr, map, style, lw, dash) {
                   if (!arr || arr.length < n) return
-                  let yAt = function(i) { return plot.yOf(map ? map(arr[i]) : arr[i]) }
+                  let ys = buildYs(arr, map)
+                  let m = gv.smoothTangents(ys)
+                  ctx.save()
+                  ctx.beginPath()
+                  ctx.rect(0, 0, plot.xr + 0.5, h)
+                  ctx.clip()
                   ctx.strokeStyle = style
                   ctx.lineWidth = lw
                   ctx.lineJoin = "round"
                   if (ctx.setLineDash) ctx.setLineDash(dash || [])
                   ctx.beginPath()
-                  gv.tracePath(ctx, n, xAt, yAt)
+                  gv.traceHermite(ctx, xAt, ys, m)
                   ctx.stroke()
                   if (ctx.setLineDash) ctx.setLineDash([])
+                  ctx.restore()
+                  let tipY = gv.hermiteTailY(ys, m, gv.slideT)
                   ctx.fillStyle = style
                   ctx.beginPath()
-                  ctx.arc(xAt(n - 1), yAt(n - 1), lw + 0.6, 0, Math.PI * 2, false)
+                  ctx.arc(plot.xr, tipY, lw + 0.6, 0, Math.PI * 2, false)
                   ctx.fill()
                 }
 
@@ -1264,13 +1431,17 @@ Item {
                 if (gv.showMem) line(hst.mem, null, gv.tint(fg, 0.58), 1.5, null)
 
                 if (gv.showUtil && hst.util) {
-                  let uArr = hst.util
-                  let yU = function(i) { return plot.yOf(uArr[i]) }
+                  let ys = buildYs(hst.util, null)
+                  let m = gv.smoothTangents(ys)
                   let grad = ctx.createLinearGradient(0, plot.y0, 0, plot.y1)
                   grad.addColorStop(0.0, gv.tint(ac, 0.34))
                   grad.addColorStop(1.0, gv.tint(ac, 0.02))
+                  ctx.save()
                   ctx.beginPath()
-                  gv.tracePath(ctx, n, xAt, yU)
+                  ctx.rect(0, 0, plot.xr + 0.5, h)
+                  ctx.clip()
+                  ctx.beginPath()
+                  gv.traceHermite(ctx, xAt, ys, m)
                   ctx.lineTo(xAt(n - 1), plot.y1)
                   ctx.lineTo(xAt(0), plot.y1)
                   ctx.closePath()
@@ -1281,11 +1452,12 @@ Item {
                   ctx.lineWidth = 2
                   ctx.lineJoin = "round"
                   ctx.beginPath()
-                  gv.tracePath(ctx, n, xAt, yU)
+                  gv.traceHermite(ctx, xAt, ys, m)
                   ctx.stroke()
+                  ctx.restore()
 
-                  // Latest-sample marker: halo, background ring, solid dot.
-                  let lx = xAt(n - 1), ly = yU(n - 1)
+                  // Latest-sample marker glides along x = xr on the exact curve tip.
+                  let lx = plot.xr, ly = gv.hermiteTailY(ys, m, gv.slideT)
                   ctx.fillStyle = gv.tint(ac, 0.20)
                   ctx.beginPath()
                   ctx.arc(lx, ly, 6.5, 0, Math.PI * 2, false)
@@ -1330,8 +1502,9 @@ Item {
               onPositionChanged: function(mouse) {
                 let n = plot.count
                 if (n < 2) { plot.hoverIdx = -1; return }
-                let i = Math.round(n - 1 - (plot.xr - mouse.x) / plot.xstep)
-                plot.hoverIdx = (i >= 0 && i <= n - 1) ? i : -1
+                let i = Math.round(n - 1 - (1.0 - gv.slideT) - (plot.xr - mouse.x) / plot.xstep)
+                let ix = (i >= 0 && i <= n - 1) ? plot.xOf(i) : -1
+                plot.hoverIdx = (i >= 0 && i <= n - 1 && ix >= 0 && ix <= plot.xr + 1) ? i : -1
               }
               onExited: plot.hoverIdx = -1
             }
@@ -1450,6 +1623,10 @@ Item {
                     height: parent.height
                     radius: 2.5
                     color: gv.usageColorFn(engRow.pct)
+                    Behavior on width {
+                      enabled: gv.visible
+                      NumberAnimation { duration: 550; easing.type: Easing.OutCubic }
+                    }
                   }
                 }
                 Text {
@@ -1682,6 +1859,10 @@ Item {
                 height: parent.height
                 radius: 2
                 color: gv.usageColorFn(prow.gpuPct)
+                Behavior on width {
+                  enabled: gv.visible
+                  NumberAnimation { duration: 450; easing.type: Easing.OutCubic }
+                }
               }
             }
             Text {
@@ -1714,6 +1895,10 @@ Item {
                 height: parent.height
                 radius: 2
                 color: prow.memShare >= 50 ? gv.warningColor : gv.dim(0.55)
+                Behavior on width {
+                  enabled: gv.visible
+                  NumberAnimation { duration: 450; easing.type: Easing.OutCubic }
+                }
               }
             }
             Text {

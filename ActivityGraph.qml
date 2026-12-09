@@ -7,7 +7,7 @@
 //
 // Standalone (QtQuick only, colors passed in) so other plugins, such as the
 // Omarchy Control Panel, can load it straight from this plugin's folder.
-// Canvases repaint only when the data, size, or colors change.
+// Smooth conveyor-belt scrolling runs ONLY while visible (zero idle cost).
 pragma ComponentBehavior: Bound
 import QtQuick 6.11
 
@@ -28,10 +28,79 @@ Column {
   property bool showAxis: false
   property string fontFamily: ""
   property int labelSize: 9
+  // Poll interval behind hist updates (used for smooth conveyor-belt glide).
+  property int sampleMs: 2000
   readonly property int gutter: graph.showAxis ? 34 : 0
 
+  // Smooth glide state (strictly gated on graph.visible -> zero idle CPU).
+  property real slideT: 1.0
+  property var _prevHist: null
+  property var _renderHist: ({})
+  property double _lastPaintMs: 0
+
+  NumberAnimation {
+    id: slideAnim
+    target: graph
+    property: "slideT"
+    from: 0.0
+    to: 1.0
+    duration: Math.max(250, graph.sampleMs)
+    easing.type: Easing.Linear
+  }
+
   spacing: 4
-  onHistChanged: { graphCanvas.requestPaint(); coresCanvas.requestPaint() }
+  onVisibleChanged: {
+    if (!graph.visible) {
+      slideAnim.stop()
+      graph.slideT = 1.0
+      graph._renderHist = graph.hist || ({})
+    } else {
+      graphCanvas.requestPaint()
+      if (graph.showCores) coresCanvas.requestPaint()
+    }
+  }
+  onHistChanged: {
+    let cur = graph.hist || ({})
+    let prev = graph._prevHist
+    let curCpu = (cur && cur.cpu) ? cur.cpu : []
+    let prevCpu = (prev && prev.cpu) ? prev.cpu : []
+    let same = (curCpu.length === prevCpu.length && curCpu.length > 0
+                && curCpu[curCpu.length - 1] === prevCpu[prevCpu.length - 1]
+                && curCpu[0] === prevCpu[0])
+    if (graph.visible && !same && curCpu.length >= 2 && prevCpu.length >= 2) {
+      // If a full ring buffer shifted left by 1, prepend the evicted sample so
+      // the left edge glides cleanly off-screen without popping.
+      let shifted = (curCpu.length === prevCpu.length
+                     && Math.abs(curCpu[0] - prevCpu[1]) < 0.01
+                     && Math.abs(curCpu[curCpu.length - 2] - prevCpu[prevCpu.length - 1]) < 0.01)
+      if (shifted) {
+        let prevMem = (prev.mem && prev.mem.length > 0) ? [prev.mem[0]].concat(cur.mem || []) : (cur.mem || [])
+        let prevCores = (prev.cores && prev.cores.length > 0) ? [prev.cores[0]].concat(cur.cores || []) : (cur.cores || [])
+        graph._renderHist = { cpu: [prevCpu[0]].concat(curCpu), mem: prevMem, cores: prevCores, extended: true }
+      } else {
+        graph._renderHist = cur
+      }
+      graph.slideT = 0.0
+      slideAnim.restart()
+    } else {
+      slideAnim.stop()
+      graph.slideT = 1.0
+      graph._renderHist = cur
+    }
+    graph._prevHist = cur
+    graph._lastPaintMs = 0
+    graphCanvas.requestPaint()
+    if (graph.showCores) coresCanvas.requestPaint()
+  }
+  onSlideTChanged: {
+    if (!graph.visible) return
+    let now = Date.now()
+    if (graph.slideT <= 0.001 || graph.slideT >= 0.999 || (now - graph._lastPaintMs) >= 16) {
+      graph._lastPaintMs = now
+      graphCanvas.requestPaint()
+      if (graph.showCores) coresCanvas.requestPaint()
+    }
+  }
   onTextColorChanged: { graphCanvas.requestPaint(); coresCanvas.requestPaint() }
   onAccentColorChanged: { graphCanvas.requestPaint(); coresCanvas.requestPaint() }
   onBgColorChanged: graphCanvas.requestPaint()
@@ -39,14 +108,54 @@ Column {
   function tint(c, a) {
     return Qt.rgba(c.r, c.g, c.b, a)
   }
-  // Smooth path through n points: quadratic segments through the midpoints,
-  // so the curve never overshoots the 0-100% band.
-  function tracePath(ctx, n, xAt, yAt) {
-    ctx.moveTo(xAt(0), yAt(0))
+  // Fritsch-Carlson monotone cubic Hermite tangents: passes through every
+  // sample exactly and never overshoots the 0-100% band.
+  function smoothTangents(ys) {
+    let n = ys.length
+    let m = new Array(n)
+    if (n < 2) { if (n === 1) m[0] = 0; return m }
+    let d = new Array(n - 1)
+    for (let i = 0; i < n - 1; i++) d[i] = ys[i + 1] - ys[i]
+    m[0] = d[0]
+    m[n - 1] = d[n - 2]
     for (let i = 1; i < n - 1; i++) {
-      ctx.quadraticCurveTo(xAt(i), yAt(i), (xAt(i) + xAt(i + 1)) / 2, (yAt(i) + yAt(i + 1)) / 2)
+      if (d[i - 1] * d[i] <= 0) m[i] = 0
+      else m[i] = (2 * d[i - 1] * d[i]) / (d[i - 1] + d[i])
     }
-    if (n > 1) ctx.lineTo(xAt(n - 1), yAt(n - 1))
+    for (let i = 0; i < n - 1; i++) {
+      if (Math.abs(d[i]) < 1e-6) {
+        m[i] = 0
+        m[i + 1] = 0
+      } else {
+        let a = m[i] / d[i], b = m[i + 1] / d[i]
+        let s = a * a + b * b
+        if (s > 9) {
+          let tau = 3 / Math.sqrt(s)
+          m[i] = tau * a * d[i]
+          m[i + 1] = tau * b * d[i]
+        }
+      }
+    }
+    return m
+  }
+  function traceHermite(ctx, xAt, ys, m) {
+    let n = ys.length
+    if (n < 2) return
+    ctx.moveTo(xAt(0), ys[0])
+    for (let i = 0; i < n - 1; i++) {
+      let x0 = xAt(i), x1 = xAt(i + 1), dx3 = (x1 - x0) / 3
+      ctx.bezierCurveTo(x0 + dx3, ys[i] + m[i] / 3, x1 - dx3, ys[i + 1] - m[i + 1] / 3, x1, ys[i + 1])
+    }
+  }
+  function hermiteTailY(ys, m, t) {
+    let n = ys.length
+    if (n === 0) return 0
+    if (n === 1) return ys[0]
+    let u = Math.max(0, Math.min(1, t))
+    let mt = 1 - u
+    let y0 = ys[n - 2], y1 = ys[n - 1]
+    let c1 = y0 + m[n - 2] / 3, c2 = y1 - m[n - 1] / 3
+    return mt * mt * mt * y0 + 3 * mt * mt * u * c1 + 3 * mt * u * u * c2 + u * u * u * y1
   }
 
   Item {
@@ -68,7 +177,7 @@ Column {
         ctx.reset()
         let w = width, h = height
         if (w <= 8 || h <= 12) return
-        let hst = graph.hist
+        let hst = (graph._renderHist && graph._renderHist.cpu) ? graph._renderHist : graph.hist
         let fg = graph.textColor, ac = graph.accentColor, bg = graph.bgColor
 
         // Crisp horizontal rules: 0% baseline strongest, quarters faint.
@@ -85,34 +194,49 @@ Column {
         let series = (hst && hst.cpu) ? hst.cpu : []
         let n = series.length
         if (n < 2) return
+        let slots = hst.extended ? (n - 1) : n
         let xr = w - 6
-        let xstep = (xr - 1) / (n - 1)
-        let xAt = function(i) { return 1 + i * xstep }
+        let xstep = (xr - 1) / Math.max(1, slots - 1)
+        let shift = (1.0 - graph.slideT) * xstep
+        let xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
 
         // RAM: muted line with a small end dot.
         let mems = hst.mem || []
         let nm = Math.min(mems.length, n)
         if (nm >= 2) {
-          let yM = function(i) { return plot.yOf(mems[i]) }
+          let yM = new Array(nm)
+          for (let i = 0; i < nm; i++) yM[i] = plot.yOf(mems[i])
+          let mM = graph.smoothTangents(yM)
+          ctx.save()
+          ctx.beginPath()
+          ctx.rect(0, 0, xr + 0.5, h)
+          ctx.clip()
           ctx.strokeStyle = graph.tint(fg, 0.55)
-          ctx.fillStyle = graph.tint(fg, 0.55)
           ctx.lineWidth = 1.5
           ctx.lineJoin = "round"
           ctx.beginPath()
-          graph.tracePath(ctx, nm, xAt, yM)
+          graph.traceHermite(ctx, xAt, yM, mM)
           ctx.stroke()
+          ctx.restore()
+          ctx.fillStyle = graph.tint(fg, 0.55)
           ctx.beginPath()
-          ctx.arc(xAt(nm - 1), yM(nm - 1), 2.1, 0, Math.PI * 2, false)
+          ctx.arc(xr, graph.hermiteTailY(yM, mM, graph.slideT), 2.1, 0, Math.PI * 2, false)
           ctx.fill()
         }
 
         // CPU: gradient area, accent stroke, latest-sample marker.
-        let yC = function(i) { return plot.yOf(series[i]) }
+        let yC = new Array(n)
+        for (let i = 0; i < n; i++) yC[i] = plot.yOf(series[i])
+        let mC = graph.smoothTangents(yC)
         let grad = ctx.createLinearGradient(0, plot.y0, 0, plot.y1)
         grad.addColorStop(0.0, graph.tint(ac, 0.34))
         grad.addColorStop(1.0, graph.tint(ac, 0.02))
+        ctx.save()
         ctx.beginPath()
-        graph.tracePath(ctx, n, xAt, yC)
+        ctx.rect(0, 0, xr + 0.5, h)
+        ctx.clip()
+        ctx.beginPath()
+        graph.traceHermite(ctx, xAt, yC, mC)
         ctx.lineTo(xAt(n - 1), plot.y1)
         ctx.lineTo(xAt(0), plot.y1)
         ctx.closePath()
@@ -123,10 +247,11 @@ Column {
         ctx.lineWidth = 2
         ctx.lineJoin = "round"
         ctx.beginPath()
-        graph.tracePath(ctx, n, xAt, yC)
+        graph.traceHermite(ctx, xAt, yC, mC)
         ctx.stroke()
+        ctx.restore()
 
-        let lx = xAt(n - 1), ly = yC(n - 1)
+        let lx = xr, ly = graph.hermiteTailY(yC, mC, graph.slideT)
         ctx.fillStyle = graph.tint(ac, 0.20)
         ctx.beginPath()
         ctx.arc(lx, ly, 6.5, 0, Math.PI * 2, false)
@@ -176,7 +301,7 @@ Column {
       let ctx = getContext("2d")
       ctx.reset()
       let w = width, h = height
-      let hst = graph.hist
+      let hst = (graph._renderHist && graph._renderHist.cores) ? graph._renderHist : graph.hist
       let fg = graph.textColor, ac = graph.accentColor
       if (w <= 8 || h <= 8) return
       let base = h - 1.5
@@ -197,8 +322,16 @@ Column {
       let last = hst.cores[n - 1]
       if (!last) return
       let ncores = last.length
-      // Same x mapping as the main graph, so samples line up vertically.
-      let xstep = (w - 7) / (n - 1)
+      // Same x mapping and glide shift as the main graph, so samples line up vertically.
+      let slots = hst.extended ? (n - 1) : n
+      let xr = w - 6
+      let xstep = (xr - 1) / Math.max(1, slots - 1)
+      let shift = (1.0 - graph.slideT) * xstep
+      let xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
+      ctx.save()
+      ctx.beginPath()
+      ctx.rect(0, 0, xr + 0.5, h)
+      ctx.clip()
       ctx.lineJoin = "round"
       for (let c = 0; c < ncores; c++) {
         ctx.strokeStyle = (c % 2 === 0)
@@ -208,11 +341,12 @@ Column {
         for (let i = 0; i < n; i++) {
           let v = Math.min(100, (hst.cores[i] && hst.cores[i][c]) || 0)
           let y = base - v / 100 * (base - top)
-          if (i === 0) ctx.moveTo(1 + i * xstep, y)
-          else ctx.lineTo(1 + i * xstep, y)
+          if (i === 0) ctx.moveTo(xAt(i), y)
+          else ctx.lineTo(xAt(i), y)
         }
         ctx.stroke()
       }
+      ctx.restore()
     }
     Component.onCompleted: requestPaint()
   }

@@ -689,17 +689,18 @@ BarWidget {
     onTriggered: root.refreshHistory()
   }
 
-  // --- GPUs tab state & on-demand 2s poll (zero idle overhead when closed or on Processes tab) ---
-  property string activeTab: "processes"   // "processes" | "gpus"
+  // --- GPUs tab state & on-demand 1s poll (zero idle overhead when closed or on other tabs) ---
+  property string activeTab: "processes"   // "processes" | "gpus" | "fps"
   property var gpusData: []
   property var gpuProcsData: []
   property var gpuHistory: ({})
   property string selectedGpuId: ""
   property bool gpuLoading: false
+  property int gpuSampleSeq: 0
 
   Timer {
     id: gpuTimer
-    interval: 2000
+    interval: 1000
     repeat: true
     running: root.popupOpen && !root.prefsOpen && root.activeTab === "gpus"
     onTriggered: root.refreshGpus()
@@ -741,6 +742,7 @@ BarWidget {
               }
             }
             root.gpuHistory = histCopy
+            root.gpuSampleSeq = root.gpuSampleSeq + 1
           }
         } catch (e) {}
       }
@@ -748,12 +750,13 @@ BarWidget {
     onExited: root.gpuLoading = false
   }
 
-  // Ring buffer behind the GPU graphs and KPI sparklines.
+  // Ring buffer behind the GPU graphs and KPI sparklines (+1 extra sample so
+  // the oldest point scrolls cleanly off the left edge during conveyor glide).
   readonly property int gpuHistSlots: 60
   function gpuHistPush(arr, v) {
     var out = arr ? arr.slice() : []
     out.push(v || 0)
-    if (out.length > root.gpuHistSlots) out.shift()
+    if (out.length > root.gpuHistSlots + 1) out.shift()
     return out
   }
   // Busiest GPU of the last poll (live badge on the GPUs tab).
@@ -3054,6 +3057,7 @@ BarWidget {
           monoFamily: Style.font.family
           iconFamily: root.iconFont
           sampleSeconds: gpuTimer.interval / 1000
+          sampleSeq: root.gpuSampleSeq
           historySlots: root.gpuHistSlots
           cornerRadius: Style.cornerRadius
           bodySize: Style.font.body
@@ -3850,6 +3854,7 @@ BarWidget {
             width: parent.width
             spacing: Style.space(4)
             hist: root.hist
+            sampleMs: (root.veilOwner && root.monitorsOpen) ? 1500 : 2000
             showCores: root.pref("graphDetail", false)
             textColor: Color.popups.text
             accentColor: Color.accent
