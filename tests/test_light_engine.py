@@ -529,6 +529,11 @@ class LightEngine(unittest.TestCase):
         self.assertTrue(45.0 < eff < 55.0)
         self.assertAlmostEqual(tm.effective_avail_pct(16000, 4000, 7500, True, 12.0), 25.0, places=2)
         self.assertEqual(tm.effective_avail_pct(0, 0, 0, True, 0.0), 0.0)
+        swaps = ("Filename\tType\tSize\tUsed\tPriority\n"
+                 "/dev/zram0\tpartition\t7864316\t1048576\t100\n"
+                 "/swap/swapfile\tfile\t16777212\t0\t10\n")
+        self.assertEqual(tm.zram_free_mb_from(swaps), (7864316 - 1048576) // 1024)
+        self.assertEqual(tm.zram_free_mb_from("Filename\tType\tSize\tUsed\tPriority\n/swap/swapfile\tfile\t16777212\t0\t10\n"), 0)
 
 
 if __name__ == "__main__":

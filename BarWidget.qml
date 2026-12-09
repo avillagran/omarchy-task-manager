@@ -129,7 +129,7 @@ BarWidget {
       parts.push(root.tr("govNapping") + ": " + napNames.join(", "))
     }
     if (root.govFilecacheGuard) {
-      parts.push(root.tr("govCacheGuardDesc").arg(root.govRefaultMbS.toFixed(1)))
+      parts.push(root.trFmt("govCacheGuardDesc", root.govRefaultMbS.toFixed(1)))
     }
     return parts.join("  ·  ")
   }
@@ -347,6 +347,12 @@ BarWidget {
     if (root.i18n[root.lang] && root.i18n[root.lang][k] !== undefined) return root.i18n[root.lang][k]
     if (root.i18n["en"] && root.i18n["en"][k] !== undefined) return root.i18n["en"][k]
     return k
+  }
+  function trFmt(k, a, b) {
+    var s = root.tr(k)
+    if (a !== undefined && s.indexOf("%1") >= 0) s = s.replace("%1", String(a))
+    if (b !== undefined && s.indexOf("%2") >= 0) s = s.replace("%2", String(b))
+    return s
   }
   Process {
     id: i18nLoader
@@ -866,9 +872,9 @@ BarWidget {
   // they follow the card's language. "text" is the English fallback.
   function sugText(sg) {
     if (sg.kind === "sleeper" && sg.name !== undefined)
-      return root.tr("sugSleeper").arg(sg.name).arg(sg.swap_mb)
+      return root.trFmt("sugSleeper", sg.name, sg.swap_mb)
     if (sg.kind === "governor" && sg.count !== undefined)
-      return root.tr("sugGovernor").arg(sg.count).arg(sg.names)
+      return root.trFmt("sugGovernor", sg.count, sg.names)
     return sg.text || ""
   }
 
@@ -1429,7 +1435,7 @@ BarWidget {
         // No valid answer (engine failed, malformed output) is an error,
         // never "nothing to free".
         root.freeRamToastError = mb < 0
-        root.freeRamToast = mb > 0 ? root.tr("freeRamDone").arg(Math.min(mb, 1048576))
+        root.freeRamToast = mb > 0 ? root.trFmt("freeRamDone", Math.min(mb, 1048576))
                           : mb === 0 ? root.tr("freeRamNone")
                           : root.tr("freeRamError")
         freeRamToastTimer.restart()
@@ -2108,7 +2114,7 @@ BarWidget {
                 Pill {
                   visible: root.zramBacked && root.memEffectiveAvailPct > (100 - root.memUsedPct + 3)
                   tint: "#9ece6a"
-                  label: root.tr("govEffFree").arg(Math.round(root.memEffectiveAvailPct))
+                  label: root.trFmt("govEffFree", Math.round(root.memEffectiveAvailPct))
                 }
                 Pill {
                   visible: root.govCpuBusy
@@ -2118,12 +2124,12 @@ BarWidget {
                 Pill {
                   visible: root.govNapped.length > 0
                   tint: "#bb9af7"
-                  label: (root.govHasEcoNap ? root.tr("govNapCountEco") : root.tr("govNapCount")).arg(root.govNapped.length)
+                  label: root.trFmt(root.govHasEcoNap ? "govNapCountEco" : "govNapCount", root.govNapped.length)
                 }
                 Pill {
                   visible: root.govReclaimedMb > 0
                   tint: "#9ece6a"
-                  label: root.tr("govReclaimed").arg(root.fmtMem(root.govReclaimedMb))
+                  label: root.trFmt("govReclaimed", root.fmtMem(root.govReclaimedMb))
                 }
               }
 

@@ -1944,6 +1944,28 @@ def mem_info():
             st_, max(0, st_ - vals.get("SwapFree", 0)))
 
 
+def zram_free_mb_from(swaps_text):
+    """Free capacity across zram swap devices in MiB, parsed from /proc/swaps.
+    Excludes disk swapfiles/partitions so effective availability only credits
+    fast in-RAM zram headroom."""
+    kb = 0
+    for line in (swaps_text or "").splitlines()[1:]:
+        cols = line.split()
+        if len(cols) < 4 or "zram" not in cols[0]:
+            continue
+        try:
+            size, used = int(cols[2]), int(cols[3])
+        except ValueError:
+            continue
+        if size > used:
+            kb += size - used
+    return kb // 1024
+
+
+def zram_free_mb():
+    return zram_free_mb_from(read_trim("/proc/swaps") or "")
+
+
 def zswap_status():
     p = "/sys/module/zswap/parameters/enabled"
     zram = any("zram" in l for l in (read_trim("/proc/swaps") or "").splitlines()[1:])
@@ -2201,7 +2223,7 @@ def cmd_state(brief=False):
     fc_mb = file_cache_mb()
     zs_avail, zs_on, zram = zswap_status()
     avail_pct, critical = pressure(total, avail, psi_full)
-    eff_avail = effective_avail_pct(total, avail, max(0, swap_total - swap_used), zram, psi)
+    eff_avail = effective_avail_pct(total, avail, zram_free_mb(), zram, psi)
     sug = []
     for b in background:
         if not b["frozen"] and b["swap_mb"] >= 200 and b["rss_mb"] <= 100 and b["start"]:

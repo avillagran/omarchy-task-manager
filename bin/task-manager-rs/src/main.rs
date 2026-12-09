@@ -1623,6 +1623,29 @@ fn owned_by_us(pid: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// Free capacity across zram swap devices in MiB, parsed from `/proc/swaps`.
+/// Excludes disk swapfiles/partitions so effective-availability headroom never
+/// counts slow disk swap as fast compressed RAM.
+fn zram_free_mb_from(swaps: &str) -> u64 {
+    let mut kb = 0u64;
+    for line in swaps.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(dev) = cols.next() else { continue };
+        if !dev.contains("zram") {
+            continue;
+        }
+        let _kind = cols.next();
+        let size = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let used = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        kb = kb.saturating_add(size.saturating_sub(used));
+    }
+    kb / 1024
+}
+
+fn zram_free_mb() -> u64 {
+    read_trim("/proc/swaps").map(|s| zram_free_mb_from(&s)).unwrap_or(0)
+}
+
 fn zswap_status() -> (bool, bool, bool) {
     // (kernel supports it, currently enabled, swap already zram-backed)
     // Omarchy stock ships swap-on-zram with zswap deliberately OFF: zram
@@ -2277,7 +2300,7 @@ fn cmd_state(brief: bool) {
     let file_cache = file_cache_mb();
     let (zswap_avail, zswap_on, zram_backed) = zswap_status();
     let (avail_pct, critical) = pressure(total, avail, psi, psi_full);
-    let eff_avail_pct = effective_avail_pct(total, avail, swap_total.saturating_sub(swap_used), zram_backed, psi);
+    let eff_avail_pct = effective_avail_pct(total, avail, zram_free_mb(), zram_backed, psi);
     let now_json = match now_from_history() {
         Some((c, m)) => format!("{{\"cpu\":{c:.1},\"mem\":{m:.1}}}"),
         None => "null".to_string(),
@@ -5343,5 +5366,12 @@ mod tests {
         // Under heavy PSI (>= 10): zram credit vanishes back to strict avail_pct.
         assert!((super::effective_avail_pct(16000, 4000, 7500, true, 12.0) - 25.0).abs() < 0.01);
         assert_eq!(super::effective_avail_pct(0, 0, 0, true, 0.0), 0.0);
+        // zram_free_mb_from counts only zram devices and ignores disk swapfiles.
+        let swaps = "Filename\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+                     /dev/zram0                      partition\t7864316\t\t1048576\t\t100\n\
+                     /swap/swapfile                  file\t\t16777212\t0\t\t10\n";
+        assert_eq!(super::zram_free_mb_from(swaps), (7864316 - 1048576) / 1024);
+        let disk_only = "Filename\tType\tSize\tUsed\tPriority\n/swap/swapfile\tfile\t16777212\t0\t10\n";
+        assert_eq!(super::zram_free_mb_from(disk_only), 0);
     }
 }
