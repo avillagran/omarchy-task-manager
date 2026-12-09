@@ -1354,20 +1354,25 @@ BarWidget {
   function handleCardKey(ev) {
     if (root.isSuperKey(ev.key)) { root.superHeld = true; return }
     if (ev.key === Qt.Key_K) { root.killByClick(); ev.accepted = true; return }
-    if (ev.key === Qt.Key_Slash) { searchField.forceActiveFocus(); ev.accepted = true; return }
+    if (ev.key === Qt.Key_Slash && !root.prefsOpen && root.activeTab === "processes") { searchField.forceActiveFocus(); ev.accepted = true; return }
     if (ev.key === Qt.Key_Escape) {
       if (root.prefsOpen) { root.prefsOpen = false } else { root.closePopup() }
       ev.accepted = true; return
     }
     if (ev.key === Qt.Key_R) {
-      root.refresh()
-      if (root.activeTab === "gpus") root.refreshGpus()
+      if (root.activeTab === "fps") fpsTabView.refreshHypr()
+      else {
+        root.refresh()
+        if (root.activeTab === "gpus") root.refreshGpus()
+      }
       ev.accepted = true; return
     }
     if (ev.key === Qt.Key_1 && !root.prefsOpen) { root.activeTab = "processes"; ev.accepted = true; return }
     if (ev.key === Qt.Key_2 && !root.prefsOpen) { root.activeTab = "gpus"; ev.accepted = true; return }
+    if (ev.key === Qt.Key_3 && !root.prefsOpen) { root.activeTab = "fps"; ev.accepted = true; return }
     if (ev.key === Qt.Key_Tab && !root.prefsOpen) {
-      root.activeTab = (root.activeTab === "processes") ? "gpus" : "processes"
+      root.activeTab = (root.activeTab === "processes") ? "gpus"
+                       : (root.activeTab === "gpus" ? "fps" : "processes")
       ev.accepted = true; return
     }
     if (ev.key === Qt.Key_O) {
@@ -1446,7 +1451,7 @@ BarWidget {
     function toggle(): void { root.writePopupState(!root.popupOpen) }
     function monitor(style: string): void { root.toggleMonitor(style) }
     function tab(name: string): void {
-      root.activeTab = (name === "gpus") ? "gpus" : "processes"
+      root.activeTab = (name === "gpus" || name === "fps") ? name : "processes"
       root.prefsOpen = false
       root.writePopupState(true)
     }
@@ -2060,7 +2065,7 @@ BarWidget {
           z: 5  // button hints overlap the rows below
           readonly property real gap: Style.space(12)
           // Tabs lose their glyphs before anything overlaps.
-          readonly property bool veryTight: hdrDrag.width < 290
+          readonly property bool veryTight: hdrDrag.width < 340
           // Title + switcher no longer fit side by side: keep only the mascot.
           readonly property bool tight: hdrDrag.width < 20 + Style.space(8) + hdrTitle.implicitWidth
                                                          + hdr.gap + viewSwitch.width + Style.space(8)
@@ -2188,22 +2193,28 @@ BarWidget {
               anchors.centerIn: parent
               spacing: 2
               Repeater {
-                model: 2
+                model: 3
                 delegate: Rectangle {
                   id: tabSeg
                   required property int index
-                  readonly property string key: index === 0 ? "processes" : "gpus"
+                  readonly property string key: index === 0 ? "processes" : (index === 1 ? "gpus" : "fps")
                   readonly property bool on: root.activeTab === key
                   // Processes: paused-app count. GPUs: busiest GPU while the
-                  // tab is polling, else the GPU count once known (2+).
-                  readonly property bool live: key === "gpus" && on && root.gpusData.length > 0
+                  // tab is polling, else the GPU count once known (2+). FPS: live FPS while open.
+                  readonly property bool liveGpu: key === "gpus" && on && root.gpusData.length > 0
+                  readonly property bool liveFps: key === "fps" && on && fpsTabView.liveFps >= 1
                   readonly property string badge: key === "processes"
                                                   ? (root.frozenCount > 0 ? String(root.frozenCount) : "")
-                                                  : (live ? Math.round(root.gpuPeakPct) + "%"
-                                                          : (root.gpusData.length > 1 ? String(root.gpusData.length) : ""))
+                                                  : key === "gpus"
+                                                    ? (liveGpu ? Math.round(root.gpuPeakPct) + "%"
+                                                               : (root.gpusData.length > 1 ? String(root.gpusData.length) : ""))
+                                                    : (liveFps ? Math.round(fpsTabView.liveFps) + "" : "")
                   readonly property color badgeTint: key === "processes" ? Color.warning
-                                                     : (live ? root.usageColor(root.gpuPeakPct) : Color.popups.text)
-                  width: segRowTab.implicitWidth + (hdr.veryTight ? 16 : 22)
+                                                     : key === "gpus"
+                                                       ? (liveGpu ? root.usageColor(root.gpuPeakPct) : Color.popups.text)
+                                                       : (fpsTabView.liveFps >= fpsTabView.targetHz * 0.85 ? Color.accent
+                                                          : (fpsTabView.liveFps >= 55 ? Color.warning : Color.urgent))
+                  width: segRowTab.implicitWidth + (hdr.veryTight ? 14 : 20)
                   height: 24
                   radius: Style.cornerRadius - 3
                   color: on ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
@@ -2219,7 +2230,7 @@ BarWidget {
                       textFormat: Text.PlainText
                       visible: !hdr.veryTight
                       anchors.verticalCenter: parent.verticalCenter
-                      text: tabSeg.index === 0 ? "\uDB80\uDE79" : "\uDB82\uDCAE"
+                      text: tabSeg.index === 0 ? "\uDB80\uDE79" : (tabSeg.index === 1 ? "\uDB82\uDCAE" : "\uDB81\uDCBF")
                       color: tabSeg.on ? Color.accent : root.dimText(tabMa.containsMouse ? 0.85 : 0.55)
                       font.family: root.iconFont
                       font.pixelSize: Style.font.body
@@ -2227,7 +2238,8 @@ BarWidget {
                     Text {
                       textFormat: Text.PlainText
                       anchors.verticalCenter: parent.verticalCenter
-                      text: tabSeg.index === 0 ? root.tr("tabProcesses") : root.tr("tabGpus")
+                      text: tabSeg.index === 0 ? root.tr("tabProcesses")
+                            : (tabSeg.index === 1 ? root.tr("tabGpus") : "FPS")
                       color: tabSeg.on ? Color.accent : root.dimText(tabMa.containsMouse ? 0.95 : 0.72)
                       font.family: Style.font.family
                       font.pixelSize: Style.font.caption
@@ -3060,6 +3072,24 @@ BarWidget {
           onRefreshRequested: root.refreshGpus()
         }
 
+        // --- Live Compositor FPS & Frame-Time Lab tab (zero cost when inactive) ---
+        CompositorFpsTab {
+          id: fpsTabView
+          visible: !root.prefsOpen && root.activeTab === "fps"
+          active: root.popupOpen && !root.prefsOpen && root.activeTab === "fps"
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          Layout.minimumHeight: 240
+          textColor: Color.popups.text
+          accentColor: Color.accent
+          borderColor: Color.popups.border
+          warnColor: Color.warning
+          critColor: Color.urgent
+          uiFont: Style.font.family
+          monoFont: root.iconFont
+          trFn: function(k) { return root.tr(k) }
+        }
+
         // Search + segmented quick filters, then the column titles.
         RowLayout {
           visible: !root.prefsOpen && root.activeTab === "processes"
@@ -3862,8 +3892,9 @@ BarWidget {
           Text {
             textFormat: Text.PlainText
             Layout.fillWidth: true
-            text: root.activeTab !== "gpus" ? root.tr("keysHint")
-                  : (root.gpusData.length > 1 ? root.tr("gpuKeysHintMulti") : root.tr("gpuKeysHint"))
+            text: root.activeTab === "gpus"
+                  ? (root.gpusData.length > 1 ? root.tr("gpuKeysHintMulti") : root.tr("gpuKeysHint"))
+                  : (root.activeTab === "fps" ? root.tr("fpsKeysHint") : root.tr("keysHint"))
             color: root.dimText(0.46)
             font.family: Style.font.family
             font.pixelSize: Style.font.caption - 1

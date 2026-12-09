@@ -674,6 +674,89 @@ pub fn ecore_uclamp_from_caps(caps: &[u64]) -> Option<u32> {
     Some(pct)
 }
 
+/// Minimum `sched_util_min` (0..1024) for threads in `session.slice`
+/// (compositor & shell) on heterogeneous P+E CPUs. Sitting just above the
+/// efficiency-core capacity steers Linux EAS to place Hyprland / Quickshell on
+/// performance cores without pinning them or preventing idle sleep.
+/// Applied per-thread via `sched_setattr(2)` because cgroup v2 `cpu.uclamp.min`
+/// is capped by parent `user.slice` (`0.00`). Returns None on homogeneous CPUs.
+pub fn session_uclamp_min_from_ecore(ecore_pct: Option<u32>) -> Option<u32> {
+    ecore_pct.map(|e| e.saturating_add(5).clamp(35, 75))
+}
+
+pub fn session_uclamp_min_units(ecore_pct: Option<u32>) -> Option<u32> {
+    session_uclamp_min_from_ecore(ecore_pct).map(|pct| ((pct * 1024 + 50) / 100).min(1024))
+}
+
+/// Collect thread IDs belonging to `session.slice` (compositor, shell, portal).
+fn session_slice_tids() -> Vec<u32> {
+    let root = format!("{CGROOT}{}/session.slice", user_root());
+    let mut stack = vec![(std::path::PathBuf::from(root), 0usize)];
+    let mut pids = Vec::new();
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if visited >= 256 {
+            break;
+        }
+        visited += 1;
+        if let Ok(txt) = std::fs::read_to_string(dir.join("cgroup.procs")) {
+            for line in txt.lines() {
+                if let Ok(pid) = line.trim().parse::<u32>() {
+                    if pid > 0 {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+        if depth < 3 {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    if ent.file_type().is_ok_and(|t| t.is_dir()) {
+                        stack.push((ent.path(), depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    let mut tids = Vec::new();
+    for pid in pids {
+        if tids.len() >= 2048 {
+            break;
+        }
+        let task_dir = format!("/proc/{pid}/task");
+        if let Ok(rd) = std::fs::read_dir(&task_dir) {
+            for ent in rd.flatten() {
+                if tids.len() >= 2048 {
+                    break;
+                }
+                if let Some(tid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) {
+                    tids.push(tid);
+                }
+            }
+        }
+    }
+    tids
+}
+
+fn load_saved_session_uclamp(v: &Value) -> Option<u32> {
+    v.get("saved_session_uclamp")
+        .and_then(|x| x.as_u64())
+        .and_then(|x| u32::try_from(x).ok())
+        .filter(|&x| x > 0 && x <= 1024)
+}
+
+fn release_session_task_uclamp(wrote: u32) -> usize {
+    let mut n = 0;
+    for tid in session_slice_tids() {
+        if crate::sys::get_task_uclamp_min(tid) == Some(wrote)
+            && crate::sys::set_task_uclamp_min(tid, 0)
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Cached efficiency-core uclamp cap for this machine (None on homogeneous CPUs).
 pub fn ecore_uclamp_pct() -> Option<u32> {
     static UCLAMP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -998,6 +1081,14 @@ fn write_uclamp_max(rel: &str, value: &str) -> bool {
     cg_write(rel, "cpu.uclamp.max", value)
 }
 
+fn read_uclamp_min(rel: &str) -> Option<String> {
+    read_trim(&format!("{CGROOT}{rel}/cpu.uclamp.min")).filter(|s| !s.is_empty())
+}
+
+fn write_uclamp_min(rel: &str, value: &str) -> bool {
+    cg_write(rel, "cpu.uclamp.min", value)
+}
+
 fn read_mem_low(rel: &str) -> Option<u64> {
     read_trim(&format!("{CGROOT}{rel}/memory.low")).and_then(|s| s.parse().ok())
 }
@@ -1140,7 +1231,7 @@ fn valid_uclamp_val(s: &str) -> bool {
             && s.parse::<f64>().is_ok_and(|n| (0.0..=100.0).contains(&n)))
 }
 
-fn load_saved_str(v: &Value, key: &str) -> OwnedStr {
+fn load_saved_str(v: &Value, key: &str, default_orig: &str) -> OwnedStr {
     let mut out = BTreeMap::new();
     if let Some(m) = v.get(key).and_then(|s| s.as_object()) {
         for (k, val) in m.iter().take(4096) {
@@ -1151,7 +1242,7 @@ fn load_saved_str(v: &Value, key: &str) -> OwnedStr {
                 .get("orig")
                 .and_then(|o| o.as_str())
                 .filter(|o| valid_uclamp_val(o))
-                .unwrap_or("max");
+                .unwrap_or(default_orig);
             let Some(wrote) = val.get("wrote").and_then(|w| w.as_str()).filter(|w| valid_uclamp_val(w)) else {
                 continue;
             };
@@ -1204,7 +1295,9 @@ pub fn release_all() -> usize {
     let v = read_state();
     let saved = load_saved_u64(&v, "saved", "max");
     let saved_cpu = load_saved_u64(&v, "saved_cpu", "100");
-    let saved_uclamp = load_saved_str(&v, "saved_uclamp");
+    let saved_uclamp = load_saved_str(&v, "saved_uclamp", "max");
+    let saved_uclamp_min = load_saved_str(&v, "saved_uclamp_min", "0.00");
+    let saved_session_uclamp = load_saved_session_uclamp(&v);
     // memory.low written by an earlier version (the focused-app protection,
     // since removed): still restored so an upgrade leaves nothing behind.
     let saved_low = load_saved_u64(&v, "saved_low", "0");
@@ -1213,6 +1306,7 @@ pub fn release_all() -> usize {
     let mut rem_saved: Owned = BTreeMap::new();
     let mut rem_cpu: Owned = BTreeMap::new();
     let mut rem_uclamp: OwnedStr = BTreeMap::new();
+    let mut rem_uclamp_min: OwnedStr = BTreeMap::new();
     let mut rem_low: Owned = BTreeMap::new();
     let mut rem_ctrl: BTreeSet<String> = BTreeSet::new();
     let mut n = 0;
@@ -1249,6 +1343,20 @@ pub fn release_all() -> usize {
             rem_uclamp.insert(rel.clone(), (orig.clone(), wrote.clone()));
         }
     }
+    for (rel, (orig, wrote)) in &saved_uclamp_min {
+        let live = read_uclamp_min(rel);
+        if !uclamp_eq(live.as_deref(), wrote) {
+            continue;
+        }
+        if write_uclamp_min(rel, orig) {
+            n += 1;
+        } else {
+            rem_uclamp_min.insert(rel.clone(), (orig.clone(), wrote.clone()));
+        }
+    }
+    if let Some(wrote) = saved_session_uclamp {
+        n += release_session_task_uclamp(wrote);
+    }
     for (rel, (orig, wrote)) in &saved_low {
         if read_mem_low(rel) != Some(*wrote) {
             continue;
@@ -1276,6 +1384,7 @@ pub fn release_all() -> usize {
         "saved": saved_json(&rem_saved),
         "saved_cpu": saved_json(&rem_cpu),
         "saved_uclamp": saved_str_json(&rem_uclamp),
+        "saved_uclamp_min": saved_str_json(&rem_uclamp_min),
         "saved_ctrl": ctrl_json(&rem_ctrl),
         "limited": Vec::<Value>::new(),
         "napped": Vec::<Value>::new(),
@@ -1307,6 +1416,8 @@ pub struct Governor {
     saved: Owned,
     saved_cpu: Owned,
     saved_uclamp: OwnedStr,
+    saved_uclamp_min: OwnedStr,
+    saved_session_uclamp: Option<u32>,
     /// Slices whose cpu controller we switched on to weight their children.
     saved_ctrl: BTreeSet<String>,
     last_focus: BTreeMap<String, Instant>,
@@ -1344,7 +1455,9 @@ impl Governor {
             profile,
             saved: load_saved_u64(&rem, "saved", "max"),
             saved_cpu: load_saved_u64(&rem, "saved_cpu", "100"),
-            saved_uclamp: load_saved_str(&rem, "saved_uclamp"),
+            saved_uclamp: load_saved_str(&rem, "saved_uclamp", "max"),
+            saved_uclamp_min: load_saved_str(&rem, "saved_uclamp_min", "0.00"),
+            saved_session_uclamp: load_saved_session_uclamp(&rem),
             saved_ctrl: load_saved_ctrl(&rem),
             last_focus: BTreeMap::new(),
             idle_reclaimed: BTreeMap::new(),
@@ -1394,6 +1507,8 @@ impl Governor {
             if !self.saved.is_empty()
                 || !self.saved_cpu.is_empty()
                 || !self.saved_uclamp.is_empty()
+                || !self.saved_uclamp_min.is_empty()
+                || self.saved_session_uclamp.is_some()
                 || !self.saved_ctrl.is_empty()
             {
                 let _ = self.persist();
@@ -1401,11 +1516,15 @@ impl Governor {
                 let rem = read_state();
                 self.saved = load_saved_u64(&rem, "saved", "max");
                 self.saved_cpu = load_saved_u64(&rem, "saved_cpu", "100");
-                self.saved_uclamp = load_saved_str(&rem, "saved_uclamp");
+                self.saved_uclamp = load_saved_str(&rem, "saved_uclamp", "max");
+                self.saved_uclamp_min = load_saved_str(&rem, "saved_uclamp_min", "0.00");
+                self.saved_session_uclamp = load_saved_session_uclamp(&rem);
                 self.saved_ctrl = load_saved_ctrl(&rem);
                 if self.saved.is_empty()
                     && self.saved_cpu.is_empty()
                     && self.saved_uclamp.is_empty()
+                    && self.saved_uclamp_min.is_empty()
+                    && self.saved_session_uclamp.is_none()
                     && self.saved_ctrl.is_empty()
                 {
                     eprintln!("governor: disabled by pref, limits released");
@@ -1630,6 +1749,9 @@ impl Governor {
         let app_slice = format!("{}/app.slice", user_root());
         let plan = plan_cpu_weights(&targets, &app_slice);
         let applied = self.apply_qos_plan(&plan, &app_slice);
+        // Heterogeneous P+E CPUs: keep session.slice threads (compositor + shell)
+        // above E-core capacity via sched_setattr(2) so EAS places them on P-cores.
+        self.apply_session_task_uclamp(session_uclamp_min_units(ecore_uclamp_pct()));
         // (unit, label, weight, uclamp) of the leaves a demotion covers.
         let mut napped: Vec<(String, String, u64, Option<u32>)> = Vec::new();
         for (rel, pids) in &demoted {
@@ -1648,6 +1770,7 @@ impl Governor {
         self.saved.retain(|k, _| live.contains(k));
         self.saved_cpu.retain(|k, _| still_there(k));
         self.saved_uclamp.retain(|k, _| still_there(k));
+        self.saved_uclamp_min.retain(|k, _| still_there(k));
         self.saved_ctrl.retain(|k| still_there(k));
         self.last_focus.retain(|k, _| live.contains(k));
         self.idle_reclaimed.retain(|k, _| live.contains(k));
@@ -1923,12 +2046,52 @@ impl Governor {
         }
     }
 
+    fn apply_session_task_uclamp(&mut self, target: Option<u32>) {
+        match target {
+            None => {
+                if let Some(wrote) = self.saved_session_uclamp.take() {
+                    release_session_task_uclamp(wrote);
+                    let _ = self.persist();
+                }
+            }
+            Some(want) => {
+                let prev = self.saved_session_uclamp;
+                if prev != Some(want) {
+                    self.saved_session_uclamp = Some(want);
+                    if !self.persist() {
+                        self.saved_session_uclamp = prev;
+                        return;
+                    }
+                }
+                for tid in session_slice_tids() {
+                    let Some(cur) = crate::sys::get_task_uclamp_min(tid) else {
+                        continue;
+                    };
+                    if cur == want {
+                        continue;
+                    }
+                    // Respect user/system non-zero clamp we did not write.
+                    if cur != 0 && prev != Some(cur) {
+                        continue;
+                    }
+                    let _ = crate::sys::set_task_uclamp_min(tid, want);
+                }
+            }
+        }
+    }
+
     /// Ownership only (status untouched): called right before each write.
     fn persist(&self) -> bool {
         let mut v = read_state();
         v["saved"] = saved_json(&self.saved);
         v["saved_cpu"] = saved_json(&self.saved_cpu);
         v["saved_uclamp"] = saved_str_json(&self.saved_uclamp);
+        v["saved_uclamp_min"] = saved_str_json(&self.saved_uclamp_min);
+        if let Some(u) = self.saved_session_uclamp {
+            v["saved_session_uclamp"] = Value::from(u as u64);
+        } else {
+            v["saved_session_uclamp"] = Value::Null;
+        }
         v["saved_ctrl"] = ctrl_json(&self.saved_ctrl);
         write_state(&v)
     }
@@ -1965,6 +2128,8 @@ impl Governor {
             "saved": saved,
             "saved_cpu": saved_json(&self.saved_cpu),
             "saved_uclamp": saved_str_json(&self.saved_uclamp),
+            "saved_uclamp_min": saved_str_json(&self.saved_uclamp_min),
+            "saved_session_uclamp": self.saved_session_uclamp.map(|u| Value::from(u as u64)).unwrap_or(Value::Null),
             "saved_ctrl": ctrl_json(&self.saved_ctrl),
             "limited": lim,
             "napped": nap,
@@ -2826,8 +2991,17 @@ mod tests {
             Some(&("100".to_string(), 20))
         );
         assert_eq!(
-            load_saved_str(&st, "saved_uclamp").get(&rel),
+            load_saved_str(&st, "saved_uclamp", "max").get(&rel),
             Some(&("max".to_string(), "50.00".to_string()))
         );
+    }
+
+    #[test]
+    fn session_uclamp_min_tracks_hybrid_topology() {
+        assert_eq!(session_uclamp_min_from_ecore(None), None);
+        assert_eq!(session_uclamp_min_from_ecore(Some(51)), Some(56));
+        assert_eq!(session_uclamp_min_from_ecore(Some(45)), Some(50));
+        assert_eq!(session_uclamp_min_from_ecore(Some(25)), Some(35));
+        assert_eq!(session_uclamp_min_from_ecore(Some(80)), Some(75));
     }
 }
