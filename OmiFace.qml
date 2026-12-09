@@ -119,13 +119,18 @@ Item {
 
   // Humanized blink cycle: 1) both eyes, 2) left first with right lagging,
   // 3) right first with left lagging, 4) eyes roll a full circle. Repeat.
+  // Gated by `active && visible` so hidden popups run zero timers.
+  property bool active: true
   property int blinkStep: 0
+  onActiveChanged: if (active && visible) blinkTimer.restart(); else blinkTimer.stop()
+  onVisibleChanged: if (active && visible) blinkTimer.restart(); else blinkTimer.stop()
   Timer {
     id: blinkTimer
     interval: 3000 + Math.random() * 4500
-    running: true
+    running: mascot.active && mascot.visible
     repeat: false
     onTriggered: {
+      if (!mascot.active || !mascot.visible) return
       var s = mascot.blinkStep % 4
       if (s === 0) { closeL.start(); closeR.start() }
       else if (s === 1) { closeL.start(); delayR.start() }

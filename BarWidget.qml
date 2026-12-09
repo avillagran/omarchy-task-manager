@@ -103,35 +103,81 @@ BarWidget {
   property var govNappedByUnit: ({})
   property bool govHasEcoNap: false
 
-  readonly property color govTint: (!root.govEnabled || root.governorProfile === "off")
-                                   ? Qt.darker(Color.popups.text, 1.4)
-                                   : (root.governorLevel === "critical" ? "#f7768e"
-                                      : (root.governorLevel === "elevated" ? "#e0af68" : "#9ece6a"))
+  // Theme-safe alpha dimming (works on both dark and light Omarchy themes).
+  function dimText(alpha) {
+    return Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, alpha)
+  }
 
-  function govActivityLine() {
+  readonly property color govTint: (!root.govEnabled || root.governorProfile === "off")
+                                   ? Color.muted
+                                   : (root.governorLevel === "critical" ? Color.urgent
+                                      : (root.governorLevel === "elevated" ? Color.warning : Color.accent))
+
+  function govStatusSummary() {
     var parts = []
     if (root.govLimited.length > 0) {
       var limNames = []
-      for (var i = 0; i < Math.min(root.govLimited.length, 3); i++) {
+      for (var i = 0; i < Math.min(root.govLimited.length, 2); i++) {
         var e = root.govLimited[i]
         limNames.push((e.name || e.unit) + " ≤" + root.fmtMem(e.high_mb || 0))
       }
-      if (root.govLimited.length > 3) limNames.push("+" + (root.govLimited.length - 3))
+      if (root.govLimited.length > 2) limNames.push("+" + (root.govLimited.length - 2))
       parts.push(root.tr("govLimiting") + ": " + limNames.join(", "))
     }
     if (root.govNapped.length > 0) {
-      var napNames = []
-      for (var j = 0; j < Math.min(root.govNapped.length, 3); j++) {
-        var n = root.govNapped[j]
-        napNames.push(n.name || n.unit)
-      }
-      if (root.govNapped.length > 3) napNames.push("+" + (root.govNapped.length - 3))
-      parts.push(root.tr("govNapping") + ": " + napNames.join(", "))
+      parts.push(root.trFmt(root.govHasEcoNap ? "govNapCountEco" : "govNapCount", root.govNapped.length))
+    }
+    if (root.govCpuBusy) {
+      parts.push(root.tr("govCpuBusy"))
     }
     if (root.govFilecacheGuard) {
-      parts.push(root.trFmt("govCacheGuardDesc", root.govRefaultMbS.toFixed(1)))
+      parts.push(root.tr("govCacheGuard") + " (" + root.govRefaultMbS.toFixed(1) + " MB/s)")
     }
-    return parts.join("  ·  ")
+    if (parts.length > 0) {
+      if (root.govReclaimedMb > 0) parts.push(root.trFmt("govReclaimed", root.fmtMem(root.govReclaimedMb)))
+      return parts.join("  ·  ")
+    }
+    // Calm idle summary: clean file cache, zram headroom, and cumulative compressed memory.
+    var calm = []
+    if (root.memFileCacheMb > 0) {
+      calm.push(root.tr("govCache") + " " + root.fmtMem(root.memFileCacheMb)
+                + (root.govRefaultMbS >= 0.5 ? " ↻" + root.govRefaultMbS.toFixed(1) + " MB/s" : ""))
+    }
+    if (root.zramBacked && root.memEffectiveAvailPct > (100 - root.memUsedPct + 3)) {
+      calm.push(root.trFmt("govEffFree", Math.round(root.memEffectiveAvailPct)))
+    }
+    if (root.govReclaimedMb > 0) {
+      calm.push(root.trFmt("govReclaimed", root.fmtMem(root.govReclaimedMb)))
+    }
+    return calm.join("  ·  ")
+  }
+
+  function govHoverDetail() {
+    var lines = []
+    lines.push("PSI " + root.psiSome10.toFixed(1)
+               + (root.memSwappiness >= 0 ? "  ·  swappiness " + root.memSwappiness : "")
+               + "  ·  " + root.tr("govCache") + " " + root.fmtMem(root.memFileCacheMb)
+               + " (↻ " + root.govRefaultMbS.toFixed(1) + " MB/s)")
+    if (root.govLimited.length > 0) {
+      var lim = []
+      for (var i = 0; i < Math.min(root.govLimited.length, 6); i++) {
+        var e = root.govLimited[i]
+        lim.push((e.name || e.unit) + " ≤" + root.fmtMem(e.high_mb || 0))
+      }
+      lines.push(root.tr("govLimiting") + ": " + lim.join(", "))
+    }
+    if (root.govNapped.length > 0) {
+      var nap = []
+      for (var j = 0; j < Math.min(root.govNapped.length, 6); j++) {
+        var n = root.govNapped[j]
+        nap.push(n.name || n.unit)
+      }
+      lines.push(root.tr("govNapping") + ": " + nap.join(", "))
+    }
+    if (root.govFilecacheGuard) {
+      lines.push(root.trFmt("govCacheGuardDesc", root.govRefaultMbS.toFixed(1)))
+    }
+    return lines.join("\n")
   }
   property var openMonitors: []
   property bool monitorsDrawerOpen: false
@@ -377,28 +423,31 @@ BarWidget {
     // Keyboard modifiers of the last click (SUPER+click = forced reset).
     property int mods: 0
     signal clicked()
-    width: 26
-    height: 26
-    radius: 5
+    implicitWidth: 26
+    implicitHeight: 26
+    radius: 6
     z: ibMa.containsMouse ? 10 : 0
-    color: danger ? Qt.rgba(1, 0.42, 0.38, 0.18)
-                  : active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16) : "transparent"
-    border.color: danger ? "#ff6b60"
-                         : active ? Color.accent
-                                  : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.30)
+    color: danger ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, ibMa.containsMouse ? 0.24 : 0.16)
+                  : active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
+                           : ibMa.containsMouse ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08)
+                                                : "transparent"
+    border.color: danger ? Color.urgent
+                         : active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.75)
+                                  : ibMa.containsMouse ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.22)
+                                                       : "transparent"
     border.width: 1
     Text {
       textFormat: Text.PlainText
       anchors.centerIn: parent
       text: parent.glyph
-      color: parent.danger ? "#ff6b60" : parent.active ? Color.accent : Color.popups.text
+      color: parent.danger ? Color.urgent : parent.active ? Color.accent : root.dimText(ibMa.containsMouse ? 1.0 : 0.78)
       font.family: root.iconFont
       font.pixelSize: Style.font.body
     }
     MouseArea {
       id: ibMa
       anchors.fill: parent
-      hoverEnabled: ib.hint !== ""
+      hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
       onClicked: function(mouse) { ib.mods = mouse.modifiers; ib.clicked() }
     }
@@ -411,7 +460,7 @@ BarWidget {
       height: hintText.implicitHeight + 8
       radius: 4
       color: Color.popups.background
-      border.color: ib.danger ? "#ff6b60" : Color.popups.border
+      border.color: ib.danger ? Color.urgent : Color.popups.border
       border.width: 1
       Text {
         textFormat: Text.PlainText
@@ -427,33 +476,33 @@ BarWidget {
     }
   }
 
-  // Compact row action button (pause/resume/kill): small, hover-lit, with
-  // accent (resume) and danger (kill) variants. Replaces the chunky
-  // bordered qs.Ui Buttons that dominated single-line rows.
+  // Compact row action button (pause/resume/kill): neutral at rest, lights up
+  // on hover or when active (resume), keeping rows visually calm.
   component RowBtn: Rectangle {
     property string glyph: ""
     property bool danger: false
     property bool accent: false
     signal clicked()
-    width: 22
-    height: 22
+    implicitWidth: 22
+    implicitHeight: 22
     radius: 5
     Layout.alignment: Qt.AlignVCenter
     color: rbMa.containsMouse
-           ? (danger ? Qt.rgba(1, 0.42, 0.38, 0.16)
+           ? (danger ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, 0.18)
                      : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.10))
            : (accent ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16) : "transparent")
-    border.color: danger
-                  ? Qt.rgba(1, 0.42, 0.38, rbMa.containsMouse ? 0.85 : 0.35)
-                  : (accent ? Color.accent
-                            : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b,
-                                      rbMa.containsMouse ? 0.55 : 0.22))
+    border.color: rbMa.containsMouse
+                  ? (danger ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, 0.75)
+                            : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.40))
+                  : (accent ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.75) : "transparent")
     border.width: 1
     Text {
       textFormat: Text.PlainText
       anchors.centerIn: parent
       text: parent.glyph
-      color: parent.danger ? "#ff6b60" : (parent.accent ? Color.accent : Color.popups.text)
+      color: (parent.danger && rbMa.containsMouse) ? Color.urgent
+             : parent.accent ? Color.accent
+             : root.dimText(rbMa.containsMouse ? 0.95 : 0.55)
       font.family: root.iconFont
       font.pixelSize: 10
     }
@@ -519,12 +568,12 @@ BarWidget {
     elide: Text.ElideLeft
   }
 
-  // Small rounded tag ("PAUSED") and clickable filter chip.
+  // Small rounded verdict tag ("PAUSED", "≤1.2G", "ECO").
   component Pill: Rectangle {
     property string label: ""
     property color tint: Color.accent
     implicitWidth: pillText.implicitWidth + 10
-    implicitHeight: pillText.implicitHeight + 2
+    implicitHeight: Math.max(16, pillText.implicitHeight + 2)
     radius: height / 2
     color: Qt.rgba(tint.r, tint.g, tint.b, 0.18)
     Text {
@@ -534,7 +583,7 @@ BarWidget {
       text: parent.label
       color: parent.tint
       font.family: Style.font.family
-      font.pixelSize: Style.font.caption - 2
+      font.pixelSize: Style.font.caption - 1
       font.bold: true
     }
   }
@@ -568,24 +617,44 @@ BarWidget {
       onClicked: chip.clicked()
     }
   }
-  // Clickable column title; the active sort column carries the arrow.
-  component ColHead: Text {
+  // Clickable column title; fixed trailing arrow slot keeps right-aligned
+  // headers lined up over their numbers regardless of sort state.
+  component ColHead: Item {
+    id: ch
     property string key: ""
     property int cellWidth: 56
     property bool alignEnd: true
     Layout.preferredWidth: cellWidth
     Layout.minimumWidth: cellWidth
-    horizontalAlignment: alignEnd ? Text.AlignRight : Text.AlignLeft
-    textFormat: Text.PlainText
-    text: root.tr("col_" + key) + (root.sortBy === key ? (root.sortFlipped !== (key === "name") ? " ▴" : " ▾") : "")
-    color: root.sortBy === key ? Color.accent : Qt.darker(Color.popups.text, 1.4)
-    font.family: Style.font.family
-    font.pixelSize: Style.font.caption - 1
-    font.bold: true
+    implicitHeight: chLabel.implicitHeight
+    RowLayout {
+      anchors.fill: parent
+      spacing: 2
+      Item { visible: ch.alignEnd; Layout.fillWidth: true; height: 1 }
+      Text {
+        id: chLabel
+        textFormat: Text.PlainText
+        text: root.tr("col_" + ch.key)
+        color: root.sortBy === ch.key ? Color.accent : root.dimText(0.58)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption - 1
+        font.bold: true
+      }
+      Text {
+        textFormat: Text.PlainText
+        Layout.preferredWidth: 10
+        text: root.sortBy === ch.key ? (root.sortFlipped !== (ch.key === "name") ? "▴" : "▾") : ""
+        color: Color.accent
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption - 1
+        font.bold: true
+      }
+      Item { visible: !ch.alignEnd; Layout.fillWidth: true; height: 1 }
+    }
     MouseArea {
       anchors.fill: parent
       cursorShape: Qt.PointingHandCursor
-      onClicked: root.setSort(parent.key)
+      onClicked: root.setSort(ch.key)
     }
   }
 
@@ -833,21 +902,21 @@ BarWidget {
     function onValuesChanged() { root.iconCache = ({}); root.iconEpoch++ }
   }
 
-  // Value colours: calm text, then warmer as a row weighs more.
+  // Value colours: semantic theme tokens (works across dark and light themes).
   function cpuColor(v) {
-    return v >= 50 ? "#f7768e" : v >= 15 ? "#ff9e64" : v >= 5 ? "#e0af68" : Color.popups.text
+    return v >= 50 ? Color.urgent : v >= 15 ? Color.warning : v >= 5 ? Color.accent : Color.popups.text
   }
   // Sparkline bar colour: the CPU column's scale for that sample, so a
   // past spike reads at a glance; dimmed for frozen and system rows.
   function sparkColor(frac, muted) {
     var c = root.cpuColor(frac * 100)
-    return muted ? Qt.darker(c, 1.6) : c
+    return muted ? Qt.rgba(c.r, c.g, c.b, 0.45) : c
   }
   function memColor(mb) {
-    return mb >= 2048 ? "#f7768e" : mb >= 1024 ? "#ff9e64" : mb >= 400 ? "#e0af68" : Color.popups.text
+    return mb >= 2048 ? Color.urgent : mb >= 1024 ? Color.warning : Color.popups.text
   }
   function usageColor(pct) {
-    return pct >= 90 ? "#f7768e" : pct >= 75 ? "#ff9e64" : pct >= 50 ? "#e0af68" : "#9ece6a"
+    return pct >= 90 ? Color.urgent : pct >= 75 ? Color.warning : Color.accent
   }
   function fmtMem(mb) {
     return mb >= 1024 ? (mb / 1024).toFixed(mb >= 10240 ? 0 : 1) + " GB" : Math.round(mb) + " MB"
@@ -1867,13 +1936,15 @@ BarWidget {
 
         RowLayout {
           Layout.fillWidth: true
-          spacing: Style.space(8)
+          Layout.fillHeight: false
+          spacing: Style.space(4)
           z: 5  // button hints overlap the rows below
 
           // Drag zone (left): grab the header to move the card.
           Item {
             Layout.fillWidth: true
             Layout.preferredHeight: hdrTitle.implicitHeight + Style.space(8)
+            HoverHandler { cursorShape: Qt.SizeAllCursor }
             DragHandler {
               target: null
               onActiveChanged: if (active) popupWin.startSystemMove()
@@ -1881,17 +1952,12 @@ BarWidget {
             Row {
               spacing: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
-              Text {
-                textFormat: Text.PlainText
-                text: "\u28BF"  // ⠿ drag handle
-                color: Qt.darker(Color.popups.text, 1.8)
-                font.family: root.iconFont
-                font.pixelSize: Style.font.subtitle
-              }
-              // Brand mascot, blinking now and then.
+              // Brand mascot: themed with accent and timer-gated while hidden.
               OmiFace {
                 width: 20
                 height: 20
+                tint: Color.accent
+                active: root.popupOpen
                 cursorX: root.cursorX
                 cursorY: root.cursorY
                 cursorValid: root.cursorValid
@@ -1908,20 +1974,18 @@ BarWidget {
               }
             }
           }
-          // Visual system monitor windows (100% graphic, Vitro-ready desktop widgets).
+          // Group 1: desktop actions (monitors, click-kill, shell reset).
           IconBtn {
             glyph: "\uF108"
             active: root.monitorsDrawerOpen || root.monitorsOpen
             hint: root.tr("monitorsHint")
             onClicked: root.monitorsDrawerOpen = !root.monitorsDrawerOpen
           }
-          // Click-to-kill a stuck window (Hyprland kill mode).
           IconBtn {
             glyph: "\uF05B"
             hint: root.tr("killClickHint")
             onClicked: root.killByClick()
           }
-          // Shell reset; red bolt while SUPER arms the forced reset.
           IconBtn {
             id: shellResetBtn
             glyph: root.forceArmed ? "\uF0E7" : "\uF021"
@@ -1929,22 +1993,42 @@ BarWidget {
             hint: root.forceArmed ? root.tr("shellResetForceHint") : root.tr("shellResetHint")
             onClicked: root.shellReset(shellResetBtn.mods)
           }
-          // Pin: keep the dialog visible (outside clicks don't close it).
+          Rectangle {
+            Layout.preferredWidth: 1
+            Layout.preferredHeight: 14
+            Layout.leftMargin: 2
+            Layout.rightMargin: 2
+            color: root.dimText(0.16)
+          }
+          // Group 2: window & settings (pin, prefs).
           IconBtn {
             glyph: "\uF08D"
             active: root.pinned
+            hint: root.tr("pinHint")
             onClicked: root.pinned = !root.pinned
           }
-          // Gear: preferences panel (shortcut, thresholds, display toggles).
           IconBtn {
             glyph: "\uF013"
             active: root.prefsOpen
+            hint: root.tr("prefsBtnHint")
             onClicked: {
               root.prefsOpen = !root.prefsOpen
               if (root.prefsOpen) root.readKeybind()
             }
           }
-          IconBtn { glyph: "\uDB80\uDD56"; active: false; onClicked: root.closePopup() }
+          Rectangle {
+            Layout.preferredWidth: 1
+            Layout.preferredHeight: 14
+            Layout.leftMargin: 2
+            Layout.rightMargin: 2
+            color: root.dimText(0.16)
+          }
+          IconBtn {
+            glyph: "\uDB80\uDD56"
+            active: false
+            hint: root.tr("closeHint")
+            onClicked: root.closePopup()
+          }
         }
 
         // Visual system monitors launcher strip (toggle independent 100% graphic windows).
@@ -2005,13 +2089,17 @@ BarWidget {
           }
         }
 
-        // Memory at a glance: used share as a bar coloured by how full it
-        // is, then the numbers behind it.
+        // Unified Memory + Live Governor HUD: fixed height (no layout jumps
+        // under the cursor on 2s polls), stacked apps | cache | free bar,
+        // and one scannable status line with full telemetry on hover.
         ColumnLayout {
           Layout.fillWidth: true
-          spacing: Style.space(4)
+          Layout.fillHeight: false
+          spacing: Style.space(6)
+          z: 4
           RowLayout {
             Layout.fillWidth: true
+            Layout.fillHeight: false
             spacing: Style.space(8)
             Text {
               textFormat: Text.PlainText
@@ -2025,9 +2113,8 @@ BarWidget {
               textFormat: Text.PlainText
               Layout.fillWidth: true
               text: root.fmtMem(root.memTotalMb - root.memAvailMb) + " / " + root.fmtMem(root.memTotalMb)
-                    + (root.swapUsedMb > 50 ? "   ·   Swap " + root.fmtMem(root.swapUsedMb) : "")
-                    + "   ·   PSI " + root.psiSome10.toFixed(1)
-              color: Qt.darker(Color.popups.text, 1.3)
+                    + (root.swapUsedMb > 50 ? "  ·  Swap " + root.fmtMem(root.swapUsedMb) : "")
+              color: root.dimText(0.72)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               elide: Text.ElideRight
@@ -2038,12 +2125,12 @@ BarWidget {
             }
             Pill {
               visible: root.engineKind === "python"
-              tint: Qt.darker(Color.popups.text, 1.3)
+              tint: root.dimText(0.7)
               label: root.tr("engineLightTag")
             }
             Pill {
               visible: root.freeRamToast !== ""
-              tint: root.freeRamToastError ? "#f7768e" : "#9ece6a"
+              tint: root.freeRamToastError ? Color.urgent : Color.accent
               label: root.freeRamToast
             }
             Chip {
@@ -2052,94 +2139,117 @@ BarWidget {
               onClicked: root.freeRam()
             }
           }
+
+          // Stacked 8px bar: active apps/anon | clean file/.text cache | free.
           Rectangle {
+            id: ramBar
             Layout.fillWidth: true
-            height: 6
-            radius: 3
+            Layout.preferredHeight: 8
+            implicitHeight: 8
+            radius: 4
+            clip: true
             color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.12)
+            readonly property real usedFrac: Math.max(0, Math.min(1, root.memUsedPct / 100))
+            readonly property real cacheFrac: root.memTotalMb > 0
+                                              ? Math.max(0, Math.min(1 - usedFrac, root.memFileCacheMb / root.memTotalMb))
+                                              : 0
             Rectangle {
-              width: parent.width * Math.max(0, Math.min(100, root.memUsedPct)) / 100
+              id: ramUsedSeg
+              x: 0
+              width: parent.width * ramBar.usedFrac
               height: parent.height
-              radius: 3
+              radius: 4
               color: root.usageColor(root.memUsedPct)
+              Behavior on width { NumberAnimation { duration: 250 } }
+            }
+            Rectangle {
+              visible: ramBar.cacheFrac > 0.005
+              x: ramUsedSeg.width + 1
+              width: Math.max(0, parent.width * ramBar.cacheFrac - 1)
+              height: parent.height
+              radius: 2
+              color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.28)
               Behavior on width { NumberAnimation { duration: 250 } }
             }
           }
 
-          // Live Governor HUD: shows what the engine is protecting and
-          // actively throttling right now (refault guard, CPU QoS, App Nap,
-          // memory.high limits, memory sent to zram/swap).
+          // Single fixed-height governor status strip (no Flow wrap, no
+          // implicitHeight=0 cache bug, hover reveals full PSI/target detail).
           Rectangle {
             id: govHud
             visible: !root.prefsOpen && root.memTotalMb > 0
             Layout.fillWidth: true
-            Layout.topMargin: Style.space(2)
+            implicitHeight: 24
+            Layout.preferredHeight: 24
             readonly property bool acting: root.govLimited.length > 0 || root.govNapped.length > 0
                                            || root.govFilecacheGuard || root.govCpuBusy
                                            || root.governorLevel !== "calm"
-            height: govHudCol.implicitHeight + Style.space(10)
             radius: Style.cornerRadius - 2
             color: acting
-                   ? Qt.rgba(root.govTint.r, root.govTint.g, root.govTint.b, 0.08)
-                   : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.03)
+                   ? Qt.rgba(root.govTint.r, root.govTint.g, root.govTint.b, 0.10)
+                   : "transparent"
             border.color: acting
-                          ? Qt.rgba(root.govTint.r, root.govTint.g, root.govTint.b, 0.28)
+                          ? Qt.rgba(root.govTint.r, root.govTint.g, root.govTint.b, 0.32)
                           : "transparent"
             border.width: acting ? 1 : 0
 
-            Column {
-              id: govHudCol
-              width: parent.width - Style.space(12)
-              anchors.centerIn: parent
-              spacing: Style.space(4)
+            RowLayout {
+              anchors.fill: parent
+              anchors.leftMargin: govHud.acting ? Style.space(8) : 2
+              anchors.rightMargin: govHud.acting ? Style.space(8) : 2
+              spacing: Style.space(6)
 
-              Flow {
-                width: parent.width
-                spacing: Style.space(5)
-
-                Pill {
-                  tint: root.govTint
-                  label: (!root.govEnabled || root.governorProfile === "off")
-                         ? root.tr("govLevel_off")
-                         : root.tr("govLevel_" + root.governorLevel) + " · " + root.tr("gov_" + root.governorProfile)
-                }
-                Pill {
-                  visible: root.memFileCacheMb > 0 || root.govFilecacheGuard
-                  tint: root.govFilecacheGuard ? "#e0af68" : "#7dcfff"
-                  label: (root.govFilecacheGuard
-                          ? root.tr("govCacheGuard") + " (" + root.fmtMem(root.memFileCacheMb) + ")"
-                          : root.tr("govCache") + " " + root.fmtMem(root.memFileCacheMb))
-                         + (root.govRefaultMbS >= 0.5 ? "  ↻ " + root.govRefaultMbS.toFixed(1) + " MB/s" : "")
-                }
-                Pill {
-                  visible: root.zramBacked && root.memEffectiveAvailPct > (100 - root.memUsedPct + 3)
-                  tint: "#9ece6a"
-                  label: root.trFmt("govEffFree", Math.round(root.memEffectiveAvailPct))
-                }
-                Pill {
-                  visible: root.govCpuBusy
-                  tint: "#7aa2f7"
-                  label: root.tr("govCpuBusy")
-                }
-                Pill {
-                  visible: root.govNapped.length > 0
-                  tint: "#bb9af7"
-                  label: root.trFmt(root.govHasEcoNap ? "govNapCountEco" : "govNapCount", root.govNapped.length)
-                }
-                Pill {
-                  visible: root.govReclaimedMb > 0
-                  tint: "#9ece6a"
-                  label: root.trFmt("govReclaimed", root.fmtMem(root.govReclaimedMb))
-                }
+              Rectangle {
+                Layout.preferredWidth: 7
+                Layout.preferredHeight: 7
+                radius: 3.5
+                color: root.govTint
               }
-
               Text {
                 textFormat: Text.PlainText
-                width: parent.width
-                readonly property string line: root.govActivityLine()
-                visible: line !== ""
-                text: line
-                color: Qt.darker(Color.popups.text, 1.15)
+                text: (!root.govEnabled || root.governorProfile === "off")
+                      ? root.tr("govLevel_off")
+                      : root.tr("govLevel_" + root.governorLevel) + " · " + root.tr("gov_" + root.governorProfile)
+                color: root.govTint
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              Text {
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+                text: root.govStatusSummary()
+                color: root.dimText(govHud.acting ? 0.88 : 0.65)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+              }
+            }
+            MouseArea {
+              id: govHudMa
+              anchors.fill: parent
+              hoverEnabled: true
+              acceptedButtons: Qt.NoButton
+            }
+            Rectangle {
+              visible: govHudMa.containsMouse
+              anchors.left: parent.left
+              anchors.top: parent.bottom
+              anchors.topMargin: 4
+              z: 20
+              width: Math.min(govTip.implicitWidth, govHud.width) + 14
+              height: govTip.implicitHeight + 10
+              radius: 5
+              color: Color.popups.background
+              border.color: Color.popups.border
+              border.width: 1
+              Text {
+                id: govTip
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, govHud.width - 14)
+                text: root.govHoverDetail()
+                color: Color.popups.text
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption - 1
                 wrapMode: Text.WordWrap
@@ -2148,20 +2258,14 @@ BarWidget {
           }
         }
 
-        Rectangle {
-          Layout.fillWidth: true
-          height: 1
-          color: Color.popups.border
-        }
-
         // Engine banner: the full engine was wanted but did not build. The
         // light engine keeps everything working; say so, with the reason.
         Rectangle {
           visible: root.engineState === "failed" && !root.lightChosen && !root.prefsOpen
           Layout.fillWidth: true
-          height: engineCol.implicitHeight + Style.space(16)
-          color: Qt.rgba(0.95, 0.65, 0.15, 0.12)
-          border.color: Qt.rgba(0.95, 0.65, 0.15, 0.5)
+          implicitHeight: engineCol.implicitHeight + Style.space(16)
+          color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.12)
+          border.color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.5)
           border.width: 1
           radius: Style.cornerRadius - 2
 
@@ -2185,7 +2289,7 @@ BarWidget {
               width: parent.width
               visible: root.engineError !== ""
               text: root.engineError
-              color: Qt.darker(Color.popups.text, 1.5)
+              color: root.dimText(0.6)
               font.family: root.iconFont
               font.pixelSize: Style.font.caption - 1
               wrapMode: Text.WrapAnywhere
@@ -2207,9 +2311,9 @@ BarWidget {
           id: zswapBanner
           visible: !root.zswapEnabled && !root.zramBacked
           Layout.fillWidth: true
-          height: bannerCol.implicitHeight + Style.space(16)
-          color: Qt.rgba(0.95, 0.65, 0.15, 0.12)
-          border.color: Qt.rgba(0.95, 0.65, 0.15, 0.5)
+          implicitHeight: bannerCol.implicitHeight + Style.space(16)
+          color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.12)
+          border.color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.5)
           border.width: 1
           radius: Style.cornerRadius - 2
 
@@ -2243,13 +2347,22 @@ BarWidget {
 
         // --- preferences panel (gear): everything configurable lives here --
         // Replaces the process list while open; Esc backs out to the list.
-        // fillHeight keeps the rows TOP-aligned (without a flexing item the
-        // layout centered them vertically).
-        Column {
+        // Scrollable + clipped so smaller cards never paint prefs over footer.
+        Flickable {
+          id: prefsFlick
           visible: root.prefsOpen
           Layout.fillWidth: true
           Layout.fillHeight: true
-          spacing: Style.space(8)
+          clip: true
+          contentWidth: width
+          contentHeight: prefsCol.implicitHeight
+          interactive: contentHeight > height
+          boundsBehavior: Flickable.StopAtBounds
+
+          Column {
+            id: prefsCol
+            width: prefsFlick.width - (prefsFlick.contentHeight > prefsFlick.height ? 8 : 0)
+            spacing: Style.space(8)
 
           // Engine choice: light (Python, nothing to build) or full (Rust,
           // built locally when cargo is installed).
@@ -2575,27 +2688,36 @@ BarWidget {
             Item { Layout.fillWidth: true; height: 1 }
           }
 
-          Text {
-            textFormat: Text.PlainText
-            width: parent.width
-            text: root.tr("prefsHint")
-            color: Qt.darker(Color.popups.text, 1.5)
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption - 1
-            wrapMode: Text.WrapAnywhere
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: root.tr("prefsHint")
+              color: root.dimText(0.55)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption - 1
+              wrapMode: Text.WrapAnywhere
+            }
+          }
+          Rectangle {
+            visible: prefsFlick.contentHeight > prefsFlick.height
+            anchors.right: parent.right
+            width: 3
+            radius: 1.5
+            y: prefsFlick.visibleArea.yPosition * prefsFlick.height
+            height: Math.max(24, prefsFlick.visibleArea.heightRatio * prefsFlick.height)
+            color: root.dimText(0.28)
           }
         }
 
         // Suggestions: evidence-based hints from the engine (sleepers in
-        // swap, high pressure). Only the kill action is offered here.
-        // One compact line each, so they never push the list off the card.
-        // "Memory pressure is high" is left out: the RAM bar already says it.
+        // swap). Capped to 2 compact rows with implicitHeight so they never
+        // break layout sizing.
         Repeater {
-          model: root.prefsOpen ? [] : root.suggestions.filter(function(sg) { return sg.kind !== "pressure" && sg.kind !== "governor" }).slice(0, 4)
+          model: root.prefsOpen ? [] : root.suggestions.filter(function(sg) { return sg.kind !== "pressure" && sg.kind !== "governor" }).slice(0, 2)
           Rectangle {
             required property var modelData
             Layout.fillWidth: true
-            height: sugRow.implicitHeight + Style.space(4)
+            implicitHeight: sugRow.implicitHeight + Style.space(6)
             radius: Style.cornerRadius - 2
             color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.08)
             RowLayout {
@@ -2607,7 +2729,7 @@ BarWidget {
                 textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: "💡 " + root.sugText(modelData)
-                color: Qt.darker(Color.popups.text, 1.15)
+                color: root.dimText(0.82)
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption - 1
                 elide: Text.ElideRight
@@ -2622,10 +2744,11 @@ BarWidget {
           }
         }
 
-        // Search + quick filters, then the column titles (click to sort).
+        // Search + segmented quick filters, then the column titles.
         RowLayout {
           visible: !root.prefsOpen
           Layout.fillWidth: true
+          Layout.fillHeight: false
           spacing: Style.space(6)
           TextField {
             id: searchField
@@ -2674,20 +2797,56 @@ BarWidget {
             Keys.onEscapePressed: { text = ""; card.forceActiveFocus() }
             Keys.onReturnPressed: card.forceActiveFocus()
           }
-          Repeater {
-            model: [["all", root.tr("fAll")], ["paused", root.tr("fPaused")],
-                    ["cpu", "CPU ≥ 5%"], ["ram", "RAM ≥ 500 MB"]]
-            Chip {
-              required property var modelData
-              label: modelData[1]
-              active: root.quickFilter === modelData[0]
-              onClicked: root.quickFilter = modelData[0]
+          // Segmented filter bar: reads as a view selector, not status pills.
+          Rectangle {
+            implicitWidth: segRow.implicitWidth + 4
+            implicitHeight: 26
+            radius: 6
+            color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
+            border.color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.14)
+            border.width: 1
+            Row {
+              id: segRow
+              anchors.centerIn: parent
+              spacing: 2
+              Repeater {
+                model: [["all", root.tr("fAll")], ["paused", root.tr("fPaused")],
+                        ["cpu", "CPU ≥5%"], ["ram", "RAM ≥500M"]]
+                Rectangle {
+                  required property var modelData
+                  readonly property bool on: root.quickFilter === modelData[0]
+                  implicitWidth: segLbl.implicitWidth + 12
+                  implicitHeight: 22
+                  radius: 4
+                  color: on ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.20)
+                            : segMa.containsMouse ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08)
+                                                  : "transparent"
+                  Text {
+                    id: segLbl
+                    textFormat: Text.PlainText
+                    anchors.centerIn: parent
+                    text: parent.modelData[1]
+                    color: parent.on ? Color.accent : root.dimText(0.75)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption - 1
+                    font.bold: parent.on
+                  }
+                  MouseArea {
+                    id: segMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.quickFilter = parent.modelData[0]
+                  }
+                }
+              }
             }
           }
         }
         RowLayout {
           visible: !root.prefsOpen
           Layout.fillWidth: true
+          Layout.fillHeight: false
           Layout.leftMargin: Style.space(8)
           Layout.rightMargin: Style.space(8)
           spacing: Style.space(8)
@@ -2709,9 +2868,22 @@ BarWidget {
           visible: !root.prefsOpen
           Layout.fillWidth: true
           Layout.fillHeight: true
+          Layout.minimumHeight: 110
           clip: true
-          spacing: Style.space(6)
+          spacing: Style.space(5)
           model: appsModel
+
+          // Subtle scroll indicator on the right edge when content overflows.
+          Rectangle {
+            visible: listFlick.contentHeight > listFlick.height
+            z: 5
+            anchors.right: parent.right
+            width: 3
+            radius: 1.5
+            y: listFlick.visibleArea.yPosition * listFlick.height
+            height: Math.max(24, listFlick.visibleArea.heightRatio * listFlick.height)
+            color: root.dimText(0.28)
+          }
 
           header: Text {
             textFormat: Text.PlainText
@@ -2737,15 +2909,19 @@ BarWidget {
             spacing: 0
 
                 Rectangle {
+                  id: appCard
                   width: parent.width
                   height: row.implicitHeight + Style.space(12)
+                  HoverHandler { id: appRowHover }
                   // Keyboard selection highlight (only when the keyboard owns
                   // the popup — pinned cards take no keys).
                   color: (index === root.selIdx && !root.pinned)
                          ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.18)
                          : app.frozen
                            ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.08)
-                           : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.03)
+                           : appRowHover.hovered
+                             ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.07)
+                             : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.03)
                   radius: Style.cornerRadius - 2
 
                   RowLayout {
@@ -2803,8 +2979,9 @@ BarWidget {
                           Text {
                             textFormat: Text.PlainText
                             Layout.fillWidth: true
+                            Layout.maximumWidth: Math.ceil(implicitWidth)
                             text: app.name || ""
-                            color: app.frozen ? Qt.darker(Color.popups.text, 1.6) : Color.popups.text
+                            color: app.frozen ? root.dimText(0.50) : Color.popups.text
                             font.family: Style.font.family
                             font.pixelSize: Style.font.body
                             font.bold: true
@@ -2817,20 +2994,16 @@ BarWidget {
                           }
                           Pill {
                             visible: !app.frozen && !!parent.limInfo
-                            tint: "#e0af68"
+                            tint: Color.warning
                             label: parent.limInfo ? ("≤" + root.fmtMem(parent.limInfo.high_mb || 0)) : ""
                           }
                           Pill {
                             visible: !app.frozen && !!parent.napInfo
-                            tint: "#bb9af7"
+                            tint: Color.accent
                             label: (parent.napInfo && parent.napInfo.uclamp !== null && parent.napInfo.uclamp !== undefined)
                                    ? root.tr("tagEco") : root.tr("tagNap")
                           }
-                          Pill {
-                            visible: (app.gpu_mb || 0) >= 16
-                            tint: "#7dcfff"
-                            label: "GPU " + root.fmtMem(app.gpu_mb || 0)
-                          }
+                          Item { Layout.fillWidth: true; height: 1 }
                         }
                         Text {
                           textFormat: Text.PlainText
@@ -2839,7 +3012,7 @@ BarWidget {
                                 + (app.windows > 1 ? "  ·  " + app.windows + " " + root.tr("windows") : "")
                                 + (app.procs > 1 ? "  ·  " + app.procs + " " + root.tr("procs") : "")
                                 + ((app.gpu_mb || 0) >= 16 ? "  ·  GPU " + root.fmtMem(app.gpu_mb) : "")
-                          color: Qt.darker(Color.popups.text, 1.4)
+                          color: root.dimText(0.58)
                           font.family: Style.font.family
                           font.pixelSize: Style.font.caption
                           elide: Text.ElideRight
@@ -2875,13 +3048,13 @@ BarWidget {
                       cellWidth: root.cpuColW
                       property real v: root.cpuVal(app.unit, app.pid)
                       text: root.cpuFor(app.unit, app.pid) || "—"
-                      color: app.frozen ? Qt.darker(Color.popups.text, 1.6) : root.cpuColor(v)
+                      color: app.frozen ? root.dimText(0.45) : root.cpuColor(v)
                     }
                     ValueCell {
                       cellWidth: root.ramColW
                       property int totalMb: (app.rss_mb || 0) + (app.gpu_mb || 0)
                       text: root.fmtMem(totalMb)
-                      color: app.frozen ? Qt.darker(Color.popups.text, 1.6) : root.memColor(totalMb)
+                      color: app.frozen ? root.dimText(0.45) : root.memColor(totalMb)
                       font.pixelSize: Style.font.body
                       font.bold: true
                     }
@@ -2906,7 +3079,7 @@ BarWidget {
                   Rectangle {
                     id: winRow
                     required property var modelData
-                    width: parent ? parent.width - Style.space(20) : 0
+                    width: parent ? parent.width - Style.space(32) : 0
                     x: Style.space(32)
                     height: Math.max(winText.implicitHeight, 16) + Style.space(2)
                     color: "transparent"
@@ -2915,7 +3088,7 @@ BarWidget {
                       id: winText
                       width: parent.width
                       text: "▸ " + ((winRow.modelData && winRow.modelData.title) || "")
-                      color: Qt.darker(Color.popups.text, 1.15)
+                      color: root.dimText(0.75)
                       font.family: Style.font.family
                       font.pixelSize: Style.font.caption
                       elide: Text.ElideRight
@@ -2923,17 +3096,14 @@ BarWidget {
                   }
                 }
 
-                // Expanded subprocess rows (tree view). Each row carries
-                // pause + kill so a single hung thread (classic: a browser
-                // tab/renderer eating RAM) can be stopped without touching
-                // the rest of the family.
+                // Expanded subprocess rows (tree view). Aligned with parent's
+                // right inset and RAM column.
                 Repeater {
                   model: root.subRows(app.pid)
                   Rectangle {
                     required property var modelData
                     property var proc: modelData || ({})
-                    width: parent ? parent.width - Style.space(20) : 0
-                    x: Style.space(20)
+                    width: parent ? parent.width : 0
                     height: subRow.implicitHeight + Style.space(4)
                     color: proc.state === "T"
                            ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.08)
@@ -2942,10 +3112,11 @@ BarWidget {
 
                     RowLayout {
                       id: subRow
-                      width: parent.width - Style.space(8)
+                      width: parent.width - Style.space(16)
                       anchors.centerIn: parent
                       spacing: Style.space(8)
 
+                      Item { Layout.preferredWidth: Style.space(18); height: 1 }
                       Text {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
@@ -2953,7 +3124,7 @@ BarWidget {
                         // share the parent's comm, the role is the real info
                         // ("renderer" = a tab, "gpu", "network", ...).
                         text: "└ " + (proc.role && proc.role !== "" ? proc.role : proc.comm)
-                        color: Qt.darker(Color.popups.text, 1.3)
+                        color: root.dimText(0.72)
                         font.family: root.iconFont
                         font.pixelSize: Style.font.caption
                         elide: Text.ElideRight
@@ -2962,19 +3133,17 @@ BarWidget {
                         textFormat: Text.PlainText
                         text: proc.state
                         color: proc.state === "T" ? Color.accent
-                               : (proc.state === "Z" ? "#ff3b30"
-                               : (proc.state === "R" ? "#f5c211"
-                               : Qt.darker(Color.popups.text, 1.6)))
+                               : (proc.state === "Z" ? Color.urgent
+                               : (proc.state === "R" ? Color.warning
+                               : root.dimText(0.45)))
                         font.family: root.iconFont
                         font.pixelSize: Style.font.caption
                         font.bold: proc.state === "T" || proc.state === "Z" || proc.state === "R"
                       }
-                      Text {
-                        textFormat: Text.PlainText
-                        text: proc.rss_mb + " MB"
-                        color: Qt.darker(Color.popups.text, 1.5)
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.caption
+                      ValueCell {
+                        cellWidth: root.ramColW
+                        text: root.fmtMem(proc.rss_mb || 0)
+                        color: root.dimText(0.60)
                       }
                       // Single-thread control: signals on this pid only —
                       // the scope freezer would pause the WHOLE family.
@@ -2994,17 +3163,30 @@ BarWidget {
               }
           footer: Column {
             width: listFlick.width
-            spacing: Style.space(6)
+            spacing: Style.space(5)
 
             // --- background processes (no window), grouped by comm ---
-            Text {
-              textFormat: Text.PlainText
+            Item {
               visible: root.background.length > 0
-              text: root.tr("background") + "  ·  " + root.background.length
-              color: Qt.darker(Color.popups.text, 1.4)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              font.bold: true
+              width: parent.width
+              height: visible ? bgHdr.implicitHeight + Style.space(12) : 0
+              Rectangle {
+                anchors.top: parent.top
+                anchors.topMargin: Style.space(6)
+                width: parent.width
+                height: 1
+                color: root.dimText(0.10)
+              }
+              Text {
+                id: bgHdr
+                textFormat: Text.PlainText
+                anchors.bottom: parent.bottom
+                text: root.tr("background") + "  ·  " + root.background.length
+                color: root.dimText(0.55)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
             }
 
             Repeater {
@@ -3016,11 +3198,14 @@ BarWidget {
                 property var bg: modelData
                 width: listFlick.width
                 height: bgRow.implicitHeight + Style.space(8)
+                HoverHandler { id: bgRowHover }
                 color: ((root.apps.length + index) === root.selIdx && !root.pinned)
                        ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.18)
                        : bg.frozen
                          ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.08)
-                         : "transparent"
+                         : bgRowHover.hovered
+                           ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
+                           : "transparent"
                 radius: Style.cornerRadius - 2
 
                 RowLayout {
@@ -3047,8 +3232,9 @@ BarWidget {
                       Text {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
+                        Layout.maximumWidth: Math.ceil(implicitWidth)
                         text: bg.name || ""
-                        color: bg.frozen ? Qt.darker(Color.popups.text, 1.6) : Color.popups.text
+                        color: bg.frozen ? root.dimText(0.45) : Color.popups.text
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption
                         font.bold: true
@@ -3061,15 +3247,16 @@ BarWidget {
                       }
                       Pill {
                         visible: !bg.frozen && !!parent.limInfo
-                        tint: "#e0af68"
+                        tint: Color.warning
                         label: parent.limInfo ? ("≤" + root.fmtMem(parent.limInfo.high_mb || 0)) : ""
                       }
                       Pill {
                         visible: !bg.frozen && !!parent.napInfo
-                        tint: "#bb9af7"
+                        tint: Color.accent
                         label: (parent.napInfo && parent.napInfo.uclamp !== null && parent.napInfo.uclamp !== undefined)
                                ? root.tr("tagEco") : root.tr("tagNap")
                       }
+                      Item { Layout.fillWidth: true; height: 1 }
                     }
                     Text {
                       textFormat: Text.PlainText
@@ -3078,7 +3265,7 @@ BarWidget {
                       text: (bg.procs > 1 ? bg.procs + " " + root.tr("procs") : "")
                             + (bg.procs > 1 && bg.swap_mb > 0 ? "  ·  " : "")
                             + (bg.swap_mb > 0 ? "swap " + root.fmtMem(bg.swap_mb) : "")
-                      color: Qt.darker(Color.popups.text, 1.5)
+                      color: root.dimText(0.55)
                       font.family: Style.font.family
                       font.pixelSize: Style.font.caption - 1
                       elide: Text.ElideRight
@@ -3108,12 +3295,12 @@ BarWidget {
                     cellWidth: root.cpuColW
                     property real v: root.cpuVal(bg.hkey, bg.pid)
                     text: root.cpuFor(bg.hkey, bg.pid) || "—"
-                    color: bg.frozen ? Qt.darker(Color.popups.text, 1.6) : root.cpuColor(v)
+                    color: bg.frozen ? root.dimText(0.45) : root.cpuColor(v)
                   }
                   ValueCell {
                     cellWidth: root.ramColW
                     text: root.fmtMem(bg.rss_mb || 0)
-                    color: bg.frozen ? Qt.darker(Color.popups.text, 1.6) : root.memColor(bg.rss_mb || 0)
+                    color: bg.frozen ? root.dimText(0.45) : root.memColor(bg.rss_mb || 0)
                     font.bold: true
                   }
                   // Pause (scope or signal fallback) + kill, on every row.
@@ -3134,14 +3321,27 @@ BarWidget {
             // --- system daemons (not ours): what eats resources when the
             // machine feels slow. Informational only — we cannot signal
             // foreign pids, so these rows carry no buttons. ---
-            Text {
-              textFormat: Text.PlainText
+            Item {
               visible: root.system.length > 0
-              text: root.tr("system") + "  ·  " + root.system.length
-              color: Qt.darker(Color.popups.text, 1.4)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              font.bold: true
+              width: parent.width
+              height: visible ? sysHdr.implicitHeight + Style.space(12) : 0
+              Rectangle {
+                anchors.top: parent.top
+                anchors.topMargin: Style.space(6)
+                width: parent.width
+                height: 1
+                color: root.dimText(0.10)
+              }
+              Text {
+                id: sysHdr
+                textFormat: Text.PlainText
+                anchors.bottom: parent.bottom
+                text: root.tr("system") + "  ·  " + root.system.length
+                color: root.dimText(0.55)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
             }
 
             Repeater {
@@ -3213,23 +3413,45 @@ BarWidget {
           }
         }
 
-        // --- activity section: historical CPU/RAM (collapsible) ------------
+        // --- activity section: historical CPU/RAM (collapsible, yields on tiny windows) ---
         Column {
           id: activitySection
           Layout.fillWidth: true
           spacing: Style.space(4)
-          visible: root.pref("showGraphs", true) && !root.prefsOpen
+          visible: root.pref("showGraphs", true) && !root.prefsOpen && popupWin.height >= 460
 
           RowLayout {
             width: parent.width
             spacing: Style.space(8)
             Text {
               textFormat: Text.PlainText
-              text: root.tr("activity") + "   ·   CPU " + root.cpuNow.toFixed(0)
-                    + "%   ·   RAM " + root.memNow.toFixed(0) + "%"
-              color: Qt.darker(Color.popups.text, 1.3)
+              text: root.tr("activity")
+              color: root.dimText(0.65)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: "● CPU " + root.cpuNow.toFixed(0) + "%"
+              color: Color.accent
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: "● RAM " + root.memNow.toFixed(0) + "%"
+              color: root.dimText(0.60)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            Text {
+              textFormat: Text.PlainText
+              visible: root.pref("graphDetail", false)
+              text: "· " + root.tr("cores")
+              color: root.dimText(0.45)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption - 1
             }
             Item { Layout.fillWidth: true; height: 1 }
             // Detail: include per-core CPU lines (chip = cores).
@@ -3253,23 +3475,6 @@ BarWidget {
             textColor: Color.popups.text
             accentColor: Color.accent
           }
-          Text {
-            textFormat: Text.PlainText
-            visible: root.pref("graphDetail", false)
-            text: root.tr("cores")
-            color: Qt.darker(Color.popups.text, 1.6)
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption - 1
-          }
-        }
-
-        // Collapsed activity stub (re-open).
-        Button {
-          visible: !root.pref("showGraphs", true)
-          iconText: "▴  " + root.tr("activity")
-          bordered: false
-          Layout.alignment: Qt.AlignHCenter
-          onClicked: root.setPref("showGraphs", true)
         }
 
         Row {
@@ -3290,17 +3495,28 @@ BarWidget {
           }
         }
 
-        // Keyboard shortcut legend — always pinned to the card bottom so
-        // users discover the navigation keys.
-        Text {
-          textFormat: Text.PlainText
+        // Compact bottom footer: essential shortcuts + collapsed activity stub on one row.
+        RowLayout {
           Layout.fillWidth: true
-          text: root.tr("keysHint")
-          color: Qt.darker(Color.popups.text, 1.7)
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption - 1
-          horizontalAlignment: Text.AlignHCenter
-          elide: Text.ElideRight
+          Layout.fillHeight: false
+          spacing: Style.space(8)
+          Button {
+            visible: !root.pref("showGraphs", true) && !root.prefsOpen && popupWin.height >= 460
+            iconText: "▴ " + root.tr("activity")
+            bordered: false
+            onClicked: root.setPref("showGraphs", true)
+          }
+          Text {
+            textFormat: Text.PlainText
+            Layout.fillWidth: true
+            text: root.tr("keysHint")
+            color: root.dimText(0.46)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption - 1
+            horizontalAlignment: (!root.pref("showGraphs", true) && !root.prefsOpen && popupWin.height >= 460)
+                                 ? Text.AlignRight : Text.AlignHCenter
+            elide: Text.ElideRight
+          }
         }
       }
 
