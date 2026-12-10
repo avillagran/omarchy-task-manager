@@ -670,6 +670,146 @@ BarWidget {
     }
   }
 
+  // Smooth GPU-style Monotone Cubic Hermite sparkline for process rows.
+  // Driven by one shared `root.sparkSlideT` clock (~30fps cap, 0 cost when hidden
+  // or idle/flat-zero), so all active rows glide continuously in lockstep.
+  component RowSparkline: Canvas {
+    id: rs
+    width: 54
+    height: 16
+    Layout.preferredWidth: 54
+    Layout.preferredHeight: 16
+    visible: root.pref("sparklines", false)
+    Layout.alignment: Qt.AlignVCenter
+    property var sd: []
+    property bool muted: false
+    property int paintTick: root.sparkPaintTick
+    property bool _flatZero: true
+
+    onSdChanged: {
+      var flat = !!(sd && sd.length >= 24)
+      if (flat) {
+        for (var i = 0; i < sd.length; i++) {
+          if (sd[i] > 0.005) { flat = false; break }
+        }
+      }
+      _flatZero = flat
+      if (visible) requestPaint()
+    }
+    onMutedChanged: if (visible) requestPaint()
+    onPaintTickChanged: if (visible && sd && sd.length >= 2 && !_flatZero) requestPaint()
+    onVisibleChanged: if (visible) requestPaint()
+
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.reset()
+      var w = width, h = height
+      if (w <= 6 || h <= 6) return
+      var fg = Color.popups.text
+      var y0 = 2.0, y1 = h - 2.0
+      var xr = w - 3.0
+
+      // Subtle 0% baseline
+      ctx.strokeStyle = Qt.rgba(fg.r, fg.g, fg.b, rs.muted ? 0.08 : 0.14)
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.moveTo(0, Math.round(y1) + 0.5)
+      ctx.lineTo(w, Math.round(y1) + 0.5)
+      ctx.stroke()
+
+      var arr = rs.sd
+      var n = arr ? arr.length : 0
+      if (n < 2) return
+
+      var slots = 24
+      var xstep = xr / (slots - 1)
+      var steps = root.sparkShiftSteps
+      var shift = (1.0 - root.sparkSlideT) * xstep * steps
+      var xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
+
+      var ys = new Array(n)
+      var peak = 0
+      for (var i = 0; i < n; i++) {
+        var v = Math.max(0, Math.min(1, arr[i] || 0))
+        if (v > peak) peak = v
+        ys[i] = y1 - v * (y1 - y0)
+      }
+      var col = root.sparkColor(Math.max(arr[n - 1] || 0, peak * 0.85), rs.muted)
+
+      // Fritsch-Carlson monotone cubic Hermite tangents (no overshoot)
+      var m = new Array(n)
+      var d = new Array(n - 1)
+      for (var j = 0; j < n - 1; j++) d[j] = ys[j + 1] - ys[j]
+      m[0] = d[0]
+      m[n - 1] = d[n - 2]
+      for (var k = 1; k < n - 1; k++) {
+        if (d[k - 1] * d[k] <= 0) m[k] = 0
+        else m[k] = (2 * d[k - 1] * d[k]) / (d[k - 1] + d[k])
+      }
+      for (var p = 0; p < n - 1; p++) {
+        if (Math.abs(d[p]) < 1e-6) {
+          m[p] = 0; m[p + 1] = 0
+        } else {
+          var a = m[p] / d[p], b = m[p + 1] / d[p], s = a * a + b * b
+          if (s > 9) {
+            var tau = 3 / Math.sqrt(s)
+            m[p] = tau * a * d[p]
+            m[p + 1] = tau * b * d[p]
+          }
+        }
+      }
+
+      var trace = function() {
+        ctx.moveTo(xAt(0), ys[0])
+        for (var q = 0; q < n - 1; q++) {
+          var x0 = xAt(q), x1 = xAt(q + 1), dx3 = (x1 - x0) / 3
+          ctx.bezierCurveTo(x0 + dx3, ys[q] + m[q] / 3, x1 - dx3, ys[q + 1] - m[q + 1] / 3, x1, ys[q + 1])
+        }
+      }
+
+      ctx.save()
+      ctx.beginPath()
+      ctx.rect(0, 0, xr + 0.5, h)
+      ctx.clip()
+
+      if (peak > 0.005) {
+        var grad = ctx.createLinearGradient(0, y0, 0, y1)
+        grad.addColorStop(0.0, Qt.rgba(col.r, col.g, col.b, rs.muted ? 0.18 : 0.34))
+        grad.addColorStop(1.0, Qt.rgba(col.r, col.g, col.b, 0.01))
+        ctx.beginPath()
+        trace()
+        ctx.lineTo(xAt(n - 1), y1)
+        ctx.lineTo(xAt(0), y1)
+        ctx.closePath()
+        ctx.fillStyle = grad
+        ctx.fill()
+      }
+
+      ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, peak > 0.005 ? (rs.muted ? 0.55 : 0.92) : (rs.muted ? 0.25 : 0.38))
+      ctx.lineWidth = peak > 0.005 ? 1.5 : 1.0
+      ctx.lineJoin = "round"
+      ctx.beginPath()
+      trace()
+      ctx.stroke()
+      ctx.restore()
+
+      // Live glowing tip dot pinned at x = xr on the Hermite curve
+      var tipIdx = Math.max(0, Math.min(n - 1, (n - 1) - (1.0 - root.sparkSlideT) * steps))
+      var seg = Math.min(n - 2, Math.floor(tipIdx))
+      var u = tipIdx - seg
+      var mt = 1 - u
+      var yA = ys[seg], yB = ys[seg + 1]
+      var c1 = yA + m[seg] / 3, c2 = yB - m[seg + 1] / 3
+      var ly = mt * mt * mt * yA + 3 * mt * mt * u * c1 + 3 * mt * u * u * c2 + u * u * u * yB
+      if (peak > 0.005) {
+        ctx.fillStyle = Qt.rgba(col.r, col.g, col.b, rs.muted ? 0.14 : 0.24)
+        ctx.beginPath(); ctx.arc(xr, ly, 3.2, 0, Math.PI * 2, false); ctx.fill()
+      }
+      ctx.fillStyle = Qt.rgba(col.r, col.g, col.b, peak > 0.005 ? (rs.muted ? 0.65 : 1.0) : 0.45)
+      ctx.beginPath(); ctx.arc(xr, ly, 1.5, 0, Math.PI * 2, false); ctx.fill()
+    }
+  }
+
   // --- prefs (persisted via helper) ----------------------------------------
   function pref(k, dflt) {
     return root.prefs[k] !== undefined ? root.prefs[k] : dflt
@@ -823,6 +963,41 @@ BarWidget {
     }
   }
 
+  // Shared smooth glide clock for all per-row CPU sparklines (0 cost when hidden).
+  readonly property bool sparkGlideActive: root.popupOpen && !root.prefsOpen
+      && root.activeTab === "processes" && root.smoothGraphs && root.pref("sparklines", false)
+  property real sparkSlideT: 1.0
+  property int sparkPaintTick: 0
+  property int sparkShiftSteps: 1
+  property double _sparkLastTs: 0
+  property double _sparkLastPaintMs: 0
+
+  NumberAnimation {
+    id: sparkSlideAnim
+    target: root
+    property: "sparkSlideT"
+    from: 0.0
+    to: 1.0
+    duration: 2000
+    easing.type: Easing.Linear
+  }
+  onSparkGlideActiveChanged: {
+    if (!root.sparkGlideActive) {
+      sparkSlideAnim.stop()
+      root.sparkSlideT = 1.0
+      root.sparkShiftSteps = 1
+      root.sparkPaintTick += 1
+    }
+  }
+  onSparkSlideTChanged: {
+    if (!root.sparkGlideActive) return
+    var now = Date.now()
+    if (root.sparkSlideT <= 0.001 || root.sparkSlideT >= 0.999 || (now - root._sparkLastPaintMs) >= 33) {
+      root._sparkLastPaintMs = now
+      root.sparkPaintTick += 1
+    }
+  }
+
   Process {
     id: histProc
     command: root.capped(root.capJson, 10, [root.binPath, "history"])
@@ -831,7 +1006,24 @@ BarWidget {
       waitForEnd: true
       onStreamFinished: {
         try {
-          root.hist = JSON.parse(root.clip(text, root.capJson) || "{}")
+          var nextHist = JSON.parse(root.clip(text, root.capJson) || "{}")
+          var ts = nextHist && nextHist.ts ? nextHist.ts : null
+          var delta = 0
+          if (ts && ts.length > 0) {
+            var prevTs = root._sparkLastTs
+            var newest = ts[ts.length - 1]
+            if (prevTs > 0 && newest > prevTs) {
+              for (var i = ts.length - 1; i >= 0 && ts[i] > prevTs; i--) delta++
+            }
+            root._sparkLastTs = newest
+          }
+          root.hist = nextHist
+          if (root.sparkGlideActive && delta > 0) {
+            root.sparkShiftSteps = Math.min(3, delta)
+            root.sparkSlideT = 0.0
+            root._sparkLastPaintMs = 0
+            sparkSlideAnim.restart()
+          }
         } catch (e) {}
       }
     }
@@ -3310,7 +3502,7 @@ BarWidget {
           spacing: Style.space(8)
           Item { Layout.preferredWidth: 14 + 20 + Style.space(8); height: 1 }
           ColHead { key: "name"; alignEnd: false; Layout.fillWidth: true }
-          Item { visible: root.pref("sparklines", false); Layout.preferredWidth: 50; height: 1 }
+          Item { visible: root.pref("sparklines", false); Layout.preferredWidth: 54; height: 1 }
           ColHead { key: "cpu"; cellWidth: root.cpuColW }
           ColHead { key: "ram"; cellWidth: root.ramColW }
           Item { Layout.preferredWidth: 44 + Style.space(8); height: 1 }
@@ -3478,28 +3670,11 @@ BarWidget {
                       }
                     }
 
-                    // Per-row sparkline (RSS history from the watchdog).
-                    // Canvas: one atomic repaint per update — a Repeater of
-                    // per-bar delegates flickers as they are recreated.
-                    Canvas {
+                    // Per-row smooth CPU sparkline (shared 2s glide clock).
+                    RowSparkline {
                       id: sparkCanvas
-                      width: 50
-                      height: 14
-                      visible: root.pref("sparklines", false)
-                      Layout.alignment: Qt.AlignVCenter
-                      property var sd: root.sparkFor(app.unit, app.pid, 24)
-                      onSdChanged: requestPaint()
-                      onPaint: {
-                        var ctx = getContext("2d")
-                        ctx.reset()
-                        if (!sd || sd.length === 0) return
-                        var bw = width / sd.length
-                        for (var i = 0; i < sd.length; i++) {
-                          ctx.fillStyle = root.sparkColor(sd[i], app.frozen)
-                          var bh = Math.max(1, sd[i] * height)
-                          ctx.fillRect(i * bw, height - bh, Math.max(1, bw - 1), bh)
-                        }
-                      }
+                      sd: root.sparkFor(app.unit, app.pid, 24 + root.sparkShiftSteps)
+                      muted: app.frozen
                     }
 
                     ValueCell {
@@ -3729,25 +3904,10 @@ BarWidget {
                       elide: Text.ElideRight
                     }
                   }
-                  // Same sparkline as the windowed rows.
-                  Canvas {
-                    width: 50
-                    height: 14
-                    visible: root.pref("sparklines", false)
-                    Layout.alignment: Qt.AlignVCenter
-                    property var sd: root.sparkFor(bg.hkey, bg.pid, 24)
-                    onSdChanged: requestPaint()
-                    onPaint: {
-                      var ctx = getContext("2d")
-                      ctx.reset()
-                      if (!sd || sd.length === 0) return
-                      var bw = width / sd.length
-                      for (var i = 0; i < sd.length; i++) {
-                        ctx.fillStyle = root.sparkColor(sd[i], bg.frozen)
-                        var bh = Math.max(1, sd[i] * height)
-                        ctx.fillRect(i * bw, height - bh, Math.max(1, bw - 1), bh)
-                      }
-                    }
+                  // Same smooth sparkline as the windowed rows.
+                  RowSparkline {
+                    sd: root.sparkFor(bg.hkey, bg.pid, 24 + root.sparkShiftSteps)
+                    muted: bg.frozen
                   }
                   ValueCell {
                     cellWidth: root.cpuColW
@@ -3833,25 +3993,10 @@ BarWidget {
                     font.pixelSize: Style.font.caption
                     elide: Text.ElideRight
                   }
-                  // Muted sparkline + CPU%: informational, like the row.
-                  Canvas {
-                    width: 50
-                    height: 14
-                    visible: root.pref("sparklines", false)
-                    Layout.alignment: Qt.AlignVCenter
-                    property var sd: root.sparkFor(sys.hkey, sys.pid, 24)
-                    onSdChanged: requestPaint()
-                    onPaint: {
-                      var ctx = getContext("2d")
-                      ctx.reset()
-                      if (!sd || sd.length === 0) return
-                      var bw = width / sd.length
-                      for (var i = 0; i < sd.length; i++) {
-                        ctx.fillStyle = root.sparkColor(sd[i], true)
-                        var bh = Math.max(1, sd[i] * height)
-                        ctx.fillRect(i * bw, height - bh, Math.max(1, bw - 1), bh)
-                      }
-                    }
+                  // Muted smooth sparkline + CPU%: informational, like the row.
+                  RowSparkline {
+                    sd: root.sparkFor(sys.hkey, sys.pid, 24 + root.sparkShiftSteps)
+                    muted: true
                   }
                   ValueCell {
                     cellWidth: root.cpuColW
