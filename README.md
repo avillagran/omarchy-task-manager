@@ -86,25 +86,16 @@ they come back like nothing happened.
 
 ## Install
 
-One rootless command installs the plugin, places it on the bar, and applies
-the user-space Omarchy cgroup patch so App Nap CPU QoS and proactive memory
-management work out of the box (no root required):
-
 ```sh
-omarchy plugin add https://github.com/avillagran/omarchy-task-manager --enable --yes && omarchy bar put io.github.avillagran.omarchy-task-manager --section right && mkdir -p ~/.config/systemd/user/app-.scope.d && printf '[Scope]\nCPUWeight=100\n' > ~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf && systemctl --user daemon-reload
+omarchy plugin add https://github.com/avillagran/omarchy-task-manager --enable --yes && omarchy bar put io.github.avillagran.omarchy-task-manager --section right
 ```
 
-What this one-liner does:
-
-1. **Installs & enables Task Manager** (`main`) and puts it in the right
-   section of the Omarchy bar (movable anytime from shell bar settings).
-2. **Enables persistent `+cpu` cgroup delegation in `app-graphical.slice`**
-   via a rootless user drop-in (`~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf`,
-   matching upstream [`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607))
-   so App Nap CPU weights apply to every newly launched graphical app across
-   reboots and reloads. *(Omarchy 4.6 already ships zram, `vm.swappiness=1`,
-   `session.slice` protection, and MGLRU on x86_64; Apple Silicon MGLRU
-   support is tracked in [`omacom/omarchy-pkgs#5281`](https://github.com/omacom/omarchy-pkgs/pull/5281).)*
+You can move or adjust the widget later from Omarchy shell bar settings.
+Everything runs rootless out of the box — the memory governor scales to your
+machine's RAM and CPU topology (including 8 GB / ≤ 2 P-core fanless chips) and
+enables `+cpu` weights in `app-graphical.slice` at runtime. *(Upstream Omarchy
+defaults are tracked in [`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607)
+and [`omacom/omarchy-pkgs#5281`](https://github.com/omacom/omarchy-pkgs/pull/5281).)*
 
 The plugin ships **source only**, no prebuilt binary, and two engines that
 speak the same commands and JSON:
@@ -129,7 +120,7 @@ light engine and the gear panel says why. Nothing is downloaded.
 ## Remove
 
 ```sh
-omarchy plugin remove io.github.avillagran.omarchy-task-manager --yes && rm -f ~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf && systemctl --user daemon-reload
+omarchy plugin remove io.github.avillagran.omarchy-task-manager --yes
 ```
 
 Removing or disabling the plugin stops the engine with the shell's widget:
