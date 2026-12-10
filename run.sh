@@ -16,10 +16,23 @@ if ! command -v omarchy >/dev/null 2>&1; then
   exit 1
 fi
 
-if [ -d "${PLUGIN_PATH}/.git" ]; then
+if [ -L "${PLUGIN_PATH}" ]; then
+  # Developer symlink checkout: fast-forward if clean without breaking the link.
+  if [ -d "${PLUGIN_PATH}/.git" ]; then
+    if git -C "${PLUGIN_PATH}" diff --quiet && git -C "${PLUGIN_PATH}" diff --cached --quiet; then
+      git -C "${PLUGIN_PATH}" pull --ff-only || true
+    else
+      printf 'Note: %s is a symlink with local edits; skipping git pull.\n' "${PLUGIN_PATH}" >&2
+    fi
+  fi
+  omarchy plugin enable "${ID}" >/dev/null 2>&1 || true
+  if command -v omarchy-shell >/dev/null 2>&1; then
+    omarchy-shell shell reloadPlugins >/dev/null 2>&1 || true
+  fi
+elif [ -d "${PLUGIN_PATH}/.git" ]; then
   omarchy plugin update "${ID}" --yes
   omarchy plugin enable "${ID}" >/dev/null 2>&1 || true
-elif [ -e "${PLUGIN_PATH}" ] || [ -L "${PLUGIN_PATH}" ]; then
+elif [ -e "${PLUGIN_PATH}" ]; then
   omarchy plugin remove "${ID}" --yes
   omarchy plugin add "${REPO}" --enable --yes
 else
