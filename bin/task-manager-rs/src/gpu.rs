@@ -271,44 +271,80 @@ fn parse_pp_dpm_sclk(text: &str) -> (Option<u64>, Option<u64>) {
 }
 
 fn run_bounded(bin: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
     if !Path::new(bin).is_file() {
         return None;
     }
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let stdout = child.stdout.take()?;
-    // Wait with short polling so we never hang if the NVIDIA driver stalls.
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+        .stderr(Stdio::null());
+    // Put child in its own process group so timeout/cap cleanup kills descendants too.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc_setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id() as i32;
+    let mut stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
+    unsafe {
+        let flags = libc_fcntl(fd, 3 /* F_GETFL */, 0);
+        if flags >= 0 {
+            let _ = libc_fcntl(fd, 4 /* F_SETFL */, flags | 0o4000 /* O_NONBLOCK */);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut eof = false;
+    loop {
+        if Instant::now() >= deadline {
+            unsafe { libc_kill(-pid, 9); }
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if !eof && buf.len() < MAX_CMD_OUT {
+            let want = tmp.len().min(MAX_CMD_OUT - buf.len());
+            match stdout.read(&mut tmp[..want]) {
+                Ok(0) => eof = true,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => eof = true,
             }
         }
-    };
-    if !status.success() {
-        return None;
+        if buf.len() >= MAX_CMD_OUT {
+            unsafe { libc_kill(-pid, 9); }
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        if eof {
+            if let Ok(Some(st)) = child.try_wait() {
+                return if st.success() { String::from_utf8(buf).ok() } else { None };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    use std::io::Read;
-    let mut buf = Vec::new();
-    let _ = stdout.take(MAX_CMD_OUT as u64).read_to_end(&mut buf);
     String::from_utf8(buf).ok()
+}
+
+extern "C" {
+    #[link_name = "setpgid"]
+    fn libc_setpgid(pid: i32, pgid: i32) -> i32;
+    #[link_name = "fcntl"]
+    fn libc_fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
 fn parse_opt_f64(s: &str) -> Option<f64> {

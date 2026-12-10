@@ -250,13 +250,36 @@ Item {
     id: probeProc
     running: false
     command: tab.capped(65536, 4, [
-      "python3", "-c",
-      "import json, subprocess\n" +
-      "def run(args):\n" +
+      "/usr/bin/python3", "-I", "-B", "-c",
+      "import json, os, select, signal, subprocess, time\n" +
+      "def run(args, cap=262144, secs=2.0):\n" +
       "  try:\n" +
-      "    return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', 'replace')\n" +
-      "  except Exception:\n" +
+      "    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)\n" +
+      "  except OSError:\n" +
       "    return ''\n" +
+      "  fd = p.stdout.fileno(); os.set_blocking(fd, False); buf = bytearray(); end = time.monotonic() + secs\n" +
+      "  try:\n" +
+      "    while len(buf) < cap:\n" +
+      "      rem = end - time.monotonic()\n" +
+      "      if rem <= 0: break\n" +
+      "      r, _, _ = select.select([fd], [], [], min(0.05, rem))\n" +
+      "      if not r:\n" +
+      "        if p.poll() is not None: break\n" +
+      "        continue\n" +
+      "      chunk = os.read(fd, min(16384, cap - len(buf)))\n" +
+      "      if not chunk: break\n" +
+      "      buf.extend(chunk)\n" +
+      "  except OSError:\n" +
+      "    pass\n" +
+      "  finally:\n" +
+      "    try: p.stdout.close()\n" +
+      "    except OSError: pass\n" +
+      "    if p.poll() is None:\n" +
+      "      try: os.killpg(p.pid, signal.SIGKILL)\n" +
+      "      except OSError: pass\n" +
+      "    try: p.wait(timeout=0.5)\n" +
+      "    except Exception: pass\n" +
+      "  return buf.decode('utf-8', 'replace') if p.returncode == 0 else ''\n" +
       "out = {'monitor': None, 'opts': {}, 'plugins': [], 'layers': []}\n" +
       "try:\n" +
       "  mons = json.loads(run(['hyprctl', 'monitors', '-j']) or '[]')\n" +

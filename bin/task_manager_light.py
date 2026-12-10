@@ -6355,24 +6355,54 @@ def parse_nvidia_pmon(text):
     return out
 
 
-def _run_cmd_capture(argv, secs=2.0):
-    if not os.path.isfile(argv[0]):
+def _run_cmd_capture(argv, secs=2.0, cap=262144):
+    if not argv or not os.path.isfile(argv[0]):
         return None
-    import subprocess
+    import select, subprocess
     try:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, close_fds=True)
+                             stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
     except OSError:
         return None
+    fd = p.stdout.fileno()
+    os.set_blocking(fd, False)
+    buf = bytearray()
+    deadline = time.monotonic() + secs
+    timed_out = False
     try:
-        out, _ = p.communicate(timeout=secs)
-        if p.returncode != 0:
-            return None
-        return out[:262144].decode("utf-8", "replace")
-    except subprocess.TimeoutExpired:
-        p.kill()
-        p.wait()
+        while len(buf) < cap:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            r, _, _ = select.select([fd], [], [], min(0.05, rem))
+            if not r:
+                if p.poll() is not None:
+                    break
+                continue
+            chunk = os.read(fd, min(16384, cap - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            p.stdout.close()
+        except OSError:
+            pass
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            p.wait(timeout=0.5)
+        except Exception:
+            pass
+    if timed_out or p.returncode != 0:
         return None
+    return buf.decode("utf-8", "replace")
 
 
 def _collect_nvidia():
