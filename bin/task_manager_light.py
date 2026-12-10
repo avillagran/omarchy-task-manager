@@ -4658,6 +4658,7 @@ class Governor:
         self.fc_guard = False       # calm refault guard
         self.qos_idle_ticks = 0     # consecutive ticks without any QoS target
         self.ctrl_failed = set()    # slices whose cpu controller could not be switched on
+        self.session_tid_failed = set()  # session tids where sched_setattr failed (EPERM/EINVAL)
         self.status_level = None
         self.status_rate = None
 
@@ -4729,6 +4730,7 @@ class Governor:
             self.level = "calm"
             self.cpu_busy = False
             self.fc_guard = False
+            self.session_tid_failed.clear()
             if self.saved or self.saved_cpu or self.saved_uclamp or self.saved_uclamp_min or self.saved_session_tids or self.saved_ctrl:
                 self.persist()
                 governor_release()
@@ -4947,6 +4949,7 @@ class Governor:
 
     def _apply_session_task_uclamp(self, target):
         if target is None:
+            self.session_tid_failed.clear()
             if self.saved_session_tids:
                 _, rem = _release_session_task_uclamp(self.saved_session_tids)
                 self.saved_session_tids = rem
@@ -4954,6 +4957,7 @@ class Governor:
             return
         threads = _session_slice_threads()
         live_keys = {"%d:%d:%d" % (p, t, s) for p, t, s in threads}
+        self.session_tid_failed.intersection_update(live_keys)
         stale_changed = False
         for k in list(self.saved_session_tids.keys()):
             if k in live_keys:
@@ -4965,6 +4969,8 @@ class Governor:
         pending = []
         for pid, tid, start in threads:
             key = "%d:%d:%d" % (pid, tid, start)
+            if key in self.session_tid_failed:
+                continue
             cur = _get_task_uclamp_min(tid)
             if cur is None:
                 continue
@@ -5000,6 +5006,7 @@ class Governor:
         for key, tid, _, rollback in pending:
             if not _set_task_uclamp_min(tid, target):
                 any_failed = True
+                self.session_tid_failed.add(key)
                 if rollback is not None:
                     self.saved_session_tids[key] = rollback
                 else:

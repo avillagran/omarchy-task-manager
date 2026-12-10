@@ -1604,6 +1604,9 @@ pub struct Governor {
     qos_idle_ticks: u32,
     /// Slices whose cpu controller could not be switched on (not retried).
     ctrl_failed: BTreeSet<String>,
+    /// Session thread identities (`"pid:tid:start"`) where `sched_setattr` failed
+    /// (e.g. `EPERM` on setuid helpers or `EINVAL` when `want > uclamp_max`).
+    session_tid_failed: BTreeSet<String>,
 }
 
 impl Governor {
@@ -1635,6 +1638,7 @@ impl Governor {
             fc_guard: false,
             qos_idle_ticks: 0,
             ctrl_failed: BTreeSet::new(),
+            session_tid_failed: BTreeSet::new(),
         }
     }
 
@@ -1669,6 +1673,7 @@ impl Governor {
             self.level = Level::Calm;
             self.cpu_busy = false;
             self.fc_guard = false;
+            self.session_tid_failed.clear();
             if !self.saved.is_empty()
                 || !self.saved_cpu.is_empty()
                 || !self.saved_uclamp.is_empty()
@@ -2229,6 +2234,7 @@ impl Governor {
     fn apply_session_task_uclamp(&mut self, target: Option<u32>) {
         match target {
             None => {
+                self.session_tid_failed.clear();
                 if !self.saved_session_tids.is_empty() {
                     let (_, rem) = release_session_task_uclamp(&self.saved_session_tids);
                     self.saved_session_tids = rem;
@@ -2242,6 +2248,7 @@ impl Governor {
                 for (pid, tid, start) in &threads {
                     live_keys.insert(format!("{pid}:{tid}:{start}"));
                 }
+                self.session_tid_failed.retain(|k| live_keys.contains(k));
                 let before_len = self.saved_session_tids.len();
                 self.saved_session_tids.retain(|k, _| {
                     if live_keys.contains(k) {
@@ -2256,6 +2263,9 @@ impl Governor {
                 let mut pending: Vec<(String, u32, u32, Option<(u32, u32)>)> = Vec::new();
                 for (pid, tid, start) in threads {
                     let key = format!("{pid}:{tid}:{start}");
+                    if self.session_tid_failed.contains(&key) {
+                        continue;
+                    }
                     let Some(cur) = crate::sys::get_task_uclamp_min(tid) else {
                         continue;
                     };
@@ -2301,6 +2311,7 @@ impl Governor {
                 for (key, tid, _, prev) in pending {
                     if !crate::sys::set_task_uclamp_min(tid, want) {
                         any_failed = true;
+                        self.session_tid_failed.insert(key.clone());
                         if let Some(p) = prev {
                             self.saved_session_tids.insert(key, p);
                         } else {

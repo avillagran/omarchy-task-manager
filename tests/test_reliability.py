@@ -2238,27 +2238,41 @@ class GovernorQos(unittest.TestCase):
         })
         self.assertEqual(loaded, rem)
 
-        # End-to-end apply + release via Governor: pre-existing thread 202 (573) is never claimed or reset.
+        # End-to-end apply + release via Governor: pre-existing thread 202 (573) is never claimed or reset,
+        # and failing threads (203: e.g. pipewire uclamp_max=128 or fusermount3 EPERM) are cached and never retried.
         g = self.gov
-        live_uc = {201: 0, 202: 573}
-        live_st = {(200, 201): 1111, (200, 202): 2222}
+        live_uc = {201: 0, 202: 573, 203: 0}
+        live_st = {(200, 201): 1111, (200, 202): 2222, (200, 203): 3333}
+        attempts = []
 
         def apply_set(tid, val):
+            attempts.append((tid, val))
+            if tid == 203:
+                return False
             live_uc[tid] = val
             return True
 
-        with patch.object(tm, "_session_slice_threads", return_value=[(200, 201, 1111), (200, 202, 2222)]), \
+        with patch.object(tm, "_session_slice_threads",
+                          return_value=[(200, 201, 1111), (200, 202, 2222), (200, 203, 3333)]), \
                 patch.object(tm, "_thread_start_time", side_effect=lambda p, t: live_st.get((p, t))), \
                 patch.object(tm, "_get_task_uclamp_min", side_effect=lambda t: live_uc.get(t)), \
                 patch.object(tm, "_set_task_uclamp_min", side_effect=apply_set):
             g._apply_session_task_uclamp(573)
-            self.assertEqual(live_uc, {201: 573, 202: 573})
+            self.assertEqual(live_uc, {201: 573, 202: 573, 203: 0})
             self.assertEqual(g.saved_session_tids, {"200:201:1111": (0, 573)})
+            self.assertEqual(g.session_tid_failed, {"200:203:3333"})
             self.assertEqual(tm.gov_state().get("saved_session_uclamp_tids"),
                              {"200:201:1111": {"orig": 0, "wrote": 573}})
+            # Second tick must do zero writes / zero retries on thread 203.
+            attempts.clear()
+            with patch.object(g, "persist") as mock_persist:
+                g._apply_session_task_uclamp(573)
+                self.assertEqual(attempts, [])
+                mock_persist.assert_not_called()
             g._apply_session_task_uclamp(None)
-            self.assertEqual(live_uc, {201: 0, 202: 573})
+            self.assertEqual(live_uc, {201: 0, 202: 573, 203: 0})
             self.assertEqual(g.saved_session_tids, {})
+            self.assertEqual(g.session_tid_failed, set())
 
 
 if __name__ == "__main__":
