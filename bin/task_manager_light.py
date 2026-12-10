@@ -3969,7 +3969,37 @@ def _set_task_uclamp_min(tid, util_min):
     return rc == 0
 
 
-def _session_slice_tids():
+def _parse_stat_starttime(stat):
+    rp = stat.rfind(")")
+    if rp < 0:
+        return None
+    parts = stat[rp + 1:].split()
+    if len(parts) <= 19:
+        return None
+    try:
+        return int(parts[19])
+    except ValueError:
+        return None
+
+
+def _thread_start_time(pid, tid):
+    s = read_trim("/proc/%d/task/%d/stat" % (pid, tid))
+    return _parse_stat_starttime(s) if s else None
+
+
+def _parse_tid_key(k):
+    if not isinstance(k, str):
+        return None
+    parts = k.split(":")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return None
+    pid, tid, start = int(parts[0]), int(parts[1]), int(parts[2])
+    if pid <= 0 or tid <= 0:
+        return None
+    return pid, tid, start
+
+
+def _session_slice_threads():
     root = CGROOT + user_root() + "/session.slice"
     stack = [(root, 0)]
     pids, visited = [], 0
@@ -3991,32 +4021,69 @@ def _session_slice_tids():
                         stack.append((ent.path, depth + 1))
             except OSError:
                 pass
-    tids = []
+    threads = []
     for pid in pids:
-        if len(tids) >= 2048:
+        if len(threads) >= 2048:
             break
         try:
             for ent in os.scandir("/proc/%d/task" % pid):
-                if len(tids) >= 2048:
+                if len(threads) >= 2048:
                     break
                 if ent.name.isdigit():
-                    tids.append(int(ent.name))
+                    tid = int(ent.name)
+                    st = _thread_start_time(pid, tid)
+                    if st is not None:
+                        threads.append((pid, tid, st))
         except OSError:
             pass
-    return tids
+    return threads
 
 
-def _load_saved_session_uclamp(v):
-    u = v.get("saved_session_uclamp")
-    return u if isinstance(u, int) and not isinstance(u, bool) and 0 < u <= 1024 else None
+def _load_saved_session_tids(v):
+    out = {}
+    obj = v.get("saved_session_uclamp_tids")
+    if not isinstance(obj, dict):
+        return out
+    for k, entry in list(obj.items())[:2048]:
+        if _parse_tid_key(k) is None or not isinstance(entry, dict):
+            continue
+        w = entry.get("wrote")
+        if not isinstance(w, int) or isinstance(w, bool) or not (0 < w <= 1024):
+            continue
+        o = entry.get("orig", 0)
+        if not isinstance(o, int) or isinstance(o, bool) or not (0 <= o <= 1024):
+            o = 0
+        out[k] = (o, w)
+    return out
 
 
-def _release_session_task_uclamp(wrote):
+def _release_session_tids_with(saved, start_of, get_fn, set_fn):
+    """Restore ONLY the exact `(pid, tid, starttime)` thread identities recorded
+    in `saved` whose current clamp still matches what we wrote. Pre-existing
+    threads with matching clamps we never wrote, and recycled TIDs, are never
+    touched. Entries whose restoration fails are returned in `rem` for retry."""
     n = 0
-    for tid in _session_slice_tids():
-        if _get_task_uclamp_min(tid) == wrote and _set_task_uclamp_min(tid, 0):
+    rem = {}
+    for k, (orig, wrote) in saved.items():
+        parsed = _parse_tid_key(k)
+        if parsed is None:
+            continue
+        pid, tid, start = parsed
+        if start_of(pid, tid) != start:
+            continue  # thread exited or TID was recycled
+        if get_fn(tid) != wrote:
+            continue  # changed externally since we wrote it
+        if set_fn(tid, orig):
             n += 1
-    return n
+        else:
+            rem[k] = (orig, wrote)
+    return n, rem
+
+
+def _release_session_task_uclamp(saved):
+    return _release_session_tids_with(
+        saved, _thread_start_time, _get_task_uclamp_min, _set_task_uclamp_min
+    )
 
 
 def session_uclamp_target(mode, topo):
@@ -4500,9 +4567,11 @@ def governor_release():
             n += 1
         else:
             rem_uclamp_min[rel] = {"orig": orig, "wrote": wrote}
-    saved_sess_uc = _load_saved_session_uclamp(v)
-    if saved_sess_uc is not None:
-        n += _release_session_task_uclamp(saved_sess_uc)
+    saved_sess_tids = _load_saved_session_tids(v)
+    rem_sess_tids = {}
+    if saved_sess_tids:
+        dn, rem_sess_tids = _release_session_task_uclamp(saved_sess_tids)
+        n += dn
     # memory.low written by an earlier version (the focused-app protection,
     # since removed): still restored so an upgrade leaves nothing behind.
     for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved_low", "0").items():
@@ -4521,7 +4590,9 @@ def governor_release():
         else:
             rem_ctrl.append(rel)
     out = {"level": "calm", "enabled": True, "saved": rem_saved, "saved_cpu": rem_cpu,
-           "saved_uclamp": rem_uclamp, "saved_uclamp_min": rem_uclamp_min, "saved_ctrl": rem_ctrl,
+           "saved_uclamp": rem_uclamp, "saved_uclamp_min": rem_uclamp_min,
+           "saved_session_uclamp_tids": {k: {"orig": o, "wrote": w} for k, (o, w) in rem_sess_tids.items()},
+           "saved_ctrl": rem_ctrl,
            "limited": [], "napped": [],
            "filecache_guard": False, "refault_mb_s": 0.0, "cpu_busy": False,
            "reclaimed_mb": 0}
@@ -4573,7 +4644,7 @@ class Governor:
         self.saved_cpu = _gov_load_saved_u64(rem, "saved_cpu", "100")
         self.saved_uclamp = _gov_load_saved_str(rem, "saved_uclamp")
         self.saved_uclamp_min = _gov_load_saved_str(rem, "saved_uclamp_min", "0.00")
-        self.saved_session_uclamp = _load_saved_session_uclamp(rem)
+        self.saved_session_tids = _load_saved_session_tids(rem)
         self.saved_ctrl = _gov_load_saved_ctrl(rem)  # slices whose cpu controller we switched on
         self.last_focus = {}        # leaf -> time it (or its app) last held the focus
         self.focus_comm = {}        # comm -> time it last held the focus
@@ -4596,7 +4667,7 @@ class Governor:
             "saved_cpu": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_cpu.items()},
             "saved_uclamp": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_uclamp.items()},
             "saved_uclamp_min": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_uclamp_min.items()},
-            "saved_session_uclamp": self.saved_session_uclamp,
+            "saved_session_uclamp_tids": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_session_tids.items()},
             "saved_ctrl": sorted(self.saved_ctrl),
         }
 
@@ -4658,7 +4729,7 @@ class Governor:
             self.level = "calm"
             self.cpu_busy = False
             self.fc_guard = False
-            if self.saved or self.saved_cpu or self.saved_uclamp or self.saved_uclamp_min or self.saved_session_uclamp is not None or self.saved_ctrl:
+            if self.saved or self.saved_cpu or self.saved_uclamp or self.saved_uclamp_min or self.saved_session_tids or self.saved_ctrl:
                 self.persist()
                 governor_release()
                 rem = gov_state()
@@ -4666,9 +4737,9 @@ class Governor:
                 self.saved_cpu = _gov_load_saved_u64(rem, "saved_cpu", "100")
                 self.saved_uclamp = _gov_load_saved_str(rem, "saved_uclamp")
                 self.saved_uclamp_min = _gov_load_saved_str(rem, "saved_uclamp_min", "0.00")
-                self.saved_session_uclamp = _load_saved_session_uclamp(rem)
+                self.saved_session_tids = _load_saved_session_tids(rem)
                 self.saved_ctrl = _gov_load_saved_ctrl(rem)
-                if not (self.saved or self.saved_cpu or self.saved_uclamp or self.saved_uclamp_min or self.saved_session_uclamp is not None or self.saved_ctrl):
+                if not (self.saved or self.saved_cpu or self.saved_uclamp or self.saved_uclamp_min or self.saved_session_tids or self.saved_ctrl):
                     sys.stderr.write("governor: disabled by pref, limits released\n")
             self.write_status([], [], False)
             return
@@ -4876,25 +4947,65 @@ class Governor:
 
     def _apply_session_task_uclamp(self, target):
         if target is None:
-            if self.saved_session_uclamp is not None:
-                wrote = self.saved_session_uclamp
-                self.saved_session_uclamp = None
-                _release_session_task_uclamp(wrote)
+            if self.saved_session_tids:
+                _, rem = _release_session_task_uclamp(self.saved_session_tids)
+                self.saved_session_tids = rem
                 self.persist()
             return
-        prev = self.saved_session_uclamp
-        if prev != target:
-            self.saved_session_uclamp = target
-            if not self.persist():
-                self.saved_session_uclamp = prev
-                return
-        for tid in _session_slice_tids():
+        threads = _session_slice_threads()
+        live_keys = {"%d:%d:%d" % (p, t, s) for p, t, s in threads}
+        stale_changed = False
+        for k in list(self.saved_session_tids.keys()):
+            if k in live_keys:
+                continue
+            parsed = _parse_tid_key(k)
+            if parsed is None or _thread_start_time(parsed[0], parsed[1]) != parsed[2]:
+                self.saved_session_tids.pop(k, None)
+                stale_changed = True
+        pending = []
+        for pid, tid, start in threads:
+            key = "%d:%d:%d" % (pid, tid, start)
             cur = _get_task_uclamp_min(tid)
-            if cur is None or cur == target:
+            if cur is None:
                 continue
-            if cur != 0 and prev != cur:
+            prev = self.saved_session_tids.get(key)
+            ours = prev is not None and cur == prev[1]
+            if not ours and prev is not None:
+                # Modified externally since we wrote it: drop ownership and leave alone.
+                self.saved_session_tids.pop(key, None)
+                stale_changed = True
+            if ours and cur == target:
                 continue
-            _set_task_uclamp_min(tid, target)
+            # Respect any pre-existing non-zero scheduler clamp we did not write.
+            if not ours and cur != 0:
+                continue
+            rollback = prev if ours else None
+            orig = rollback[0] if rollback is not None else cur
+            pending.append((key, tid, orig, rollback))
+        if not pending:
+            if stale_changed:
+                self.persist()
+            return
+        # Record ownership BEFORE applying sched_setattr; refuse writes if persist fails.
+        for key, _, orig, _ in pending:
+            self.saved_session_tids[key] = (orig, target)
+        if not self.persist():
+            for key, _, _, rollback in pending:
+                if rollback is not None:
+                    self.saved_session_tids[key] = rollback
+                else:
+                    self.saved_session_tids.pop(key, None)
+            return
+        any_failed = False
+        for key, tid, _, rollback in pending:
+            if not _set_task_uclamp_min(tid, target):
+                any_failed = True
+                if rollback is not None:
+                    self.saved_session_tids[key] = rollback
+                else:
+                    self.saved_session_tids.pop(key, None)
+        if any_failed:
+            self.persist()
 
     def full_tick(self, lvl, now, p=None, mode="auto", free_swp=None, proactive_swp=None,
                   reclaim_on=True, app_nap_on=True):

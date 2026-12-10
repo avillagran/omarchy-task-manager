@@ -757,8 +757,31 @@ pub fn session_uclamp_target(mode: &str, topo: Option<(u32, usize)>) -> Option<u
     }
 }
 
-/// Collect thread IDs belonging to `session.slice` (compositor, shell, portal).
-fn session_slice_tids() -> Vec<u32> {
+/// Owned per-thread session `uclamp_min` overrides: `"pid:tid:start"` -> `(orig, wrote)`.
+type OwnedTids = BTreeMap<String, (u32, u32)>;
+
+fn parse_stat_starttime(stat: &str) -> Option<u64> {
+    let after = stat.rsplit_once(')')?.1;
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+fn thread_start_time(pid: u32, tid: u32) -> Option<u64> {
+    read_trim(&format!("/proc/{pid}/task/{tid}/stat")).and_then(|s| parse_stat_starttime(&s))
+}
+
+fn parse_tid_key(k: &str) -> Option<(u32, u32, u64)> {
+    let mut it = k.split(':');
+    let pid = it.next()?.parse::<u32>().ok()?;
+    let tid = it.next()?.parse::<u32>().ok()?;
+    let start = it.next()?.parse::<u64>().ok()?;
+    if it.next().is_some() || pid == 0 || tid == 0 {
+        return None;
+    }
+    Some((pid, tid, start))
+}
+
+/// Collect `(pid, tid, starttime)` thread identities belonging to `session.slice`.
+fn session_slice_threads() -> Vec<(u32, u32, u64)> {
     let root = format!("{CGROOT}{}/session.slice", user_root());
     let mut stack = vec![(std::path::PathBuf::from(root), 0usize)];
     let mut pids = Vec::new();
@@ -799,7 +822,9 @@ fn session_slice_tids() -> Vec<u32> {
                     break;
                 }
                 if let Some(tid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) {
-                    tids.push(tid);
+                    if let Some(st) = thread_start_time(pid, tid) {
+                        tids.push((pid, tid, st));
+                    }
                 }
             }
         }
@@ -807,23 +832,85 @@ fn session_slice_tids() -> Vec<u32> {
     tids
 }
 
-fn load_saved_session_uclamp(v: &Value) -> Option<u32> {
-    v.get("saved_session_uclamp")
-        .and_then(|x| x.as_u64())
-        .and_then(|x| u32::try_from(x).ok())
-        .filter(|&x| x > 0 && x <= 1024)
+fn load_saved_session_tids(v: &Value) -> OwnedTids {
+    let mut out = BTreeMap::new();
+    let Some(obj) = v.get("saved_session_uclamp_tids").and_then(|x| x.as_object()) else {
+        return out;
+    };
+    for (k, entry) in obj.iter().take(2048) {
+        if parse_tid_key(k).is_none() {
+            continue;
+        }
+        let Some(wrote) = entry
+            .get("wrote")
+            .and_then(|x| x.as_u64())
+            .and_then(|x| u32::try_from(x).ok())
+            .filter(|&x| x > 0 && x <= 1024)
+        else {
+            continue;
+        };
+        let orig = entry
+            .get("orig")
+            .and_then(|x| x.as_u64())
+            .and_then(|x| u32::try_from(x).ok())
+            .filter(|&x| x <= 1024)
+            .unwrap_or(0);
+        out.insert(k.clone(), (orig, wrote));
+    }
+    out
 }
 
-fn release_session_task_uclamp(wrote: u32) -> usize {
+fn saved_tids_json(saved: &OwnedTids) -> Value {
+    let m: Map = saved
+        .iter()
+        .map(|(k, (o, w))| (k.clone(), json!({"orig": *o as u64, "wrote": *w as u64})))
+        .collect();
+    Value::Object(m)
+}
+
+/// Restore ONLY the exact `(pid, tid, starttime)` thread identities recorded in
+/// `saved` whose current clamp still matches what we wrote. Pre-existing threads
+/// with matching clamps we never wrote, and recycled TIDs, are never touched.
+/// Entries whose restoration fails are returned in `remaining` for retry.
+fn release_session_tids_with<FStart, FGet, FSet>(
+    saved: &OwnedTids,
+    mut start_of: FStart,
+    mut get_uclamp: FGet,
+    mut set_uclamp: FSet,
+) -> (usize, OwnedTids)
+where
+    FStart: FnMut(u32, u32) -> Option<u64>,
+    FGet: FnMut(u32) -> Option<u32>,
+    FSet: FnMut(u32, u32) -> bool,
+{
     let mut n = 0;
-    for tid in session_slice_tids() {
-        if crate::sys::get_task_uclamp_min(tid) == Some(wrote)
-            && crate::sys::set_task_uclamp_min(tid, 0)
-        {
+    let mut rem = BTreeMap::new();
+    for (k, &(orig, wrote)) in saved {
+        let Some((pid, tid, start)) = parse_tid_key(k) else {
+            continue;
+        };
+        if start_of(pid, tid) != Some(start) {
+            continue; // thread exited or TID was recycled
+        }
+        if get_uclamp(tid) != Some(wrote) {
+            continue; // changed externally since we wrote it
+        }
+        if set_uclamp(tid, orig) {
             n += 1;
+        } else {
+            rem.insert(k.clone(), (orig, wrote));
         }
     }
-    n
+    (n, rem)
+}
+
+fn release_session_task_uclamp(saved: &OwnedTids) -> (usize, OwnedTids) {
+    release_session_tids_with(
+        saved,
+        thread_start_time,
+        crate::sys::get_task_uclamp_min,
+        crate::sys::set_task_uclamp_min,
+    )
 }
 
 /// Cached hybrid CPU topology `(ecore_uclamp_pct, p_cores)` (None on homogeneous CPUs).
@@ -1371,7 +1458,7 @@ pub fn release_all() -> usize {
     let saved_cpu = load_saved_u64(&v, "saved_cpu", "100");
     let saved_uclamp = load_saved_str(&v, "saved_uclamp", "max");
     let saved_uclamp_min = load_saved_str(&v, "saved_uclamp_min", "0.00");
-    let saved_session_uclamp = load_saved_session_uclamp(&v);
+    let saved_session_tids = load_saved_session_tids(&v);
     // memory.low written by an earlier version (the focused-app protection,
     // since removed): still restored so an upgrade leaves nothing behind.
     let saved_low = load_saved_u64(&v, "saved_low", "0");
@@ -1381,6 +1468,7 @@ pub fn release_all() -> usize {
     let mut rem_cpu: Owned = BTreeMap::new();
     let mut rem_uclamp: OwnedStr = BTreeMap::new();
     let mut rem_uclamp_min: OwnedStr = BTreeMap::new();
+    let mut rem_session_tids: OwnedTids = BTreeMap::new();
     let mut rem_low: Owned = BTreeMap::new();
     let mut rem_ctrl: BTreeSet<String> = BTreeSet::new();
     let mut n = 0;
@@ -1428,8 +1516,10 @@ pub fn release_all() -> usize {
             rem_uclamp_min.insert(rel.clone(), (orig.clone(), wrote.clone()));
         }
     }
-    if let Some(wrote) = saved_session_uclamp {
-        n += release_session_task_uclamp(wrote);
+    if !saved_session_tids.is_empty() {
+        let (restored, rem) = release_session_task_uclamp(&saved_session_tids);
+        n += restored;
+        rem_session_tids = rem;
     }
     for (rel, (orig, wrote)) in &saved_low {
         if read_mem_low(rel) != Some(*wrote) {
@@ -1459,6 +1549,7 @@ pub fn release_all() -> usize {
         "saved_cpu": saved_json(&rem_cpu),
         "saved_uclamp": saved_str_json(&rem_uclamp),
         "saved_uclamp_min": saved_str_json(&rem_uclamp_min),
+        "saved_session_uclamp_tids": saved_tids_json(&rem_session_tids),
         "saved_ctrl": ctrl_json(&rem_ctrl),
         "limited": Vec::<Value>::new(),
         "napped": Vec::<Value>::new(),
@@ -1491,7 +1582,7 @@ pub struct Governor {
     saved_cpu: Owned,
     saved_uclamp: OwnedStr,
     saved_uclamp_min: OwnedStr,
-    saved_session_uclamp: Option<u32>,
+    saved_session_tids: OwnedTids,
     /// Slices whose cpu controller we switched on to weight their children.
     saved_ctrl: BTreeSet<String>,
     last_focus: BTreeMap<String, Instant>,
@@ -1531,7 +1622,7 @@ impl Governor {
             saved_cpu: load_saved_u64(&rem, "saved_cpu", "100"),
             saved_uclamp: load_saved_str(&rem, "saved_uclamp", "max"),
             saved_uclamp_min: load_saved_str(&rem, "saved_uclamp_min", "0.00"),
-            saved_session_uclamp: load_saved_session_uclamp(&rem),
+            saved_session_tids: load_saved_session_tids(&rem),
             saved_ctrl: load_saved_ctrl(&rem),
             last_focus: BTreeMap::new(),
             idle_reclaimed: BTreeMap::new(),
@@ -1582,7 +1673,7 @@ impl Governor {
                 || !self.saved_cpu.is_empty()
                 || !self.saved_uclamp.is_empty()
                 || !self.saved_uclamp_min.is_empty()
-                || self.saved_session_uclamp.is_some()
+                || !self.saved_session_tids.is_empty()
                 || !self.saved_ctrl.is_empty()
             {
                 let _ = self.persist();
@@ -1592,13 +1683,13 @@ impl Governor {
                 self.saved_cpu = load_saved_u64(&rem, "saved_cpu", "100");
                 self.saved_uclamp = load_saved_str(&rem, "saved_uclamp", "max");
                 self.saved_uclamp_min = load_saved_str(&rem, "saved_uclamp_min", "0.00");
-                self.saved_session_uclamp = load_saved_session_uclamp(&rem);
+                self.saved_session_tids = load_saved_session_tids(&rem);
                 self.saved_ctrl = load_saved_ctrl(&rem);
                 if self.saved.is_empty()
                     && self.saved_cpu.is_empty()
                     && self.saved_uclamp.is_empty()
                     && self.saved_uclamp_min.is_empty()
-                    && self.saved_session_uclamp.is_none()
+                    && self.saved_session_tids.is_empty()
                     && self.saved_ctrl.is_empty()
                 {
                     eprintln!("governor: disabled by pref, limits released");
@@ -2138,32 +2229,87 @@ impl Governor {
     fn apply_session_task_uclamp(&mut self, target: Option<u32>) {
         match target {
             None => {
-                if let Some(wrote) = self.saved_session_uclamp.take() {
-                    release_session_task_uclamp(wrote);
+                if !self.saved_session_tids.is_empty() {
+                    let (_, rem) = release_session_task_uclamp(&self.saved_session_tids);
+                    self.saved_session_tids = rem;
                     let _ = self.persist();
                 }
             }
             Some(want) => {
-                let prev = self.saved_session_uclamp;
-                if prev != Some(want) {
-                    self.saved_session_uclamp = Some(want);
-                    if !self.persist() {
-                        self.saved_session_uclamp = prev;
-                        return;
-                    }
+                let threads = session_slice_threads();
+                let mut live_keys = BTreeSet::new();
+                let mut stale_changed = false;
+                for (pid, tid, start) in &threads {
+                    live_keys.insert(format!("{pid}:{tid}:{start}"));
                 }
-                for tid in session_slice_tids() {
+                let before_len = self.saved_session_tids.len();
+                self.saved_session_tids.retain(|k, _| {
+                    if live_keys.contains(k) {
+                        return true;
+                    }
+                    // Keep only if the exact thread identity still exists outside session.slice.
+                    parse_tid_key(k).is_some_and(|(p, t, s)| thread_start_time(p, t) == Some(s))
+                });
+                if self.saved_session_tids.len() != before_len {
+                    stale_changed = true;
+                }
+                let mut pending: Vec<(String, u32, u32, Option<(u32, u32)>)> = Vec::new();
+                for (pid, tid, start) in threads {
+                    let key = format!("{pid}:{tid}:{start}");
                     let Some(cur) = crate::sys::get_task_uclamp_min(tid) else {
                         continue;
                     };
-                    if cur == want {
+                    let prev = self.saved_session_tids.get(&key).copied();
+                    let ours = prev.is_some_and(|(_, w)| cur == w);
+                    if !ours && prev.is_some() {
+                        // Modified externally since we wrote it: drop ownership and leave alone.
+                        self.saved_session_tids.remove(&key);
+                        stale_changed = true;
+                    }
+                    if ours && cur == want {
                         continue;
                     }
-                    // Respect user/system non-zero clamp we did not write.
-                    if cur != 0 && prev != Some(cur) {
+                    // Respect any pre-existing non-zero scheduler clamp we did not write.
+                    if !ours && cur != 0 {
                         continue;
                     }
-                    let _ = crate::sys::set_task_uclamp_min(tid, want);
+                    let rollback = if ours { prev } else { None };
+                    let orig = rollback.map(|(o, _)| o).unwrap_or(cur);
+                    pending.push((key, tid, orig, rollback));
+                }
+                if pending.is_empty() {
+                    if stale_changed {
+                        let _ = self.persist();
+                    }
+                    return;
+                }
+                // Record ownership BEFORE applying sched_setattr; refuse writes if persist fails.
+                for (key, _, orig, _) in &pending {
+                    self.saved_session_tids.insert(key.clone(), (*orig, want));
+                }
+                if !self.persist() {
+                    for (key, _, _, prev) in pending {
+                        if let Some(p) = prev {
+                            self.saved_session_tids.insert(key, p);
+                        } else {
+                            self.saved_session_tids.remove(&key);
+                        }
+                    }
+                    return;
+                }
+                let mut any_failed = false;
+                for (key, tid, _, prev) in pending {
+                    if !crate::sys::set_task_uclamp_min(tid, want) {
+                        any_failed = true;
+                        if let Some(p) = prev {
+                            self.saved_session_tids.insert(key, p);
+                        } else {
+                            self.saved_session_tids.remove(&key);
+                        }
+                    }
+                }
+                if any_failed {
+                    let _ = self.persist();
                 }
             }
         }
@@ -2176,11 +2322,7 @@ impl Governor {
         v["saved_cpu"] = saved_json(&self.saved_cpu);
         v["saved_uclamp"] = saved_str_json(&self.saved_uclamp);
         v["saved_uclamp_min"] = saved_str_json(&self.saved_uclamp_min);
-        if let Some(u) = self.saved_session_uclamp {
-            v["saved_session_uclamp"] = Value::from(u as u64);
-        } else {
-            v["saved_session_uclamp"] = Value::Null;
-        }
+        v["saved_session_uclamp_tids"] = saved_tids_json(&self.saved_session_tids);
         v["saved_ctrl"] = ctrl_json(&self.saved_ctrl);
         write_state(&v)
     }
@@ -2218,7 +2360,7 @@ impl Governor {
             "saved_cpu": saved_json(&self.saved_cpu),
             "saved_uclamp": saved_str_json(&self.saved_uclamp),
             "saved_uclamp_min": saved_str_json(&self.saved_uclamp_min),
-            "saved_session_uclamp": self.saved_session_uclamp.map(|u| Value::from(u as u64)).unwrap_or(Value::Null),
+            "saved_session_uclamp_tids": saved_tids_json(&self.saved_session_tids),
             "saved_ctrl": ctrl_json(&self.saved_ctrl),
             "limited": lim,
             "napped": nap,
@@ -3117,5 +3259,51 @@ mod tests {
         assert_eq!(proactive_swap_free_mb(7800, 3800, 900), 0); // <=25% zram left -> stop
         assert_eq!(proactive_swap_free_mb(7800, 0, 0), 0); // disk-only swap -> never proactive
         assert_eq!(proactive_swap_free_mb(16384, 7688, 6400), 6400);
+    }
+
+    #[test]
+    fn session_uclamp_cleanup_only_touches_owned_thread_identities() {
+        // Thread 101 (start 5000): changed by us from 0 -> 573 -> must be restored to 0.
+        // Thread 102 (start 6000): pre-existing clamp 573, NOT in saved -> must NEVER be touched.
+        // Thread 103 (start 7000): recorded with start 7000, but TID recycled (start 9999) -> skip.
+        // Thread 104 (start 8000): owned, restore fails -> retained in remaining for retry.
+        let mut saved: OwnedTids = BTreeMap::new();
+        saved.insert("100:101:5000".into(), (0, 573));
+        saved.insert("100:103:7000".into(), (0, 573));
+        saved.insert("100:104:8000".into(), (0, 573));
+
+        let uclamps = std::cell::RefCell::new(BTreeMap::from([
+            (101u32, 573u32),
+            (102, 573),
+            (103, 573),
+            (104, 573),
+        ]));
+        let starts: BTreeMap<(u32, u32), u64> =
+            BTreeMap::from([((100, 101), 5000), ((100, 102), 6000), ((100, 103), 9999), ((100, 104), 8000)]);
+
+        let (restored, rem) = release_session_tids_with(
+            &saved,
+            |p, t| starts.get(&(p, t)).copied(),
+            |t| uclamps.borrow().get(&t).copied(),
+            |t, v| {
+                if t == 104 {
+                    return false;
+                }
+                uclamps.borrow_mut().insert(t, v);
+                true
+            },
+        );
+        assert_eq!(restored, 1);
+        let uclamps = uclamps.into_inner();
+        assert_eq!(uclamps.get(&101), Some(&0));   // owned -> restored
+        assert_eq!(uclamps.get(&102), Some(&573)); // pre-existing non-owned -> preserved!
+        assert_eq!(uclamps.get(&103), Some(&573)); // recycled TID -> preserved!
+        assert_eq!(uclamps.get(&104), Some(&573)); // failed restore -> retained!
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem.get("100:104:8000"), Some(&(0, 573)));
+
+        // Round-trip serialization through governor.json format.
+        let j = json!({"saved_session_uclamp_tids": saved_tids_json(&rem)});
+        assert_eq!(load_saved_session_tids(&j), rem);
     }
 }

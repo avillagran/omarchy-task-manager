@@ -2200,6 +2200,66 @@ class GovernorQos(unittest.TestCase):
         self.assertEqual(self.fake.t[cg]["memory.low"], "0")
         self.assertNotIn("saved_low", tm.gov_state())
 
+    def test_session_uclamp_cleanup_only_touches_owned_thread_identities(self):
+        # Thread 101 (start 5000): owned (0 -> 573) -> must be restored to 0.
+        # Thread 102 (start 6000): pre-existing 573, NOT owned -> must NEVER be touched.
+        # Thread 103 (start 7000): owned with start 7000, but TID recycled (start 9999) -> skip.
+        # Thread 104 (start 8000): owned, restore fails -> retained in rem for retry.
+        saved = {
+            "100:101:5000": (0, 573),
+            "100:103:7000": (0, 573),
+            "100:104:8000": (0, 573),
+        }
+        uclamps = {101: 573, 102: 573, 103: 573, 104: 573}
+        starts = {(100, 101): 5000, (100, 102): 6000, (100, 103): 9999, (100, 104): 8000}
+
+        def set_fn(tid, val):
+            if tid == 104:
+                return False
+            uclamps[tid] = val
+            return True
+
+        restored, rem = tm._release_session_tids_with(
+            saved,
+            lambda p, t: starts.get((p, t)),
+            lambda t: uclamps.get(t),
+            set_fn,
+        )
+        self.assertEqual(restored, 1)
+        self.assertEqual(uclamps[101], 0)
+        self.assertEqual(uclamps[102], 573)
+        self.assertEqual(uclamps[103], 573)
+        self.assertEqual(uclamps[104], 573)
+        self.assertEqual(rem, {"100:104:8000": (0, 573)})
+
+        # Round-trip serialization through governor.json format.
+        loaded = tm._load_saved_session_tids({
+            "saved_session_uclamp_tids": {k: {"orig": o, "wrote": w} for k, (o, w) in rem.items()}
+        })
+        self.assertEqual(loaded, rem)
+
+        # End-to-end apply + release via Governor: pre-existing thread 202 (573) is never claimed or reset.
+        g = self.gov
+        live_uc = {201: 0, 202: 573}
+        live_st = {(200, 201): 1111, (200, 202): 2222}
+
+        def apply_set(tid, val):
+            live_uc[tid] = val
+            return True
+
+        with patch.object(tm, "_session_slice_threads", return_value=[(200, 201, 1111), (200, 202, 2222)]), \
+                patch.object(tm, "_thread_start_time", side_effect=lambda p, t: live_st.get((p, t))), \
+                patch.object(tm, "_get_task_uclamp_min", side_effect=lambda t: live_uc.get(t)), \
+                patch.object(tm, "_set_task_uclamp_min", side_effect=apply_set):
+            g._apply_session_task_uclamp(573)
+            self.assertEqual(live_uc, {201: 573, 202: 573})
+            self.assertEqual(g.saved_session_tids, {"200:201:1111": (0, 573)})
+            self.assertEqual(tm.gov_state().get("saved_session_uclamp_tids"),
+                             {"200:201:1111": {"orig": 0, "wrote": 573}})
+            g._apply_session_task_uclamp(None)
+            self.assertEqual(live_uc, {201: 0, 202: 573})
+            self.assertEqual(g.saved_session_tids, {})
+
 
 if __name__ == "__main__":
     unittest.main()
