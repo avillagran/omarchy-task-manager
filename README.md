@@ -3,14 +3,13 @@
 ## Quick install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/run.sh | sh
+omarchy plugin add https://github.com/avillagran/omarchy-task-manager --enable --yes && omarchy bar put io.github.avillagran.omarchy-task-manager --section right
 ```
 
-Rootless one-liner for Omarchy (safe to re-run to update). It installs **Task Manager** on your bar and enables the **memory management fixes**:
+Rootless direct install for Omarchy. It places **Task Manager** on your bar and enables the **memory management fixes** out of the box:
 
 - **Hardware-aware memory governor** — proactively compresses cold background app pages into zram (never disk swap), guards file cache via kernel refault rate, and scales automatically to 8 GB / ≤ 2 P-core fanless chips as well as 16–64 GB+ systems.
-- **Persistent `+cpu` App Nap drop-in** — adds `~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf` (`CPUWeight=100`) and reloads user systemd so background graphical apps yield CPU cleanly across reloads and reboots.
-- **Direct plugin-only command** (without the drop-in): see [Install](#install) below.
+- **App Nap CPU QoS** — activates `+cpu` weights in `app-graphical.slice` at runtime so background graphical apps yield CPU cleanly to your focused window (an optional helper script to persist the `+cpu` user drop-in across reloads lives on the [`install` branch](https://github.com/avillagran/omarchy-task-manager/blob/install/run.sh)).
 
 ![Processes tab: unified RAM bar, live memory governor HUD, apps and background groups with CPU sparklines, and smooth CPU/RAM/core activity graph](preview.png)
 
