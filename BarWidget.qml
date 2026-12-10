@@ -3192,7 +3192,7 @@ BarWidget {
           Layout.minimumHeight: 240
           textColor: Color.popups.text
           accentColor: Color.accent
-          bgColor: Color.popups.bg
+          bgColor: Color.popups.background
           borderColor: Color.popups.border
           warnColor: Color.warning
           critColor: Color.urgent
