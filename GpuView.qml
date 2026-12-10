@@ -1358,7 +1358,7 @@ Item {
             readonly property real y0: 7
             readonly property real y1: Math.max(y0 + 1, height - 1.5)
             readonly property real xr: Math.max(2, histCanvas.width - 6)
-            readonly property real xstep: (xr - 1) / Math.max(1, gv.historySlots - 1)
+            readonly property real xstep: xr / Math.max(1, gv.historySlots - 1)
             readonly property int count: (gv.activeHist && gv.activeHist.util) ? gv.activeHist.util.length : 0
             property int hoverIdx: -1
             function xOf(i) { return plot.xr - (plot.count - 1 - i) * plot.xstep + (1.0 - gv.slideT) * plot.xstep }

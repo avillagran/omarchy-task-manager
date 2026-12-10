@@ -2451,7 +2451,9 @@ BarWidget {
             radius: 4
             clip: true
             color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.12)
-            readonly property real usedFrac: Math.max(0, Math.min(1, root.memUsedPct / 100))
+            readonly property real usedFrac: root.memTotalMb > 0
+                                             ? Math.max(0, Math.min(1, (root.memTotalMb - root.memAvailMb) / root.memTotalMb))
+                                             : Math.max(0, Math.min(1, root.memUsedPct / 100))
             readonly property real cacheFrac: root.memTotalMb > 0
                                               ? Math.max(0, Math.min(1 - usedFrac, root.memFileCacheMb / root.memTotalMb))
                                               : 0
@@ -2462,7 +2464,14 @@ BarWidget {
               height: parent.height
               radius: 4
               color: root.usageColor(root.memUsedPct)
-              Behavior on width { NumberAnimation { duration: 250 } }
+              Behavior on width {
+                enabled: root.smoothGraphs && root.popupOpen
+                NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
+              }
+              Behavior on color {
+                enabled: root.smoothGraphs && root.popupOpen
+                ColorAnimation { duration: 400; easing.type: Easing.OutCubic }
+              }
             }
             Rectangle {
               visible: ramBar.cacheFrac > 0.005
@@ -2471,7 +2480,10 @@ BarWidget {
               height: parent.height
               radius: 2
               color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.28)
-              Behavior on width { NumberAnimation { duration: 250 } }
+              Behavior on width {
+                enabled: root.smoothGraphs && root.popupOpen
+                NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
+              }
             }
           }
 
@@ -3180,9 +3192,11 @@ BarWidget {
           Layout.minimumHeight: 240
           textColor: Color.popups.text
           accentColor: Color.accent
+          bgColor: Color.popups.bg
           borderColor: Color.popups.border
           warnColor: Color.warning
           critColor: Color.urgent
+          animate: root.smoothGraphs
           uiFont: Style.font.family
           monoFont: root.iconFont
           trFn: function(k) { return root.tr(k) }
@@ -3948,7 +3962,7 @@ BarWidget {
             width: parent.width
             spacing: Style.space(4)
             hist: root.hist
-            sampleMs: (root.veilOwner && root.monitorsOpen) ? 1500 : 2000
+            sampleMs: 2000
             animate: root.smoothGraphs
             showCores: root.pref("graphDetail", false)
             textColor: Color.popups.text

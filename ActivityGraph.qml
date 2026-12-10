@@ -30,11 +30,13 @@ Column {
   property int labelSize: 9
   // Poll interval behind hist updates (used for smooth conveyor-belt glide).
   property int sampleMs: 2000
+  property int historySlots: 60
   property bool animate: true
   readonly property int gutter: graph.showAxis ? 34 : 0
 
   // Smooth glide state (strictly gated on graph.visible -> zero idle CPU).
   property real slideT: 1.0
+  property int _shiftSteps: 1
   property var _prevHist: null
   property var _renderHist: ({})
   property double _lastPaintMs: 0
@@ -54,7 +56,8 @@ Column {
     if (!graph.visible) {
       slideAnim.stop()
       graph.slideT = 1.0
-      graph._renderHist = graph.hist || ({})
+      graph._shiftSteps = 1
+      graph._renderHist = graph._sliceHist(graph.hist, graph.historySlots + 1)
     } else {
       graphCanvas.requestPaint()
       if (graph.showCores) coresCanvas.requestPaint()
@@ -64,38 +67,83 @@ Column {
     if (!graph.animate) {
       slideAnim.stop()
       graph.slideT = 1.0
-      graph._renderHist = graph.hist || ({})
+      graph._shiftSteps = 1
+      graph._renderHist = graph._sliceHist(graph.hist, graph.historySlots + 1)
       graphCanvas.requestPaint()
       if (graph.showCores) coresCanvas.requestPaint()
     }
+  }
+  function _sliceHist(h, maxLen) {
+    if (!h || !h.cpu) return ({})
+    let cpu = h.cpu || []
+    let mem = h.mem || []
+    let cores = h.cores || []
+    if (cpu.length <= maxLen) return { cpu: cpu, mem: mem, cores: cores }
+    let start = cpu.length - maxLen
+    return {
+      cpu: cpu.slice(start),
+      mem: mem.length >= cpu.length ? mem.slice(mem.length - maxLen) : mem,
+      cores: cores.length >= cpu.length ? cores.slice(cores.length - maxLen) : cores
+    }
+  }
+  function _countNewSamples(prev, cur) {
+    let curCpu = (cur && cur.cpu) ? cur.cpu : []
+    let prevCpu = (prev && prev.cpu) ? prev.cpu : []
+    if (curCpu.length < 2 || prevCpu.length < 2) return 0
+    // Prefer timestamps from `task-manager history` for exact delta count.
+    let curTs = (cur && cur.ts) ? cur.ts : null
+    let prevTs = (prev && prev.ts) ? prev.ts : null
+    if (curTs && prevTs && curTs.length === curCpu.length && prevTs.length === prevCpu.length && prevTs.length > 0) {
+      let lastTs = prevTs[prevTs.length - 1]
+      let added = 0
+      for (let i = curTs.length - 1; i >= 0 && curTs[i] > lastTs; i--) added++
+      return added
+    }
+    if (curCpu.length === prevCpu.length && curCpu[curCpu.length - 1] === prevCpu[prevCpu.length - 1]
+        && curCpu[0] === prevCpu[0]) {
+      return 0
+    }
+    if (curCpu.length > prevCpu.length) return curCpu.length - prevCpu.length
+    if (curCpu.length === prevCpu.length) {
+      for (let k = 1; k <= 3 && k < curCpu.length; k++) {
+        if (Math.abs(curCpu[0] - prevCpu[k]) < 0.01
+            && Math.abs(curCpu[curCpu.length - 1 - k] - prevCpu[prevCpu.length - 1]) < 0.01) {
+          return k
+        }
+      }
+    }
+    return 1
   }
   onHistChanged: {
     let cur = graph.hist || ({})
     let prev = graph._prevHist
     let curCpu = (cur && cur.cpu) ? cur.cpu : []
     let prevCpu = (prev && prev.cpu) ? prev.cpu : []
-    let same = (curCpu.length === prevCpu.length && curCpu.length > 0
-                && curCpu[curCpu.length - 1] === prevCpu[prevCpu.length - 1]
-                && curCpu[0] === prevCpu[0])
-    if (graph.visible && graph.animate && !same && curCpu.length >= 2 && prevCpu.length >= 2) {
-      // If a full ring buffer shifted left by 1, prepend the evicted sample so
-      // the left edge glides cleanly off-screen without popping.
-      let shifted = (curCpu.length === prevCpu.length
-                     && Math.abs(curCpu[0] - prevCpu[1]) < 0.01
-                     && Math.abs(curCpu[curCpu.length - 2] - prevCpu[prevCpu.length - 1]) < 0.01)
-      if (shifted) {
+    let delta = graph._countNewSamples(prev, cur)
+    if (delta === 0 && prev) return
+    if (graph.visible && graph.animate && delta > 0 && curCpu.length >= 2 && prevCpu.length >= 2) {
+      let steps = Math.min(3, delta)
+      let need = graph.historySlots + steps
+      graph._shiftSteps = steps
+      if (curCpu.length >= need) {
+        // Backend ring (e.g. 120 samples) already carries the off-screen left anchor(s).
+        graph._renderHist = graph._sliceHist(cur, need)
+      } else if (curCpu.length === graph.historySlots && prevCpu.length === graph.historySlots && steps === 1) {
+        // External 60-sample ring: prepend the evicted oldest point so the left edge glides off cleanly.
         let prevMem = (prev.mem && prev.mem.length > 0) ? [prev.mem[0]].concat(cur.mem || []) : (cur.mem || [])
         let prevCores = (prev.cores && prev.cores.length > 0) ? [prev.cores[0]].concat(cur.cores || []) : (cur.cores || [])
-        graph._renderHist = { cpu: [prevCpu[0]].concat(curCpu), mem: prevMem, cores: prevCores, extended: true }
+        graph._renderHist = { cpu: [prevCpu[0]].concat(curCpu), mem: prevMem, cores: prevCores }
       } else {
-        graph._renderHist = cur
+        // Growing phase (< historySlots): fixed xstep grows smoothly leftward from right edge.
+        graph._renderHist = { cpu: curCpu, mem: cur.mem || [], cores: cur.cores || [] }
       }
       graph.slideT = 0.0
       slideAnim.restart()
-    } else {
+    } else if (delta > 0 || !prev) {
       slideAnim.stop()
       graph.slideT = 1.0
-      graph._renderHist = cur
+      graph._shiftSteps = 1
+      graph._renderHist = graph._sliceHist(cur, graph.historySlots + 1)
     }
     graph._prevHist = cur
     graph._lastPaintMs = 0
@@ -157,15 +205,20 @@ Column {
       ctx.bezierCurveTo(x0 + dx3, ys[i] + m[i] / 3, x1 - dx3, ys[i + 1] - m[i + 1] / 3, x1, ys[i + 1])
     }
   }
-  function hermiteTailY(ys, m, t) {
+  function hermiteAt(ys, m, idx) {
     let n = ys.length
     if (n === 0) return 0
     if (n === 1) return ys[0]
-    let u = Math.max(0, Math.min(1, t))
+    let clamped = Math.max(0, Math.min(n - 1, idx))
+    let seg = Math.min(n - 2, Math.floor(clamped))
+    let u = clamped - seg
     let mt = 1 - u
-    let y0 = ys[n - 2], y1 = ys[n - 1]
-    let c1 = y0 + m[n - 2] / 3, c2 = y1 - m[n - 1] / 3
+    let y0 = ys[seg], y1 = ys[seg + 1]
+    let c1 = y0 + m[seg] / 3, c2 = y1 - m[seg + 1] / 3
     return mt * mt * mt * y0 + 3 * mt * mt * u * c1 + 3 * mt * u * u * c2 + u * u * u * y1
+  }
+  function tipIndex(n) {
+    return (n - 1) - (1.0 - graph.slideT) * graph._shiftSteps
   }
 
   Item {
@@ -201,13 +254,24 @@ Column {
           ctx.stroke()
         }
 
+        let xr = w - 6
+        let xstep = xr / Math.max(1, graph.historySlots - 1)
+
+        // Subtle vertical time divisions every 30s (15 samples at 2s), counted back from "now".
+        let div = Math.max(1, Math.round(30000 / Math.max(500, graph.sampleMs)))
+        ctx.strokeStyle = graph.tint(fg, 0.05)
+        for (let d = div; d < graph.historySlots; d += div) {
+          let gx = Math.round(xr - d * xstep) + 0.5
+          ctx.beginPath()
+          ctx.moveTo(gx, plot.y0)
+          ctx.lineTo(gx, plot.y1)
+          ctx.stroke()
+        }
+
         let series = (hst && hst.cpu) ? hst.cpu : []
         let n = series.length
         if (n < 2) return
-        let slots = hst.extended ? (n - 1) : n
-        let xr = w - 6
-        let xstep = (xr - 1) / Math.max(1, slots - 1)
-        let shift = (1.0 - graph.slideT) * xstep
+        let shift = (1.0 - graph.slideT) * xstep * graph._shiftSteps
         let xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
 
         // RAM: muted line with a small end dot.
@@ -230,7 +294,7 @@ Column {
           ctx.restore()
           ctx.fillStyle = graph.tint(fg, 0.55)
           ctx.beginPath()
-          ctx.arc(xr, graph.hermiteTailY(yM, mM, graph.slideT), 2.1, 0, Math.PI * 2, false)
+          ctx.arc(xr, graph.hermiteAt(yM, mM, graph.tipIndex(nm)), 2.1, 0, Math.PI * 2, false)
           ctx.fill()
         }
 
@@ -261,7 +325,7 @@ Column {
         ctx.stroke()
         ctx.restore()
 
-        let lx = xr, ly = graph.hermiteTailY(yC, mC, graph.slideT)
+        let lx = xr, ly = graph.hermiteAt(yC, mC, graph.tipIndex(n))
         ctx.fillStyle = graph.tint(ac, 0.20)
         ctx.beginPath()
         ctx.arc(lx, ly, 6.5, 0, Math.PI * 2, false)
@@ -332,11 +396,10 @@ Column {
       let last = hst.cores[n - 1]
       if (!last) return
       let ncores = last.length
-      // Same x mapping and glide shift as the main graph, so samples line up vertically.
-      let slots = hst.extended ? (n - 1) : n
+      // Same fixed-slot x mapping and glide shift as the main graph, so samples line up vertically.
       let xr = w - 6
-      let xstep = (xr - 1) / Math.max(1, slots - 1)
-      let shift = (1.0 - graph.slideT) * xstep
+      let xstep = xr / Math.max(1, graph.historySlots - 1)
+      let shift = (1.0 - graph.slideT) * xstep * graph._shiftSteps
       let xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
       ctx.save()
       ctx.beginPath()

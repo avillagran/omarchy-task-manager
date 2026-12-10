@@ -13,8 +13,10 @@ Item {
   id: tab
 
   property bool active: false
+  property bool animate: true
   property color textColor: "#c0caf5"
   property color accentColor: "#9ece6a"
+  property color bgColor: "transparent"
   property color borderColor: "#414868"
   property color warnColor: "#e0af68"
   property color critColor: "#f7768e"
@@ -24,8 +26,59 @@ Item {
 
   function tr(k) { return trFn ? trFn(k) : k }
   function dimText(a) { return Qt.rgba(textColor.r, textColor.g, textColor.b, a) }
+  function tint(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
+
+  // Fritsch-Carlson monotone cubic Hermite tangents (same curve engine as GpuView/ActivityGraph).
+  function smoothTangents(ys) {
+    var n = ys.length
+    var m = new Array(n)
+    if (n < 2) { if (n === 1) m[0] = 0; return m }
+    var d = new Array(n - 1)
+    for (var i = 0; i < n - 1; i++) d[i] = ys[i + 1] - ys[i]
+    m[0] = d[0]
+    m[n - 1] = d[n - 2]
+    for (var j = 1; j < n - 1; j++) {
+      if (d[j - 1] * d[j] <= 0) m[j] = 0
+      else m[j] = (2 * d[j - 1] * d[j]) / (d[j - 1] + d[j])
+    }
+    for (var k = 0; k < n - 1; k++) {
+      if (Math.abs(d[k]) < 1e-6) {
+        m[k] = 0
+        m[k + 1] = 0
+      } else {
+        var a = m[k] / d[k], b = m[k + 1] / d[k]
+        var s = a * a + b * b
+        if (s > 9) {
+          var tau = 3 / Math.sqrt(s)
+          m[k] = tau * a * d[k]
+          m[k + 1] = tau * b * d[k]
+        }
+      }
+    }
+    return m
+  }
+  function traceHermite(ctx, xAt, ys, m) {
+    var n = ys.length
+    if (n < 2) return
+    ctx.moveTo(xAt(0), ys[0])
+    for (var i = 0; i < n - 1; i++) {
+      var x0 = xAt(i), x1 = xAt(i + 1), dx3 = (x1 - x0) / 3
+      ctx.bezierCurveTo(x0 + dx3, ys[i] + m[i] / 3, x1 - dx3, ys[i + 1] - m[i + 1] / 3, x1, ys[i + 1])
+    }
+  }
+  function hermiteTailY(ys, m, t) {
+    var n = ys.length
+    if (n === 0) return 0
+    if (n === 1) return ys[0]
+    var u = Math.max(0, Math.min(1, t))
+    var mt = 1 - u
+    var y0 = ys[n - 2], y1 = ys[n - 1]
+    var c1 = y0 + m[n - 2] / 3, c2 = y1 - m[n - 1] / 3
+    return mt * mt * mt * y0 + 3 * mt * mt * u * c1 + 3 * mt * u * u * c2 + u * u * u * y1
+  }
 
   // --- Live FPS & Frame-Time state ------------------------------------------
+  readonly property int historySlots: 60
   property bool paused: false
   property real targetHz: 120.0
   property real liveFps: 0.0
@@ -37,8 +90,10 @@ Item {
   property real drop60Pct: 0.0
   property int totalFrames: 0
 
-  // Scrolling 200ms buckets: [{fps, avgMs, maxMs}], max 60 samples (12s)
+  // Scrolling 200ms buckets: [{fps, avgMs, maxMs}], max historySlots+1 (61) so left edge glides off smoothly.
   property var history: []
+  property real slideT: 1.0
+  property double _lastSmoothPaintMs: 0
   property var _rollingDts: []
   property var _bucketDts: []
   property real _bucketElapsedMs: 0.0
@@ -46,6 +101,8 @@ Item {
 
   function resetTelemetry() {
     history = []
+    slideT = 1.0
+    _lastSmoothPaintMs = 0
     _rollingDts = []
     _bucketDts = []
     _bucketElapsedMs = 0.0
@@ -82,7 +139,25 @@ Item {
       _skipFirst = true
       _bucketDts = []
       _bucketElapsedMs = 0.0
+      slideT = 1.0
+      _lastSmoothPaintMs = 0
       refreshHypr()
+    } else {
+      slideT = 1.0
+    }
+  }
+  onAnimateChanged: {
+    if (!animate) {
+      slideT = 1.0
+      fpsCanvas.requestPaint()
+      ftCanvas.requestPaint()
+    }
+  }
+  onPausedChanged: {
+    if (paused) {
+      slideT = 1.0
+      fpsCanvas.requestPaint()
+      ftCanvas.requestPaint()
     }
   }
 
@@ -116,7 +191,7 @@ Item {
 
         var nextHist = tab.history.slice()
         nextHist.push({ fps: bFps, avgMs: bAvg, maxMs: bMax })
-        if (nextHist.length > 60) nextHist.shift()
+        if (nextHist.length > tab.historySlots + 1) nextHist.shift()
         tab.history = nextHist
         tab.liveFps = bFps
 
@@ -143,8 +218,19 @@ Item {
 
         tab._bucketDts = []
         tab._bucketElapsedMs = 0.0
+        tab.slideT = tab.animate ? 0.0 : 1.0
+        tab._lastSmoothPaintMs = Date.now()
         fpsCanvas.requestPaint()
         ftCanvas.requestPaint()
+      } else if (tab.animate && tab.history.length >= 2) {
+        // Continuous liquid oscilloscope scroll between 200ms buckets (~60fps cap).
+        tab.slideT = Math.max(0.0, Math.min(1.0, tab._bucketElapsedMs / 200.0))
+        var nowMs = Date.now()
+        if ((nowMs - tab._lastSmoothPaintMs) >= 16) {
+          tab._lastSmoothPaintMs = nowMs
+          fpsCanvas.requestPaint()
+          ftCanvas.requestPaint()
+        }
       }
     }
   }
@@ -535,7 +621,7 @@ Item {
             }
           }
 
-          // FPS Canvas
+          // FPS Canvas — GPU-style smooth Monotone Hermite oscilloscope
           Canvas {
             id: fpsCanvas
             width: parent.width
@@ -545,86 +631,117 @@ Item {
               var ctx = getContext("2d")
               ctx.reset()
               var w = width, h = height
-              if (w <= 4 || h <= 4) return
+              if (w <= 8 || h <= 12) return
               var fg = tab.textColor
               var ac = tab.accentColor
+              var bg = tab.bgColor
               var wn = tab.warnColor
               var cr = tab.critColor
               var maxFps = Math.max(125.0, Math.ceil(tab.targetHz * 1.08))
+              var y0 = 7, y1 = Math.max(y0 + 1, h - 1.5)
+              var xr = Math.max(2, w - 6)
+              var slots = tab.historySlots
+              var xStep = xr / Math.max(1, slots - 1)
 
-              function yOf(v) { return h - 4 - Math.min(maxFps, Math.max(0, v)) / maxFps * (h - 10) }
+              function yOf(v) { return y1 - Math.min(maxFps, Math.max(0, v)) / maxFps * (y1 - y0) }
 
-              // Subtle grid
-              ctx.strokeStyle = Qt.rgba(fg.r, fg.g, fg.b, 0.10)
+              // Crisp horizontal rules (0% baseline strongest, quarters faint)
               ctx.lineWidth = 1
-              for (var g = 1; g < 4; g++) {
-                var gy = Math.round(h * g / 4) + 0.5
+              for (var g = 0; g <= 4; g++) {
+                var gy = Math.round(yOf(maxFps * g / 4)) + 0.5
+                ctx.strokeStyle = tab.tint(fg, g === 0 ? 0.26 : ((g === 2 || g === 4) ? 0.11 : 0.055))
                 ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke()
+              }
+              // Vertical time divisions every 3s (15 buckets @ 200ms)
+              ctx.strokeStyle = tab.tint(fg, 0.05)
+              for (var d = 15; d < slots; d += 15) {
+                var gx = Math.round(xr - d * xStep) + 0.5
+                ctx.beginPath(); ctx.moveTo(gx, y0); ctx.lineTo(gx, y1); ctx.stroke()
               }
 
               // Reference dashed lines: targetHz + 60Hz
               ctx.setLineDash([4, 4])
-              var yTarget = yOf(tab.targetHz)
-              ctx.strokeStyle = Qt.rgba(ac.r, ac.g, ac.b, 0.55)
-              ctx.beginPath(); ctx.moveTo(0, yTarget); ctx.lineTo(w, yTarget); ctx.stroke()
+              var yTarget = Math.round(yOf(tab.targetHz)) + 0.5
+              ctx.strokeStyle = tab.tint(ac, 0.50)
+              ctx.beginPath(); ctx.moveTo(0, yTarget); ctx.lineTo(xr, yTarget); ctx.stroke()
               if (tab.targetHz > 75) {
-                var y60 = yOf(60)
-                ctx.strokeStyle = Qt.rgba(wn.r, wn.g, wn.b, 0.50)
-                ctx.beginPath(); ctx.moveTo(0, y60); ctx.lineTo(w, y60); ctx.stroke()
+                var y60 = Math.round(yOf(60)) + 0.5
+                ctx.strokeStyle = tab.tint(wn, 0.45)
+                ctx.beginPath(); ctx.moveTo(0, y60); ctx.lineTo(xr, y60); ctx.stroke()
               }
               ctx.setLineDash([])
 
               // Reference labels
               ctx.font = "10px " + tab.monoFont
-              ctx.fillStyle = Qt.rgba(ac.r, ac.g, ac.b, 0.85)
-              ctx.fillText(Math.round(tab.targetHz) + " FPS", 4, Math.max(10, yTarget - 3))
+              ctx.fillStyle = tab.tint(ac, 0.85)
+              ctx.fillText(Math.round(tab.targetHz) + " FPS", 4, Math.max(11, yTarget - 3))
               if (tab.targetHz > 75) {
-                ctx.fillStyle = Qt.rgba(wn.r, wn.g, wn.b, 0.85)
+                ctx.fillStyle = tab.tint(wn, 0.85)
                 ctx.fillText("60 FPS", 4, yOf(60) - 3)
               }
 
               var arr = tab.history || []
-              if (arr.length < 2) return
-              var slots = 60
-              var xStep = w / (slots - 1)
-              var xStart = (slots - arr.length) * xStep
+              var n = arr.length
+              if (n < 2) return
+              var shift = (1.0 - tab.slideT) * xStep
+              var xAt = function(i) { return xr - (n - 1 - i) * xStep + shift }
 
-              // Fill area
+              var ys = new Array(n)
+              for (var i = 0; i < n; i++) ys[i] = yOf(arr[i].fps)
+              var m = tab.smoothTangents(ys)
+
+              var grad = ctx.createLinearGradient(0, y0, 0, y1)
+              grad.addColorStop(0.0, tab.tint(ac, 0.34))
+              grad.addColorStop(1.0, tab.tint(ac, 0.02))
+
+              ctx.save()
               ctx.beginPath()
-              ctx.moveTo(xStart, h - 4)
-              for (var i = 0; i < arr.length; i++) {
-                ctx.lineTo(xStart + i * xStep, yOf(arr[i].fps))
-              }
-              ctx.lineTo(xStart + (arr.length - 1) * xStep, h - 4)
+              ctx.rect(0, 0, xr + 0.5, h)
+              ctx.clip()
+
+              // Smooth gradient area under curve
+              ctx.beginPath()
+              tab.traceHermite(ctx, xAt, ys, m)
+              ctx.lineTo(xAt(n - 1), y1)
+              ctx.lineTo(xAt(0), y1)
               ctx.closePath()
-              ctx.fillStyle = Qt.rgba(ac.r, ac.g, ac.b, 0.14)
+              ctx.fillStyle = grad
               ctx.fill()
 
-              // Main FPS stroke
+              // Main smooth FPS stroke
               ctx.strokeStyle = ac
               ctx.lineWidth = 2
+              ctx.lineJoin = "round"
               ctx.beginPath()
-              for (var j = 0; j < arr.length; j++) {
-                var px = xStart + j * xStep
-                var py = yOf(arr[j].fps)
-                if (j === 0) ctx.moveTo(px, py)
-                else ctx.lineTo(px, py)
-              }
+              tab.traceHermite(ctx, xAt, ys, m)
               ctx.stroke()
 
               // Highlight severe dips (<55% of refresh)
-              for (var k = 0; k < arr.length; k++) {
+              for (var k = 0; k < n; k++) {
                 if (arr[k].fps < tab.targetHz * 0.55) {
                   ctx.fillStyle = arr[k].fps < tab.targetHz * 0.4 ? cr : wn
                   ctx.beginPath()
-                  ctx.arc(xStart + k * xStep, yOf(arr[k].fps), 2.5, 0, Math.PI * 2)
+                  ctx.arc(xAt(k), ys[k], 2.5, 0, Math.PI * 2, false)
                   ctx.fill()
                 }
               }
+              ctx.restore()
+
+              // Live glowing tip marker glued to curve tip at x = xr
+              var ly = tab.hermiteTailY(ys, m, tab.slideT)
+              var tipCol = tab.fpsColor(tab.liveFps > 0 ? tab.liveFps : arr[n - 1].fps)
+              ctx.fillStyle = tab.tint(tipCol, 0.22)
+              ctx.beginPath(); ctx.arc(xr, ly, 6.5, 0, Math.PI * 2, false); ctx.fill()
+              if (bg.a > 0) {
+                ctx.fillStyle = bg
+                ctx.beginPath(); ctx.arc(xr, ly, 4.2, 0, Math.PI * 2, false); ctx.fill()
+              }
+              ctx.fillStyle = tipCol
+              ctx.beginPath(); ctx.arc(xr, ly, 2.9, 0, Math.PI * 2, false); ctx.fill()
             }
           }
 
-          // Frame Time (ms) Canvas: avg line + spike stems to maxMs
+          // Frame Time (ms) Canvas: smooth Hermite avg curve + spike stems
           RowLayout {
             width: parent.width
             Text {
@@ -653,70 +770,115 @@ Item {
               var ctx = getContext("2d")
               ctx.reset()
               var w = width, h = height
-              if (w <= 4 || h <= 4) return
+              if (w <= 8 || h <= 12) return
               var fg = tab.textColor
               var ac = tab.accentColor
+              var bg = tab.bgColor
               var wn = tab.warnColor
               var cr = tab.critColor
               var maxScale = 45.0
               var arr = tab.history || []
-              for (var m = 0; m < arr.length; m++) {
-                if (arr[m].maxMs > maxScale) maxScale = Math.min(100.0, Math.ceil(arr[m].maxMs / 10.0) * 10.0)
+              var n = arr.length
+              for (var mi = 0; mi < n; mi++) {
+                if (arr[mi].maxMs > maxScale) maxScale = Math.min(100.0, Math.ceil(arr[mi].maxMs / 10.0) * 10.0)
               }
+              var y0 = 6, y1 = Math.max(y0 + 1, h - 1.5)
+              var xr = Math.max(2, w - 6)
+              var slots = tab.historySlots
+              var xStep = xr / Math.max(1, slots - 1)
 
-              function yOf(ms) { return h - 4 - Math.min(maxScale, Math.max(0, ms)) / maxScale * (h - 10) }
+              function yOf(ms) { return y1 - Math.min(maxScale, Math.max(0, ms)) / maxScale * (y1 - y0) }
 
-              ctx.strokeStyle = Qt.rgba(fg.r, fg.g, fg.b, 0.10)
+              // Horizontal rules + baseline
               ctx.lineWidth = 1
-              for (var g = 1; g < 3; g++) {
-                var gy = Math.round(h * g / 3) + 0.5
+              for (var g = 0; g <= 2; g++) {
+                var gy = Math.round(yOf(maxScale * g / 2)) + 0.5
+                ctx.strokeStyle = tab.tint(fg, g === 0 ? 0.26 : 0.08)
                 ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke()
+              }
+              // Vertical time divisions matching FPS graph above
+              ctx.strokeStyle = tab.tint(fg, 0.05)
+              for (var d = 15; d < slots; d += 15) {
+                var gx = Math.round(xr - d * xStep) + 0.5
+                ctx.beginPath(); ctx.moveTo(gx, y0); ctx.lineTo(gx, y1); ctx.stroke()
               }
 
               var budget = 1000.0 / Math.max(30.0, tab.targetHz)
               ctx.setLineDash([4, 4])
-              ctx.strokeStyle = Qt.rgba(ac.r, ac.g, ac.b, 0.50)
-              ctx.beginPath(); ctx.moveTo(0, yOf(budget)); ctx.lineTo(w, yOf(budget)); ctx.stroke()
-              ctx.strokeStyle = Qt.rgba(wn.r, wn.g, wn.b, 0.50)
-              ctx.beginPath(); ctx.moveTo(0, yOf(16.67)); ctx.lineTo(w, yOf(16.67)); ctx.stroke()
+              ctx.strokeStyle = tab.tint(ac, 0.48)
+              var yb = Math.round(yOf(budget)) + 0.5
+              ctx.beginPath(); ctx.moveTo(0, yb); ctx.lineTo(xr, yb); ctx.stroke()
+              ctx.strokeStyle = tab.tint(wn, 0.48)
+              var y16 = Math.round(yOf(16.67)) + 0.5
+              ctx.beginPath(); ctx.moveTo(0, y16); ctx.lineTo(xr, y16); ctx.stroke()
               ctx.setLineDash([])
 
               ctx.font = "9px " + tab.monoFont
-              ctx.fillStyle = Qt.rgba(wn.r, wn.g, wn.b, 0.85)
-              ctx.fillText("16.7ms", 4, Math.max(9, yOf(16.67) - 2))
-              ctx.fillStyle = Qt.rgba(fg.r, fg.g, fg.b, 0.45)
-              ctx.fillText(Math.round(maxScale) + "ms", w - 30, 10)
+              ctx.fillStyle = tab.tint(wn, 0.85)
+              ctx.fillText("16.7ms", 4, Math.max(9, y16 - 2))
+              ctx.fillStyle = tab.tint(fg, 0.45)
+              ctx.fillText(Math.round(maxScale) + "ms", w - 32, 10)
 
-              if (arr.length < 2) return
-              var slots = 60
-              var xStep = w / (slots - 1)
-              var xStart = (slots - arr.length) * xStep
+              if (n < 2) return
+              var shift = (1.0 - tab.slideT) * xStep
+              var xAt = function(i) { return xr - (n - 1 - i) * xStep + shift }
+
+              var ys = new Array(n)
+              for (var i = 0; i < n; i++) ys[i] = yOf(arr[i].avgMs)
+              var m = tab.smoothTangents(ys)
+
+              var grad = ctx.createLinearGradient(0, y0, 0, y1)
+              grad.addColorStop(0.0, tab.tint(fg, 0.16))
+              grad.addColorStop(1.0, tab.tint(fg, 0.01))
+
+              ctx.save()
+              ctx.beginPath()
+              ctx.rect(0, 0, xr + 0.5, h)
+              ctx.clip()
 
               // Spike stems from avgMs up to maxMs
-              for (var i = 0; i < arr.length; i++) {
-                var sx = xStart + i * xStep
-                var yAvg = yOf(arr[i].avgMs)
-                var yMax = yOf(arr[i].maxMs)
-                if (arr[i].maxMs > arr[i].avgMs + 1.5) {
-                  ctx.strokeStyle = Qt.rgba(cr.r, cr.g, cr.b, 0.55)
+              for (var s = 0; s < n; s++) {
+                var sx = xAt(s)
+                var yAvg = ys[s]
+                var yMax = yOf(arr[s].maxMs)
+                if (arr[s].maxMs > arr[s].avgMs + 1.5) {
+                  ctx.strokeStyle = tab.tint(cr, 0.55)
                   ctx.lineWidth = 1.4
                   ctx.beginPath(); ctx.moveTo(sx, yAvg); ctx.lineTo(sx, yMax); ctx.stroke()
-                  ctx.fillStyle = arr[i].maxMs > 25 ? cr : wn
-                  ctx.beginPath(); ctx.arc(sx, yMax, arr[i].maxMs > 25 ? 2.6 : 1.8, 0, Math.PI * 2); ctx.fill()
+                  ctx.fillStyle = arr[s].maxMs > 25 ? cr : wn
+                  ctx.beginPath(); ctx.arc(sx, yMax, arr[s].maxMs > 25 ? 2.6 : 1.8, 0, Math.PI * 2, false); ctx.fill()
                 }
               }
 
-              // Avg frame-time line
-              ctx.strokeStyle = Qt.rgba(fg.r, fg.g, fg.b, 0.82)
-              ctx.lineWidth = 1.8
+              // Soft fill under smooth avg frame-time curve
               ctx.beginPath()
-              for (var j = 0; j < arr.length; j++) {
-                var ax = xStart + j * xStep
-                var ay = yOf(arr[j].avgMs)
-                if (j === 0) ctx.moveTo(ax, ay)
-                else ctx.lineTo(ax, ay)
-              }
+              tab.traceHermite(ctx, xAt, ys, m)
+              ctx.lineTo(xAt(n - 1), y1)
+              ctx.lineTo(xAt(0), y1)
+              ctx.closePath()
+              ctx.fillStyle = grad
+              ctx.fill()
+
+              // Smooth avg frame-time stroke
+              ctx.strokeStyle = tab.tint(fg, 0.82)
+              ctx.lineWidth = 1.8
+              ctx.lineJoin = "round"
+              ctx.beginPath()
+              tab.traceHermite(ctx, xAt, ys, m)
               ctx.stroke()
+              ctx.restore()
+
+              // Live tip marker on avg frame-time curve
+              var ly = tab.hermiteTailY(ys, m, tab.slideT)
+              var ftCol = tab.msColor(arr[n - 1].avgMs)
+              ctx.fillStyle = tab.tint(ftCol, 0.22)
+              ctx.beginPath(); ctx.arc(xr, ly, 5.2, 0, Math.PI * 2, false); ctx.fill()
+              if (bg.a > 0) {
+                ctx.fillStyle = bg
+                ctx.beginPath(); ctx.arc(xr, ly, 3.4, 0, Math.PI * 2, false); ctx.fill()
+              }
+              ctx.fillStyle = ftCol
+              ctx.beginPath(); ctx.arc(xr, ly, 2.3, 0, Math.PI * 2, false); ctx.fill()
             }
           }
         }
