@@ -59,6 +59,12 @@ Column {
       graph._shiftSteps = 1
       graph._renderHist = graph._sliceHist(graph.hist, graph.historySlots + 1)
     } else {
+      if (!slideAnim.running) {
+        graph.slideT = 1.0
+        graph._shiftSteps = 1
+        graph._renderHist = graph._sliceHist(graph.hist, graph.historySlots + 1)
+        if (graph.hist && graph.hist.cpu && graph.hist.cpu.length >= 2) graph._prevHist = graph.hist
+      }
       graphCanvas.requestPaint()
       if (graph.showCores) coresCanvas.requestPaint()
     }
@@ -119,9 +125,10 @@ Column {
     let prev = graph._prevHist
     let curCpu = (cur && cur.cpu) ? cur.cpu : []
     let prevCpu = (prev && prev.cpu) ? prev.cpu : []
+    let prevHasData = prevCpu.length >= 2
     let delta = graph._countNewSamples(prev, cur)
-    if (delta === 0 && prev) return
-    if (graph.visible && graph.animate && delta > 0 && curCpu.length >= 2 && prevCpu.length >= 2) {
+    if (delta === 0 && prevHasData) return
+    if (graph.visible && graph.animate && delta > 0 && curCpu.length >= 2 && prevHasData) {
       let steps = Math.min(3, delta)
       let need = graph.historySlots + steps
       graph._shiftSteps = steps
@@ -139,13 +146,13 @@ Column {
       }
       graph.slideT = 0.0
       slideAnim.restart()
-    } else if (delta > 0 || !prev) {
+    } else if (delta > 0 || !prevHasData) {
       slideAnim.stop()
       graph.slideT = 1.0
       graph._shiftSteps = 1
       graph._renderHist = graph._sliceHist(cur, graph.historySlots + 1)
     }
-    graph._prevHist = cur
+    if (curCpu.length >= 2) graph._prevHist = cur
     graph._lastPaintMs = 0
     graphCanvas.requestPaint()
     if (graph.showCores) coresCanvas.requestPaint()
