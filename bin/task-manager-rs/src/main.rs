@@ -1624,11 +1624,12 @@ fn owned_by_us(pid: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// Free capacity across zram swap devices in MiB, parsed from `/proc/swaps`.
-/// Excludes disk swapfiles/partitions so effective-availability headroom never
-/// counts slow disk swap as fast compressed RAM.
-fn zram_free_mb_from(swaps: &str) -> u64 {
-    let mut kb = 0u64;
+/// Total and free capacity across zram swap devices in MiB, parsed from `/proc/swaps`.
+/// Excludes disk swapfiles/partitions so effective-availability headroom and
+/// proactive reclaim never count slow disk swap as fast compressed RAM.
+pub fn zram_stats_from(swaps: &str) -> (u64, u64) {
+    let mut total_kb = 0u64;
+    let mut free_kb = 0u64;
     for line in swaps.lines().skip(1) {
         let mut cols = line.split_whitespace();
         let Some(dev) = cols.next() else { continue };
@@ -1638,13 +1639,23 @@ fn zram_free_mb_from(swaps: &str) -> u64 {
         let _kind = cols.next();
         let size = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         let used = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        kb = kb.saturating_add(size.saturating_sub(used));
+        total_kb = total_kb.saturating_add(size);
+        free_kb = free_kb.saturating_add(size.saturating_sub(used));
     }
-    kb / 1024
+    (total_kb / 1024, free_kb / 1024)
+}
+
+#[cfg(test)]
+fn zram_free_mb_from(swaps: &str) -> u64 {
+    zram_stats_from(swaps).1
+}
+
+pub fn zram_stats() -> (u64, u64) {
+    read_trim("/proc/swaps").map(|s| zram_stats_from(&s)).unwrap_or((0, 0))
 }
 
 fn zram_free_mb() -> u64 {
-    read_trim("/proc/swaps").map(|s| zram_free_mb_from(&s)).unwrap_or(0)
+    zram_stats().1
 }
 
 fn zswap_status() -> (bool, bool, bool) {
@@ -2889,6 +2900,10 @@ const PREF_KEYS: &[(&str, &str)] = &[
     ("watchMaxCpu", "cpu"),
     ("engine", "engine"),
     ("governorProfile", "gov_profile"),
+    ("govReclaim", "bool"),
+    ("govAppNap", "bool"),
+    ("govSessionBoost", "session_boost"),
+    ("smoothGraphs", "bool"),
     ("anrMode", "anr_mode"),
     ("monitorSurface", "surface"),
     ("monitorLabels", "bool"),
@@ -2909,6 +2924,8 @@ fn pref_value(kind: &str, value: &str) -> Option<Value> {
         "engine" => ["auto", "light"].contains(&value).then(|| json!(value)),
         // Memory governor profile: auto (RAM-adaptive) / proactive / conservative / off.
         "gov_profile" => ["auto", "proactive", "conservative", "off"].contains(&value).then(|| json!(value)),
+        // Compositor session.slice P-core boost: auto (off on <=2 P-cores) / on / off.
+        "session_boost" => ["auto", "on", "off"].contains(&value).then(|| json!(value)),
         // ANR guard mode: auto (tolerant on <=16 GB + suppress on freeze/pressure) / freeze / off.
         "anr_mode" => ["auto", "freeze", "off"].contains(&value).then(|| json!(value)),
         // Visual monitor window surface: glass / solid / clear.

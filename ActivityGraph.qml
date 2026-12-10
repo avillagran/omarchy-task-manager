@@ -30,6 +30,7 @@ Column {
   property int labelSize: 9
   // Poll interval behind hist updates (used for smooth conveyor-belt glide).
   property int sampleMs: 2000
+  property bool animate: true
   readonly property int gutter: graph.showAxis ? 34 : 0
 
   // Smooth glide state (strictly gated on graph.visible -> zero idle CPU).
@@ -59,6 +60,15 @@ Column {
       if (graph.showCores) coresCanvas.requestPaint()
     }
   }
+  onAnimateChanged: {
+    if (!graph.animate) {
+      slideAnim.stop()
+      graph.slideT = 1.0
+      graph._renderHist = graph.hist || ({})
+      graphCanvas.requestPaint()
+      if (graph.showCores) coresCanvas.requestPaint()
+    }
+  }
   onHistChanged: {
     let cur = graph.hist || ({})
     let prev = graph._prevHist
@@ -67,7 +77,7 @@ Column {
     let same = (curCpu.length === prevCpu.length && curCpu.length > 0
                 && curCpu[curCpu.length - 1] === prevCpu[prevCpu.length - 1]
                 && curCpu[0] === prevCpu[0])
-    if (graph.visible && !same && curCpu.length >= 2 && prevCpu.length >= 2) {
+    if (graph.visible && graph.animate && !same && curCpu.length >= 2 && prevCpu.length >= 2) {
       // If a full ring buffer shifted left by 1, prepend the evicted sample so
       // the left edge glides cleanly off-screen without popping.
       let shifted = (curCpu.length === prevCpu.length

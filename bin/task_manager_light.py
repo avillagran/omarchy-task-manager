@@ -77,7 +77,9 @@ PREF_KEYS = {
     "autoOpenOnPressure": "bool",
     "barMode": "mode", "cardW": "px", "cardH": "px", "sortBy": "sort",
     "watchMaxRam": "ram", "watchMaxCpu": "cpu", "engine": "engine",
-    "governorProfile": "gov_profile", "anrMode": "anr_mode",
+    "governorProfile": "gov_profile", "govReclaim": "bool",
+    "govAppNap": "bool", "govSessionBoost": "session_boost",
+    "smoothGraphs": "bool", "anrMode": "anr_mode",
     "monitorSurface": "surface", "monitorLabels": "bool",
 }
 
@@ -1944,11 +1946,12 @@ def mem_info():
             st_, max(0, st_ - vals.get("SwapFree", 0)))
 
 
-def zram_free_mb_from(swaps_text):
-    """Free capacity across zram swap devices in MiB, parsed from /proc/swaps.
-    Excludes disk swapfiles/partitions so effective availability only credits
-    fast in-RAM zram headroom."""
-    kb = 0
+def zram_stats_from(swaps_text):
+    """(total_mb, free_mb) across zram swap devices, parsed from /proc/swaps.
+    Excludes disk swapfiles/partitions so effective availability and proactive
+    reclaim never count slow disk swap as fast in-RAM zram headroom."""
+    tot_kb = 0
+    free_kb = 0
     for line in (swaps_text or "").splitlines()[1:]:
         cols = line.split()
         if len(cols) < 4 or "zram" not in cols[0]:
@@ -1957,13 +1960,34 @@ def zram_free_mb_from(swaps_text):
             size, used = int(cols[2]), int(cols[3])
         except ValueError:
             continue
+        tot_kb += size
         if size > used:
-            kb += size - used
-    return kb // 1024
+            free_kb += size - used
+    return tot_kb // 1024, free_kb // 1024
+
+
+def zram_free_mb_from(swaps_text):
+    return zram_stats_from(swaps_text)[1]
+
+
+def zram_stats():
+    return zram_stats_from(read_trim("/proc/swaps") or "")
 
 
 def zram_free_mb():
-    return zram_free_mb_from(read_trim("/proc/swaps") or "")
+    return zram_stats()[1]
+
+
+def proactive_swap_free_mb(total_ram_mb, zram_total_mb, zram_free_mb_):
+    """Fast zram headroom available for proactive background reclaim (MiB).
+    Never credits disk swapfiles; on <= 8 GB machines reserves 25% (min 256 MiB)
+    of zram so compressed pools do not starve physical RAM."""
+    if zram_total_mb <= 0:
+        return 0
+    if total_ram_mb <= 8192:
+        reserve = max(zram_total_mb // 4, 256)
+        return max(0, zram_free_mb_ - reserve)
+    return zram_free_mb_
 
 
 def zswap_status():
@@ -1985,7 +2009,7 @@ def read_prefs():
             continue
         if kind == "bool":
             ok = isinstance(x, bool)
-        elif kind in ("mode", "sort", "px", "engine", "gov_profile", "anr_mode", "surface"):
+        elif kind in ("mode", "sort", "px", "engine", "gov_profile", "session_boost", "anr_mode", "surface"):
             ok = isinstance(x, str) and pref_value(kind, x) is not None
         else:
             ok = (isinstance(x, int) and not isinstance(x, bool)
@@ -2006,6 +2030,8 @@ def pref_value(kind, value):
         return value if value in ("auto", "light") else None
     if kind == "gov_profile":
         return value if value in ("auto", "proactive", "conservative", "off") else None
+    if kind == "session_boost":
+        return value if value in ("auto", "on", "off") else None
     if kind == "anr_mode":
         return value if value in ("auto", "freeze", "off") else None
     if kind == "surface":
@@ -3629,7 +3655,7 @@ class MemProfile:
               "budget_elevated_mb", "budget_critical_mb", "idle_cap_pct_elevated",
               "idle_cap_pct_critical", "freeze_floor_mb")
     TIERS = (
-        (8192, (88, 28.0, 34.0, 16.0, 20.0, 96, 128, 45, 15, 256, 512, 50, 80, 32), max, 512),
+        (8192, (91, 20.0, 26.0, 11.0, 15.0, 96, 128, 90, 25, 128, 256, 40, 75, 32), max, 384),
         (20480, (90, 25.0, 30.0, 14.0, 18.0, 128, 192, 60, 20, 384, 768, 50, 80, 48), max, 1024),
         (40960, (92, 20.0, 25.0, 11.0, 15.0, 256, 256, 90, 30, 512, 1024, 45, 75, 64), max, 2048),
         (None, (94, 15.0, 20.0, 8.0, 11.0, 384, 256, 120, 45, 768, 1536, 40, 70, 96), min, 12288),
@@ -3695,7 +3721,7 @@ class MemProfile:
             p.budget_elevated_mb = max(p.budget_elevated_mb // 2, 128)
             p.budget_critical_mb = max(p.budget_critical_mb // 2, 256)
         else:
-            if p.total_mb <= 20480 and swappiness is not None and 0 <= swappiness <= 10 and free_swap_mb >= 1024:
+            if 8192 < p.total_mb <= 20480 and swappiness is not None and 0 <= swappiness <= 10 and free_swap_mb >= 1024:
                 p.elevated_enter = min(p.elevated_enter + 4.0, 36.0)
                 p.elevated_exit = min(p.elevated_exit + 4.0, 42.0)
                 p.idle_elevated_s = max(p.idle_elevated_s * 2 // 3, 20)
@@ -3810,7 +3836,7 @@ def gov_reclaim_chunk(cur, self_psi, budget_left, level, gentle, p):
     if level == "critical":
         mx = RECLAIM_CHUNK_CRITICAL
     elif level == "elevated":
-        mx = RECLAIM_CHUNK_ELEVATED
+        mx = RECLAIM_CHUNK_CALM if p.total_mb <= 8192 else RECLAIM_CHUNK_ELEVATED
     else:
         mx = RECLAIM_CHUNK_CALM
     if gentle:
@@ -3993,29 +4019,63 @@ def _release_session_task_uclamp(wrote):
     return n
 
 
-def ecore_uclamp_from_caps(caps):
-    """Efficiency-core `cpu.uclamp.max` percentage from per-CPU
-    `cpu_capacity` readings; None when all CPUs are alike.
+def session_uclamp_target(mode, topo):
+    """Resolve session.slice P-core boost from pref (`auto`|`on`|`off`) and
+    hybrid CPU topology `(ecore_pct, p_cores)`. Auto skips <= 2 P-core chips
+    (e.g. MacBook Neo / A18 Pro 2P+4E) to avoid contention and fanless throttling."""
+    if topo is None:
+        return None
+    ecore_pct, p_cores = topo
+    if mode == "off":
+        return None
+    if mode == "on":
+        return session_uclamp_min_units(ecore_pct)
+    return session_uclamp_min_units(ecore_pct) if p_cores >= 4 else None
 
-    cpu.uclamp.max is a utilization clamp, not an affinity: it caps the
-    frequency the group asks for and stops its tasks from counting as too
-    big for an efficiency core. It does not pin them there."""
+
+def cpu_topology_from_caps(caps):
+    """Return `(ecore_uclamp_pct, p_cores)` from per-CPU `cpu_capacity` readings;
+    None when all CPUs are homogeneous."""
     pos = [c for c in caps if c > 0]
     if not pos:
         return None
     lo, hi = min(pos), max(pos)
     if lo >= hi:
         return None
-    return max(25, min(65, (lo * 100) // hi))
+    pct = max(25, min(65, (lo * 100) // hi))
+    p_cores = sum(1 for c in pos if c * 100 >= hi * 85)
+    return pct, p_cores
 
 
-_ECORE_UCLAMP = False  # sentinel: False = uncomputed
+def parse_cpulist_count(text):
+    n = 0
+    for part in (text or "").strip().split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if "-" in p:
+            a, b = p.split("-", 1)
+            if a.strip().isdigit() and b.strip().isdigit():
+                lo, hi = int(a.strip()), int(b.strip())
+                if hi >= lo:
+                    n += hi - lo + 1
+        elif p.isdigit():
+            n += 1
+    return n
 
 
-def ecore_uclamp_pct():
-    global _ECORE_UCLAMP
-    if _ECORE_UCLAMP is not False:
-        return _ECORE_UCLAMP
+def ecore_uclamp_from_caps(caps):
+    t = cpu_topology_from_caps(caps)
+    return t[0] if t is not None else None
+
+
+_CPU_TOPO = False  # sentinel: False = uncomputed
+
+
+def cpu_topology():
+    global _CPU_TOPO
+    if _CPU_TOPO is not False:
+        return _CPU_TOPO
     caps = []
     for cpu in range(256):
         s = read_trim("/sys/devices/system/cpu/cpu%d/cpu_capacity" % cpu)
@@ -4027,14 +4087,19 @@ def ecore_uclamp_pct():
             caps.append(int(s))
         except ValueError:
             pass
-    pct = ecore_uclamp_from_caps(caps)
-    if pct is None:
+    topo = cpu_topology_from_caps(caps)
+    if topo is None:
         has_atom = bool(read_trim("/sys/devices/cpu_atom/cpus"))
-        has_core = bool(read_trim("/sys/devices/cpu_core/cpus"))
-        if has_atom and has_core:
-            pct = 45
-    _ECORE_UCLAMP = pct
-    return pct
+        core_list = read_trim("/sys/devices/cpu_core/cpus") or ""
+        if has_atom and core_list:
+            topo = (45, parse_cpulist_count(core_list))
+    _CPU_TOPO = topo
+    return topo
+
+
+def ecore_uclamp_pct():
+    t = cpu_topology()
+    return t[0] if t is not None else None
 
 
 def cpu_busy_next(prev, cpu_psi_some_, mode):
@@ -4608,8 +4673,13 @@ class Governor:
             self.write_status([], [], False)
             return
         swp = vm_swappiness()
+        zram_tot, zram_free = zram_stats()
+        proactive_swp = proactive_swap_free_mb(self.profile.total_mb, zram_tot, zram_free)
         free_swp = swap_free_mb()
-        p = self.profile.tuned(m, swp, free_swp)
+        reclaim_on = pref_num("govReclaim", 1.0) > 0.0
+        app_nap_on = pref_num("govAppNap", 1.0) > 0.0
+        session_boost_mode = pref_str("govSessionBoost", "auto")
+        p = self.profile.tuned(m, swp, proactive_swp)
         forced = os.environ.get("TM_GOV_LEVEL")
         lvl = (forced if forced in ("calm", "elevated", "critical")
                else gov_level(p, avail_pct, psi_some, self.level))
@@ -4626,27 +4696,28 @@ class Governor:
                 self.refault_rate = refault_smooth(
                     self.refault_rate, refault_rate_mb_s(prev, pages, now - at, page_size()))
             self.refault_prev = (pages, now)
-        fc_guard = lvl == "calm" and refault_guard(self.fc_guard, self.refault_rate, m, swp, free_swp)
+        fc_guard = reclaim_on and lvl == "calm" and refault_guard(self.fc_guard, self.refault_rate, m, swp, proactive_swp)
         if fc_guard != self.fc_guard:
             sys.stderr.write("governor: refault guard %s (%.1f MiB/s of file cache read back)\n"
                              % ("on" if fc_guard else "off", self.refault_rate))
             self.fc_guard = fc_guard
         cpu_psi = cpu_psi_some()
-        cpu_busy = cpu_busy_next(self.cpu_busy, cpu_psi, m)
+        cpu_busy = app_nap_on and cpu_busy_next(self.cpu_busy, cpu_psi, m)
         if cpu_busy != self.cpu_busy:
             sys.stderr.write("governor: cpu qos %s (cpu pressure %.0f%%)\n"
                              % ("on" if cpu_busy else "off", cpu_psi))
             self.cpu_busy = cpu_busy
         # Heterogeneous P+E CPUs: keep session.slice threads (compositor + shell)
-        # above E-core capacity via sched_setattr(2) so EAS picks P-cores.
-        self._apply_session_task_uclamp(session_uclamp_min_units(ecore_uclamp_pct()))
+        # above E-core capacity via sched_setattr(2) when permitted by pref and
+        # topology (auto-skipped on <= 2 P-core SoCs such as MacBook Neo / A18 Pro).
+        self._apply_session_task_uclamp(session_uclamp_target(session_boost_mode, cpu_topology()))
         has_owned = bool(self.saved or self.saved_cpu or self.saved_uclamp or self.saved_ctrl)
-        if lvl == "calm" and not fc_guard and not cpu_busy and not has_owned and m != "proactive":
+        if lvl == "calm" and not fc_guard and not cpu_busy and not has_owned and (m != "proactive" or not app_nap_on):
             self.note_focus(now)
             if self.status_level != "calm" or self.status_rate != round(self.refault_rate, 1):
                 self.write_status([])
             return
-        self.full_tick(lvl, now, p, m, free_swp)
+        self.full_tick(lvl, now, p, m, free_swp, proactive_swp, reclaim_on, app_nap_on)
 
     def _apply_qos_plan(self, plan):
         """Apply a CPU plan (cgroup -> (weight, uclamp)): restore what is no
@@ -4825,9 +4896,13 @@ class Governor:
                 continue
             _set_task_uclamp_min(tid, target)
 
-    def full_tick(self, lvl, now, p=None, mode="auto", free_swp=None):
+    def full_tick(self, lvl, now, p=None, mode="auto", free_swp=None, proactive_swp=None,
+                  reclaim_on=True, app_nap_on=True):
         p = p if p is not None else self.profile
         free_swp = swap_free_mb() if free_swp is None else free_swp
+        if proactive_swp is None:
+            zt, zf = zram_stats()
+            proactive_swp = proactive_swap_free_mb(p.total_mb, zt, zf)
         fc_guard, cpu_busy = self.fc_guard, self.cpu_busy
         focus, fcomm = self.note_focus(now)
         desk = desktop(focus, fcomm, True)
@@ -4837,7 +4912,7 @@ class Governor:
         # Every live leaf's CPU target (QOS_NONE = leave alone), and the
         # demoted ones with their pids (for the status list).
         targets, demoted = {}, []
-        budget = BUDGET_CALM_FILECACHE if fc_guard else p.budget(lvl)
+        budget = 0 if not reclaim_on else (BUDGET_CALM_FILECACHE if fc_guard else p.budget(lvl))
         for rel in gov_leaves():
             pids = unit_procs(rel)
             if not pids:
@@ -4858,7 +4933,7 @@ class Governor:
 
             # CPU QoS target; applied after the loop, where the leaf's group
             # meets the other apps (see plan_cpu_weights).
-            if desk["blind"]:
+            if desk["blind"] or not app_nap_on:
                 qos = QOS_NONE
             else:
                 facts = qos_facts(app_focused, app_visible(desk, pids, comms),
@@ -4955,10 +5030,11 @@ class Governor:
         for rel, cur, psi, _, rp in cands:
             if budget <= 0:
                 break
-            # Nowhere to compress into (or a kernel that cannot aim at
-            # anonymous pages): asking would only evict file cache, and must
-            # not use up the leaf's idle allowance either.
-            if not reclaim_possible(rp["swappiness"], free_swp):
+            # Calm/Elevated proactive reclaim only targets fast zram headroom
+            # (never spilling to disk swapfile); Critical still allows full swap
+            # so the emergency safety net can prevent OOM lockups.
+            avail_swp = free_swp if lvl == "critical" else proactive_swp
+            if not reclaim_possible(rp["swappiness"], avail_swp):
                 continue
             done = self.idle_reclaimed.get(rel, 0)
             left = min(max(p.idle_cap(cur, lvl) - done, 0), budget) if rp["per_idle_cap"] else budget

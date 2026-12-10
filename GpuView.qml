@@ -27,8 +27,9 @@ Item {
   property real sampleSeconds: 1
   property int sampleSeq: 0
   property int historySlots: 60
+  property bool animate: true
 
-  // Smooth animation state (strictly gated on gv.visible -> zero idle CPU).
+  // Smooth animation state (strictly gated on gv.visible && gv.animate -> zero idle CPU).
   property real slideT: 1.0
   property real animUtilPct: gv.utilPct
   property string _lastAnimGpuId: ""
@@ -37,7 +38,7 @@ Item {
   signal slideTick()
 
   Behavior on animUtilPct {
-    enabled: gv.visible
+    enabled: gv.visible && gv.animate
     NumberAnimation { duration: 680; easing.type: Easing.OutCubic }
   }
   NumberAnimation {
@@ -300,9 +301,18 @@ Item {
     histCanvas.requestPaint()
     gv.slideTick()
   }
+  onAnimateChanged: {
+    if (!gv.animate) {
+      slideAnim.stop()
+      gv.slideT = 1.0
+      gaugeCanvas.requestPaint()
+      histCanvas.requestPaint()
+      gv.slideTick()
+    }
+  }
   onSampleSeqChanged: {
     let gid = gv.activeGpu ? gv.activeGpu.id : ""
-    if (gv.visible && plot.count >= 2 && gid !== "" && gid === gv._lastAnimGpuId) {
+    if (gv.visible && gv.animate && plot.count >= 2 && gid !== "" && gid === gv._lastAnimGpuId) {
       gv.slideT = 0.0
       slideAnim.restart()
     } else {
@@ -520,7 +530,7 @@ Item {
           radius: 1.5
           color: kc.tintColor
           Behavior on width {
-            enabled: gv.visible
+            enabled: gv.visible && gv.animate
             NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
           }
         }
@@ -695,7 +705,7 @@ Item {
           readonly property real uPct: gv.clampPct(g.util_pct)
           property real animUPct: uPct
           Behavior on animUPct {
-            enabled: gv.visible
+            enabled: gv.visible && gv.animate
             NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
           }
           property double _lastRingMs: 0
@@ -811,7 +821,7 @@ Item {
                     radius: 2
                     color: gv.usageColorFn(gcard.vPct)
                     Behavior on width {
-                      enabled: gv.visible
+                      enabled: gv.visible && gv.animate
                       NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
                     }
                   }
@@ -1137,7 +1147,7 @@ Item {
                 height: parent.height
                 radius: 6
                 Behavior on width {
-                  enabled: gv.visible
+                  enabled: gv.visible && gv.animate
                   NumberAnimation { duration: 650; easing.type: Easing.OutCubic }
                 }
                 gradient: Gradient {
@@ -1624,7 +1634,7 @@ Item {
                     radius: 2.5
                     color: gv.usageColorFn(engRow.pct)
                     Behavior on width {
-                      enabled: gv.visible
+                      enabled: gv.visible && gv.animate
                       NumberAnimation { duration: 550; easing.type: Easing.OutCubic }
                     }
                   }
@@ -1860,7 +1870,7 @@ Item {
                 radius: 2
                 color: gv.usageColorFn(prow.gpuPct)
                 Behavior on width {
-                  enabled: gv.visible
+                  enabled: gv.visible && gv.animate
                   NumberAnimation { duration: 450; easing.type: Easing.OutCubic }
                 }
               }
@@ -1896,7 +1906,7 @@ Item {
                 radius: 2
                 color: prow.memShare >= 50 ? gv.warningColor : gv.dim(0.55)
                 Behavior on width {
-                  enabled: gv.visible
+                  enabled: gv.visible && gv.animate
                   NumberAnimation { duration: 450; easing.type: Easing.OutCubic }
                 }
               }

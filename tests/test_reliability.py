@@ -49,11 +49,11 @@ class Profiles(unittest.TestCase):
     def test_profiles_scale_with_ram(self):
         P = tm.MemProfile.for_total_mb
         p8 = P(7800)
-        self.assertEqual((p8.default_max_ram_pct, p8.min_leaf_mb, p8.floor_mb, p8.freeze_floor_mb), (88, 96, 128, 32))
-        self.assertEqual((p8.elevated_enter, p8.elevated_exit, p8.critical_enter, p8.critical_exit), (28.0, 34.0, 16.0, 20.0))
-        self.assertEqual((p8.idle_elevated_s, p8.idle_critical_s, p8.budget_elevated_mb, p8.budget_critical_mb), (45, 15, 256, 512))
+        self.assertEqual((p8.default_max_ram_pct, p8.min_leaf_mb, p8.floor_mb, p8.freeze_floor_mb), (91, 96, 128, 32))
+        self.assertEqual((p8.elevated_enter, p8.elevated_exit, p8.critical_enter, p8.critical_exit), (20.0, 26.0, 11.0, 15.0))
+        self.assertEqual((p8.idle_elevated_s, p8.idle_critical_s, p8.budget_elevated_mb, p8.budget_critical_mb), (90, 25, 128, 256))
         self.assertEqual(p8.sweep_budget_mb, 1950)
-        self.assertEqual(P(1024).sweep_budget_mb, 512)
+        self.assertEqual(P(1024).sweep_budget_mb, 384)
         p = P(15800)    # 16 GB M2
         self.assertEqual((p.default_max_ram_pct, p.min_leaf_mb, p.floor_mb, p.freeze_floor_mb), (90, 128, 192, 48))
         self.assertEqual((p.elevated_enter, p.elevated_exit, p.critical_enter, p.critical_exit), (25.0, 30.0, 14.0, 18.0))
@@ -66,8 +66,40 @@ class Profiles(unittest.TestCase):
         self.assertEqual((p64.default_max_ram_pct, p64.min_leaf_mb, p64.floor_mb, p64.freeze_floor_mb), (94, 384, 256, 96))
         self.assertEqual((p64.idle_elevated_s, p64.idle_critical_s, p64.budget_critical_mb, p64.sweep_budget_mb), (120, 45, 1536, 12288))
         self.assertEqual(P(41000).sweep_budget_mb, 10250)
-        for total, pct in ((8192, 88), (8193, 90), (20480, 90), (20481, 92), (40960, 92), (40961, 94)):
+        for total, pct in ((8192, 91), (8193, 90), (20480, 90), (20481, 92), (40960, 92), (40961, 94)):
             self.assertEqual(P(total).default_max_ram_pct, pct, total)
+
+    def test_macbook_neo_8gb_and_low_pcore_safety(self):
+        # A18 Pro (MacBook Neo): 4 E-cores + 2 P-cores -> auto disables session P-core boost.
+        neo = tm.cpu_topology_from_caps([400, 400, 400, 400, 1024, 1024])
+        self.assertEqual(neo, (39, 2))
+        self.assertIsNone(tm.session_uclamp_target("auto", neo))
+        self.assertIsNotNone(tm.session_uclamp_target("on", neo))
+        self.assertIsNone(tm.session_uclamp_target("off", neo))
+        # M2 Pro (8P+4E): auto enables session P-core boost.
+        m2p = tm.cpu_topology_from_caps([440, 440, 440, 440] + [1024] * 8)
+        self.assertEqual(m2p, (42, 8))
+        self.assertIsNotNone(tm.session_uclamp_target("auto", m2p))
+        self.assertIsNone(tm.session_uclamp_target("off", m2p))
+        self.assertEqual(tm.parse_cpulist_count("0-1,4-5"), 4)
+        # 8 GB profile stays calm in auto (no +4% nudge) and reserves 25% of zram.
+        p8 = tm.MemProfile.for_total_mb(7800)
+        t8 = p8.tuned("auto", 1, 2048)
+        self.assertEqual((t8.elevated_enter, t8.idle_elevated_s), (p8.elevated_enter, p8.idle_elevated_s))
+        self.assertEqual(tm.gov_reclaim_chunk(2048 * M, 0.0, 512 * M, "elevated", False, p8), tm.RECLAIM_CHUNK_CALM)
+        swaps = "Filename Type Size Used Priority\n/dev/zram0 partition 3891200 1024000 100\n/swap/swapfile file 16777216 0 10\n"
+        zt, zf = tm.zram_stats_from(swaps)
+        self.assertEqual((zt, zf), (3800, 2800))
+        self.assertEqual(tm.proactive_swap_free_mb(7800, zt, zf), 1850)
+        self.assertEqual(tm.proactive_swap_free_mb(7800, 3800, 900), 0)
+        self.assertEqual(tm.proactive_swap_free_mb(7800, 0, 0), 0)
+        self.assertEqual(tm.proactive_swap_free_mb(16384, 7688, 6400), 6400)
+        # New prefs validate cleanly.
+        self.assertEqual(tm.pref_value("bool", "false"), False)
+        self.assertEqual(tm.pref_value("session_boost", "auto"), "auto")
+        self.assertEqual(tm.pref_value("session_boost", "on"), "on")
+        self.assertEqual(tm.pref_value("session_boost", "off"), "off")
+        self.assertIsNone(tm.pref_value("session_boost", "bogus"))
 
     def test_idle_cap_is_proportional_and_clamped(self):
         p = tm.MemProfile.for_total_mb(16 * 1024)

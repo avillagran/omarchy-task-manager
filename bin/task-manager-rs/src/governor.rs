@@ -164,23 +164,26 @@ impl MemProfile {
     pub fn for_total_mb(total_mb: u64) -> MemProfile {
         let q = total_mb / 4;
         if total_mb <= 8192 {
+            // 8 GB unified-memory laptops (e.g. MacBook Neo): keep calm
+            // thresholds conservative so the machine never gets stuck in
+            // permanent Elevated zram/App-Nap thrashing.
             MemProfile {
                 total_mb,
-                default_max_ram_pct: 88,
-                elevated_enter: 28.0,
-                elevated_exit: 34.0,
-                critical_enter: 16.0,
-                critical_exit: 20.0,
+                default_max_ram_pct: 91,
+                elevated_enter: 20.0,
+                elevated_exit: 26.0,
+                critical_enter: 11.0,
+                critical_exit: 15.0,
                 min_leaf_mb: 96,
                 floor_mb: 128,
-                idle_elevated_s: 45,
-                idle_critical_s: 15,
-                budget_elevated_mb: 256,
-                budget_critical_mb: 512,
-                idle_cap_pct_elevated: 50,
-                idle_cap_pct_critical: 80,
+                idle_elevated_s: 90,
+                idle_critical_s: 25,
+                budget_elevated_mb: 128,
+                budget_critical_mb: 256,
+                idle_cap_pct_elevated: 40,
+                idle_cap_pct_critical: 75,
                 freeze_floor_mb: 32,
-                sweep_budget_mb: q.max(512),
+                sweep_budget_mb: q.max(384),
             }
         } else if total_mb <= 20480 {
             MemProfile {
@@ -274,7 +277,10 @@ impl MemProfile {
                 self.budget_critical_mb = (self.budget_critical_mb / 2).max(256);
             }
             _ => {
-                if self.total_mb <= 20480
+                // Only nudge 16 GB-class machines earlier; 8 GB machines stay
+                // at their calmer thresholds to avoid permanent Elevated churn.
+                if self.total_mb > 8192
+                    && self.total_mb <= 20480
                     && swappiness.is_some_and(|s| s <= 10)
                     && free_swap_mb >= 1024
                 {
@@ -577,6 +583,7 @@ pub fn reclaim_chunk(cur: u64, self_psi: f64, budget_left: u64, level: Level, ge
     }
     let mut max = match level {
         Level::Calm => RECLAIM_CHUNK_CALM,
+        Level::Elevated if p.total_mb <= 8192 => RECLAIM_CHUNK_CALM,
         Level::Elevated => RECLAIM_CHUNK_ELEVATED,
         Level::Critical => RECLAIM_CHUNK_CRITICAL,
     };
@@ -657,21 +664,63 @@ pub fn calm_filecache_reclaim(class: Class, app_focused: bool, p: &MemProfile) -
     }
 }
 
-/// Efficiency-core `cpu.uclamp.max` percentage from per-CPU `cpu_capacity`
-/// readings (ARM64/Apple Silicon heterogeneous P+E topologies). Returns None
-/// when all CPUs are homogeneous.
-///
-/// cpu.uclamp.max is a utilization clamp, not an affinity: it caps the
-/// frequency the group asks for and stops its tasks from counting as too big
-/// for an efficiency core. It does not pin them there.
-pub fn ecore_uclamp_from_caps(caps: &[u64]) -> Option<u32> {
+/// Real fast zram headroom available for proactive background reclaim (MiB).
+/// Never credits disk swapfiles/partitions so proactive reclaim never spills
+/// pages onto SSD. On <= 8 GB machines, reserves 25% (min 256 MiB) of zram
+/// so compressed pools do not starve physical RAM.
+pub fn proactive_swap_free_mb(total_ram_mb: u64, zram_total_mb: u64, zram_free_mb: u64) -> u64 {
+    if zram_total_mb == 0 {
+        return 0;
+    }
+    if total_ram_mb <= 8192 {
+        let reserve = (zram_total_mb / 4).max(256);
+        zram_free_mb.saturating_sub(reserve)
+    } else {
+        zram_free_mb
+    }
+}
+
+/// Efficiency-core `cpu.uclamp.max` percentage and P-core count from per-CPU
+/// `cpu_capacity` readings (ARM64/Apple Silicon heterogeneous P+E topologies).
+/// Returns None when all CPUs are homogeneous.
+pub fn cpu_topology_from_caps(caps: &[u64]) -> Option<(u32, usize)> {
     let min = caps.iter().copied().filter(|&c| c > 0).min()?;
     let max = caps.iter().copied().max()?;
     if min >= max {
         return None;
     }
     let pct = ((min * 100) / max).clamp(25, 65) as u32;
-    Some(pct)
+    let p_cores = caps.iter().filter(|&&c| c * 100 >= max * 85).count();
+    Some((pct, p_cores))
+}
+
+/// Count CPUs in a Linux cpulist string such as `"0-7"` or `"0-1,4-5"`.
+pub fn parse_cpulist_count(s: &str) -> usize {
+    let mut n = 0usize;
+    for part in s.trim().split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                if hi >= lo {
+                    n += hi - lo + 1;
+                }
+            }
+        } else if p.parse::<usize>().is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Efficiency-core `cpu.uclamp.max` percentage from per-CPU `cpu_capacity`
+/// readings (ARM64/Apple Silicon heterogeneous P+E topologies). Returns None
+/// when all CPUs are homogeneous.
+#[cfg(test)]
+pub fn ecore_uclamp_from_caps(caps: &[u64]) -> Option<u32> {
+    cpu_topology_from_caps(caps).map(|(pct, _)| pct)
 }
 
 /// Minimum `sched_util_min` (0..1024) for threads in `session.slice`
@@ -686,6 +735,26 @@ pub fn session_uclamp_min_from_ecore(ecore_pct: Option<u32>) -> Option<u32> {
 
 pub fn session_uclamp_min_units(ecore_pct: Option<u32>) -> Option<u32> {
     session_uclamp_min_from_ecore(ecore_pct).map(|pct| ((pct * 1024 + 50) / 100).min(1024))
+}
+
+/// Resolve the `session.slice` P-core boost target from the user preference
+/// (`auto` | `on` | `off`) and hybrid CPU topology `(ecore_pct, p_cores)`.
+/// In `auto`, skips chips with <= 2 P-cores (e.g. MacBook Neo / A18 Pro 2P+4E)
+/// where pushing all session threads onto the 2 P-cores causes contention and
+/// fanless thermal throttling.
+pub fn session_uclamp_target(mode: &str, topo: Option<(u32, usize)>) -> Option<u32> {
+    let (ecore_pct, p_cores) = topo?;
+    match mode {
+        "off" => None,
+        "on" => session_uclamp_min_units(Some(ecore_pct)),
+        _ => {
+            if p_cores >= 4 {
+                session_uclamp_min_units(Some(ecore_pct))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Collect thread IDs belonging to `session.slice` (compositor, shell, portal).
@@ -757,10 +826,10 @@ fn release_session_task_uclamp(wrote: u32) -> usize {
     n
 }
 
-/// Cached efficiency-core uclamp cap for this machine (None on homogeneous CPUs).
-pub fn ecore_uclamp_pct() -> Option<u32> {
-    static UCLAMP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *UCLAMP.get_or_init(|| {
+/// Cached hybrid CPU topology `(ecore_uclamp_pct, p_cores)` (None on homogeneous CPUs).
+pub fn cpu_topology() -> Option<(u32, usize)> {
+    static TOPO: std::sync::OnceLock<Option<(u32, usize)>> = std::sync::OnceLock::new();
+    *TOPO.get_or_init(|| {
         let mut caps = Vec::new();
         for cpu in 0..256 {
             let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
@@ -772,18 +841,23 @@ pub fn ecore_uclamp_pct() -> Option<u32> {
             };
             caps.push(v);
         }
-        if let Some(pct) = ecore_uclamp_from_caps(&caps) {
-            return Some(pct);
+        if let Some(t) = cpu_topology_from_caps(&caps) {
+            return Some(t);
         }
         // Intel hybrid (12th+ gen P+E cores expose cpu_atom + cpu_core).
         let has_atom = read_trim("/sys/devices/cpu_atom/cpus").is_some_and(|s| !s.is_empty());
-        let has_core = read_trim("/sys/devices/cpu_core/cpus").is_some_and(|s| !s.is_empty());
-        if has_atom && has_core {
-            Some(45)
+        let core_list = read_trim("/sys/devices/cpu_core/cpus").unwrap_or_default();
+        if has_atom && !core_list.is_empty() {
+            Some((45, parse_cpulist_count(&core_list)))
         } else {
             None
         }
     })
+}
+
+/// Cached efficiency-core uclamp cap for this machine (None on homogeneous CPUs).
+pub fn ecore_uclamp_pct() -> Option<u32> {
+    cpu_topology().map(|(pct, _)| pct)
 }
 
 /// CPU QoS gate without memory pressure: hysteresis on CPU pressure
@@ -1534,8 +1608,13 @@ impl Governor {
             return;
         }
         let swp = u32::try_from(vm_swappiness()).ok();
+        let (zram_tot, zram_free) = crate::zram_stats();
+        let proactive_swp = proactive_swap_free_mb(self.profile.total_mb, zram_tot, zram_free);
         let free_swp = swap_free_mb();
-        let p = self.profile.tuned(&mode, swp, free_swp);
+        let reclaim_on = pref_num("govReclaim", 1.0) > 0.0;
+        let app_nap_on = pref_num("govAppNap", 1.0) > 0.0;
+        let session_boost_mode = pref_str("govSessionBoost", "auto");
+        let p = self.profile.tuned(&mode, swp, proactive_swp);
         // TM_GOV_LEVEL pins the level (testing), like the other TM_* knobs.
         let lvl = match std::env::var("TM_GOV_LEVEL").as_deref() {
             Ok("calm") => Level::Calm,
@@ -1562,8 +1641,9 @@ impl Governor {
             }
             self.refault_prev = Some((pages, now));
         }
-        let fc_guard =
-            lvl == Level::Calm && refault_guard(self.fc_guard, self.refault_rate, &mode, swp, free_swp);
+        let fc_guard = reclaim_on
+            && lvl == Level::Calm
+            && refault_guard(self.fc_guard, self.refault_rate, &mode, swp, proactive_swp);
         if fc_guard != self.fc_guard {
             eprintln!(
                 "governor: refault guard {} ({:.1} MiB/s of file cache read back)",
@@ -1573,7 +1653,7 @@ impl Governor {
             self.fc_guard = fc_guard;
         }
         let cpu_psi = cpu_psi_some();
-        let cpu_busy = cpu_busy_next(self.cpu_busy, cpu_psi, &mode);
+        let cpu_busy = app_nap_on && cpu_busy_next(self.cpu_busy, cpu_psi, &mode);
         if cpu_busy != self.cpu_busy {
             eprintln!(
                 "governor: cpu qos {} (cpu pressure {cpu_psi:.0}%)",
@@ -1581,12 +1661,19 @@ impl Governor {
             );
             self.cpu_busy = cpu_busy;
         }
-        let ecore = ecore_uclamp_pct();
+        let topo = cpu_topology();
+        let ecore = topo.map(|(pct, _)| pct);
         let desk = desktop();
         let ours_frozen: BTreeSet<String> = marker_units().into_iter().collect();
 
         let mut limited: Vec<(String, String, u64, u64)> = Vec::new(); // (unit, label, cur, high)
-        let mut budget = if fc_guard { BUDGET_CALM_FILECACHE } else { p.budget(lvl) };
+        let mut budget = if !reclaim_on {
+            0
+        } else if fc_guard {
+            BUDGET_CALM_FILECACHE
+        } else {
+            p.budget(lvl)
+        };
         let mut cands: Vec<Cand> = Vec::new();
         let mut live: BTreeSet<String> = BTreeSet::new();
         // Every live leaf's CPU target (NONE = leave alone), and the
@@ -1617,7 +1704,7 @@ impl Governor {
 
             // CPU QoS target; applied after the loop, where the leaf's
             // group meets the other apps (see plan_cpu_weights).
-            let qos = if desk.blind {
+            let qos = if desk.blind || !app_nap_on {
                 QosTarget::NONE
             } else {
                 let facts = QosFacts {
@@ -1750,8 +1837,9 @@ impl Governor {
         let plan = plan_cpu_weights(&targets, &app_slice);
         let applied = self.apply_qos_plan(&plan, &app_slice);
         // Heterogeneous P+E CPUs: keep session.slice threads (compositor + shell)
-        // above E-core capacity via sched_setattr(2) so EAS places them on P-cores.
-        self.apply_session_task_uclamp(session_uclamp_min_units(ecore_uclamp_pct()));
+        // above E-core capacity via sched_setattr(2) when permitted by pref and
+        // topology (auto-skipped on <= 2 P-core SoCs such as MacBook Neo / A18 Pro).
+        self.apply_session_task_uclamp(session_uclamp_target(&session_boost_mode, topo));
         // (unit, label, weight, uclamp) of the leaves a demotion covers.
         let mut napped: Vec<(String, String, u64, Option<u32>)> = Vec::new();
         for (rel, pids) in &demoted {
@@ -1783,10 +1871,11 @@ impl Governor {
             if budget == 0 {
                 break;
             }
-            // Nowhere to compress into (or a kernel that cannot aim at
-            // anonymous pages): asking would only evict file cache, and
-            // must not use up the leaf's idle allowance either.
-            if !crate::reclaim_possible(c.pol.swappiness, free_swp) {
+            // Calm/Elevated proactive reclaim only targets fast zram headroom
+            // (never spilling to disk swapfile); Critical still allows full swap
+            // so the emergency safety net can prevent OOM lockups.
+            let avail_swp = if lvl == Level::Critical { free_swp } else { proactive_swp };
+            if !crate::reclaim_possible(c.pol.swappiness, avail_swp) {
                 continue;
             }
             let done = self.idle_reclaimed.get(&c.rel).copied().unwrap_or(0);
@@ -2472,11 +2561,11 @@ mod tests {
     #[test]
     fn profiles_scale_with_ram() {
         let p8 = MemProfile::for_total_mb(7800);
-        assert_eq!((p8.default_max_ram_pct, p8.min_leaf_mb, p8.floor_mb, p8.freeze_floor_mb), (88, 96, 128, 32));
-        assert_eq!((p8.elevated_enter, p8.elevated_exit, p8.critical_enter, p8.critical_exit), (28.0, 34.0, 16.0, 20.0));
-        assert_eq!((p8.idle_elevated_s, p8.idle_critical_s, p8.budget_elevated_mb, p8.budget_critical_mb), (45, 15, 256, 512));
+        assert_eq!((p8.default_max_ram_pct, p8.min_leaf_mb, p8.floor_mb, p8.freeze_floor_mb), (91, 96, 128, 32));
+        assert_eq!((p8.elevated_enter, p8.elevated_exit, p8.critical_enter, p8.critical_exit), (20.0, 26.0, 11.0, 15.0));
+        assert_eq!((p8.idle_elevated_s, p8.idle_critical_s, p8.budget_elevated_mb, p8.budget_critical_mb), (90, 25, 128, 256));
         assert_eq!(p8.sweep_budget_mb, 1950);
-        assert_eq!(MemProfile::for_total_mb(1024).sweep_budget_mb, 512);
+        assert_eq!(MemProfile::for_total_mb(1024).sweep_budget_mb, 384);
         let p = MemProfile::for_total_mb(15_800); // 16 GB M2
         assert_eq!((p.default_max_ram_pct, p.min_leaf_mb, p.floor_mb, p.freeze_floor_mb), (90, 128, 192, 48));
         assert_eq!((p.elevated_enter, p.elevated_exit, p.critical_enter, p.critical_exit), (25.0, 30.0, 14.0, 18.0));
@@ -2490,7 +2579,7 @@ mod tests {
         assert_eq!((p64.idle_elevated_s, p64.idle_critical_s, p64.budget_critical_mb, p64.sweep_budget_mb), (120, 45, 1536, 12288));
         assert_eq!(MemProfile::for_total_mb(41_000).sweep_budget_mb, 10250);
         // Tier edges.
-        assert_eq!(MemProfile::for_total_mb(8192).default_max_ram_pct, 88);
+        assert_eq!(MemProfile::for_total_mb(8192).default_max_ram_pct, 91);
         assert_eq!(MemProfile::for_total_mb(8193).default_max_ram_pct, 90);
         assert_eq!(MemProfile::for_total_mb(20480).default_max_ram_pct, 90);
         assert_eq!(MemProfile::for_total_mb(20481).default_max_ram_pct, 92);
@@ -3003,5 +3092,30 @@ mod tests {
         assert_eq!(session_uclamp_min_from_ecore(Some(45)), Some(50));
         assert_eq!(session_uclamp_min_from_ecore(Some(25)), Some(35));
         assert_eq!(session_uclamp_min_from_ecore(Some(80)), Some(75));
+
+        // MacBook Neo (A18 Pro: 4 E-cores + 2 P-cores): auto disables P-core boost
+        // to avoid starving the 2 P-cores and triggering fanless throttling.
+        let neo = cpu_topology_from_caps(&[400, 400, 400, 400, 1024, 1024]);
+        assert_eq!(neo, Some((39, 2)));
+        assert_eq!(session_uclamp_target("auto", neo), None);
+        assert!(session_uclamp_target("on", neo).is_some());
+        assert_eq!(session_uclamp_target("off", neo), None);
+
+        // M2 Pro (4 E-cores + 8 P-cores) and base M-series (4P+4E): auto enables boost.
+        let m2p = cpu_topology_from_caps(&[440, 440, 440, 440, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024]);
+        assert_eq!(m2p, Some((42, 8)));
+        assert!(session_uclamp_target("auto", m2p).is_some());
+        assert_eq!(session_uclamp_target("off", m2p), None);
+        assert_eq!(parse_cpulist_count("0-7"), 8);
+        assert_eq!(parse_cpulist_count("0-1,4-5"), 4);
+
+        // 8 GB profile stays calm in auto (no +4% nudge) and reserves 25% of zram.
+        let base8 = MemProfile::for_total_mb(7800);
+        assert_eq!(base8.tuned("auto", Some(1), 2048), base8);
+        assert_eq!(reclaim_chunk(2048 * MIB, 0.0, 512 * MIB, Level::Elevated, false, &base8), RECLAIM_CHUNK_CALM);
+        assert_eq!(proactive_swap_free_mb(7800, 3800, 3800), 2850);
+        assert_eq!(proactive_swap_free_mb(7800, 3800, 900), 0); // <=25% zram left -> stop
+        assert_eq!(proactive_swap_free_mb(7800, 0, 0), 0); // disk-only swap -> never proactive
+        assert_eq!(proactive_swap_free_mb(16384, 7688, 6400), 6400);
     }
 }

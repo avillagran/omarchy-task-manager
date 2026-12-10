@@ -351,6 +351,18 @@ BarWidget {
     var order = ["auto", "proactive", "conservative", "off"]
     setPref("governorProfile", order[(order.indexOf(root.governorProfile) + 1) % order.length])
   }
+  // Fine-grained governor & low-power toggles (useful on 8 GB / fanless / <=2 P-core laptops).
+  readonly property bool govReclaim: root.pref("govReclaim", true) === true
+  readonly property bool govAppNap: root.pref("govAppNap", true) === true
+  readonly property string govSessionBoost: {
+    var m = root.prefs["govSessionBoost"]
+    return (m === "on" || m === "off") ? m : "auto"
+  }
+  function cycleSessionBoost() {
+    var order = ["auto", "on", "off"]
+    setPref("govSessionBoost", order[(order.indexOf(root.govSessionBoost) + 1) % order.length])
+  }
+  readonly property bool smoothGraphs: root.pref("smoothGraphs", true) === true
 
   // ANR dialog guard mode: auto (RAM-adaptive) / freeze (only while frozen/pressured) / off.
   readonly property string anrMode: {
@@ -700,7 +712,7 @@ BarWidget {
 
   Timer {
     id: gpuTimer
-    interval: 1000
+    interval: root.smoothGraphs ? 1000 : 2000
     repeat: true
     running: root.popupOpen && !root.prefsOpen && root.activeTab === "gpus"
     onTriggered: root.refreshGpus()
@@ -2825,6 +2837,87 @@ BarWidget {
             }
           }
 
+          // Fine-grained governor sub-toggles (hidden when governor is off).
+          RowLayout {
+            visible: root.governorProfile !== "off"
+            width: parent.width
+            spacing: Style.space(8)
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.tr("prefsGovReclaim")
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Button {
+              iconText: root.govReclaim ? root.tr("prefsOn") : root.tr("prefsOff")
+              bordered: true
+              onClicked: root.setPref("govReclaim", !root.govReclaim)
+            }
+          }
+
+          RowLayout {
+            visible: root.governorProfile !== "off"
+            width: parent.width
+            spacing: Style.space(8)
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.tr("prefsGovAppNap")
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Button {
+              iconText: root.govAppNap ? root.tr("prefsOn") : root.tr("prefsOff")
+              bordered: true
+              onClicked: root.setPref("govAppNap", !root.govAppNap)
+            }
+          }
+
+          RowLayout {
+            visible: root.governorProfile !== "off"
+            width: parent.width
+            spacing: Style.space(8)
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.tr("prefsGovSessionBoost")
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Button {
+              iconText: root.tr("boost_" + root.govSessionBoost)
+              bordered: true
+              onClicked: root.cycleSessionBoost()
+            }
+          }
+
+          // Smooth 60 fps graph scroll & gauge animations (off = low-power discrete updates).
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(8)
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.tr("prefsSmoothGraphs")
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Button {
+              iconText: root.smoothGraphs ? root.tr("prefsOn") : root.tr("prefsOff")
+              bordered: true
+              onClicked: root.setPref("smoothGraphs", !root.smoothGraphs)
+            }
+          }
+
           // ANR dialog guard mode (runtime Hyprland IPC, restores original on exit).
           RowLayout {
             width: parent.width
@@ -3059,6 +3152,7 @@ BarWidget {
           sampleSeconds: gpuTimer.interval / 1000
           sampleSeq: root.gpuSampleSeq
           historySlots: root.gpuHistSlots
+          animate: root.smoothGraphs
           cornerRadius: Style.cornerRadius
           bodySize: Style.font.body
           captionSize: Style.font.caption
@@ -3855,6 +3949,7 @@ BarWidget {
             spacing: Style.space(4)
             hist: root.hist
             sampleMs: (root.veilOwner && root.monitorsOpen) ? 1500 : 2000
+            animate: root.smoothGraphs
             showCores: root.pref("graphDetail", false)
             textColor: Color.popups.text
             accentColor: Color.accent
