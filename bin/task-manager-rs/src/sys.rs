@@ -63,6 +63,98 @@ const SYS_SCHED_SETATTR: c_long = 314;
 #[cfg(target_arch = "x86_64")]
 const SYS_SCHED_GETATTR: c_long = 315;
 
+// ioprio_set(2)/ioprio_get(2): NOT in the asm-generic numbering on x86_64.
+#[cfg(target_arch = "x86_64")]
+const SYS_IOPRIO_SET: c_long = 251;
+#[cfg(target_arch = "x86_64")]
+const SYS_IOPRIO_GET: c_long = 252;
+#[cfg(target_arch = "aarch64")]
+const SYS_IOPRIO_SET: c_long = 30;
+#[cfg(target_arch = "aarch64")]
+const SYS_IOPRIO_GET: c_long = 31;
+
+/// `which` argument of ioprio_{get,set}: a single process or thread id.
+pub const IOPRIO_WHO_PROCESS: i32 = 1;
+pub const IOPRIO_CLASS_SHIFT: i32 = 13;
+pub const IOPRIO_CLASS_NONE: i32 = 0;
+pub const IOPRIO_CLASS_RT: i32 = 1;
+pub const IOPRIO_CLASS_BE: i32 = 2;
+pub const IOPRIO_CLASS_IDLE: i32 = 3;
+/// The idle I/O class (level 0): only served when the disk is otherwise idle.
+pub const IOPRIO_IDLE: i32 = ioprio_value(IOPRIO_CLASS_IDLE, 0);
+
+/// `IOPRIO_PRIO_VALUE(class, level)`.
+pub const fn ioprio_value(class: i32, level: i32) -> i32 {
+    (class << IOPRIO_CLASS_SHIFT) | (level & ((1 << IOPRIO_CLASS_SHIFT) - 1))
+}
+
+/// `IOPRIO_PRIO_CLASS(v)`.
+pub const fn ioprio_class(v: i32) -> i32 {
+    (v >> IOPRIO_CLASS_SHIFT) & 0x7
+}
+
+/// A value the kernel accepts from an unprivileged caller for its own UID:
+/// NONE (level 0), BE (levels 0..=7) or IDLE. RT needs CAP_SYS_NICE and is
+/// never written by us (nor restored: we never take over an RT task).
+pub fn ioprio_valid_unprivileged(v: i32) -> bool {
+    if v < 0 {
+        return false;
+    }
+    let level = v & ((1 << IOPRIO_CLASS_SHIFT) - 1);
+    match ioprio_class(v) {
+        IOPRIO_CLASS_NONE => level == 0 && v >> IOPRIO_CLASS_SHIFT == 0,
+        IOPRIO_CLASS_BE => level <= 7 && v >> IOPRIO_CLASS_SHIFT == IOPRIO_CLASS_BE,
+        IOPRIO_CLASS_IDLE => v >> IOPRIO_CLASS_SHIFT == IOPRIO_CLASS_IDLE,
+        _ => false,
+    }
+}
+
+/// I/O priority of one process/thread (`pid` 0 = the calling thread).
+/// Rootless for any task of our own UID.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn ioprio_get(pid: u32) -> Option<i32> {
+    let pid = i32::try_from(pid).ok()?;
+    // SAFETY: plain integer arguments, no pointers.
+    let rc = unsafe { syscall(SYS_IOPRIO_GET, IOPRIO_WHO_PROCESS as c_long, pid as c_long) };
+    if rc < 0 {
+        None
+    } else {
+        i32::try_from(rc).ok()
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn ioprio_get(_pid: u32) -> Option<i32> {
+    None
+}
+
+/// Set the I/O priority of one process/thread (`pid` 0 = the calling
+/// thread). Refuses anything an unprivileged caller could not undo (RT).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn ioprio_set(pid: u32, ioprio: i32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if !ioprio_valid_unprivileged(ioprio) {
+        return false;
+    }
+    // SAFETY: plain integer arguments, no pointers.
+    let rc = unsafe {
+        syscall(
+            SYS_IOPRIO_SET,
+            IOPRIO_WHO_PROCESS as c_long,
+            pid as c_long,
+            ioprio as c_long,
+        )
+    };
+    rc == 0
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn ioprio_set(_pid: u32, _ioprio: i32) -> bool {
+    false
+}
+
 const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
 const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
 const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
@@ -266,4 +358,52 @@ pub fn set_task_uclamp_min(tid: u32, util_min: u32) -> bool {
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn set_task_uclamp_min(_tid: u32, _util_min: u32) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioprio_constants_and_helpers() {
+        assert_eq!(IOPRIO_WHO_PROCESS, 1);
+        assert_eq!(IOPRIO_CLASS_IDLE, 3);
+        assert_eq!(IOPRIO_IDLE, 3 << 13);
+        assert_eq!(IOPRIO_IDLE, 24576);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!((SYS_IOPRIO_SET, SYS_IOPRIO_GET), (251, 252));
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!((SYS_IOPRIO_SET, SYS_IOPRIO_GET), (30, 31));
+        assert_eq!(ioprio_value(IOPRIO_CLASS_BE, 4), (2 << 13) | 4);
+        assert_eq!(ioprio_class(ioprio_value(IOPRIO_CLASS_BE, 4)), IOPRIO_CLASS_BE);
+        assert_eq!(ioprio_class(IOPRIO_IDLE), IOPRIO_CLASS_IDLE);
+        assert_eq!(ioprio_class(0), IOPRIO_CLASS_NONE);
+        assert!(ioprio_valid_unprivileged(0));
+        assert!(ioprio_valid_unprivileged(IOPRIO_IDLE));
+        assert!(ioprio_valid_unprivileged(ioprio_value(IOPRIO_CLASS_BE, 7)));
+        assert!(!ioprio_valid_unprivileged(ioprio_value(IOPRIO_CLASS_RT, 0)));
+        assert!(!ioprio_valid_unprivileged(ioprio_value(IOPRIO_CLASS_NONE, 3)));
+        assert!(!ioprio_valid_unprivileged(-1));
+        assert!(!ioprio_valid_unprivileged(7 << 13));
+        // An RT value is refused before any syscall is made.
+        assert!(!ioprio_set(0, ioprio_value(IOPRIO_CLASS_RT, 0)));
+    }
+
+    /// Round trip on the calling test thread only (pid 0): idle, then back.
+    /// Skipped where a sandbox (seccomp) hides the syscall.
+    #[test]
+    fn ioprio_round_trip_on_own_thread() {
+        let Some(orig) = ioprio_get(0) else {
+            return;
+        };
+        if !ioprio_valid_unprivileged(orig) || !ioprio_set(0, IOPRIO_IDLE) {
+            return;
+        }
+        assert_eq!(ioprio_get(0).map(ioprio_class), Some(IOPRIO_CLASS_IDLE));
+        assert!(ioprio_set(0, orig));
+        // Some kernels report a NONE task as BE/<nice level>: compare classes
+        // loosely, but the idle class must be gone.
+        let back = ioprio_get(0).expect("ioprio_get after restore");
+        assert_ne!(ioprio_class(back), IOPRIO_CLASS_IDLE);
+    }
 }

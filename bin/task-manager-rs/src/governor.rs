@@ -1830,6 +1830,21 @@ fn write_cpu_idle(rel: &str, value: &str) -> bool {
     cg_write(rel, "cpu.idle", value)
 }
 
+/// Target `timerslack_ns` for a hidden, unfocused, non-exempt scope (None =
+/// leave it alone). `on` is the govTimerslack pref: off, nothing is
+/// coalesced and everything owned is restored by `apply_timerslack`.
+pub fn timerslack_want(on: bool, napped: bool, browser_electron: bool, level: Level, idle_s: u64, p: &MemProfile) -> Option<u64> {
+    if !on {
+        None
+    } else if napped || (browser_electron && level == Level::Critical) {
+        Some(TIMERSLACK_NAPPED_NS)
+    } else if browser_electron && level == Level::Elevated && idle_s >= (p.idle_elevated_s / 3).min(20) {
+        Some(TIMERSLACK_ELEVATED_NS)
+    } else {
+        None
+    }
+}
+
 /// Owned per-thread `timerslack_ns` overrides (rootless on user-namespace
 /// Chromium/Electron renderers): `"pid:tid:start"` -> `(orig_ns, wrote_ns)`.
 type OwnedSlack = BTreeMap<String, (u64, u64)>;
@@ -2180,6 +2195,7 @@ pub fn release_all() -> usize {
     // since removed): still restored so an upgrade leaves nothing behind.
     let saved_low = load_saved_u64(&v, "saved_low", "0");
     let saved_ctrl = load_saved_ctrl(&v);
+    let mut lab = PerfLab::load(&v);
     let skip: BTreeSet<String> = marker_units().into_iter().collect();
     let mut rem_saved: Owned = BTreeMap::new();
     let mut rem_cpu: Owned = BTreeMap::new();
@@ -2255,6 +2271,9 @@ pub fn release_all() -> usize {
         n += restored;
         rem_timerslack_tids = rem;
     }
+    if !lab.is_empty() {
+        n += lab.release_all(&mut LiveLab { persist: false });
+    }
     for (rel, (orig, wrote)) in &saved_low {
         if read_mem_low(rel) != Some(*wrote) {
             continue;
@@ -2295,13 +2314,1069 @@ pub fn release_all() -> usize {
         "filecache_guard": false,
         "refault_mb_s": 0.0,
         "cpu_busy": false,
-        "reclaimed_mb": 0
+        "reclaimed_mb": 0,
+        "io_qos_count": 0usize,
+        "io_psi_some10": 0.0,
+        "frame_guard_active": false,
+        "focus_boost_active": lab.saved_power_profile.is_some(),
+        "io_delegated": io_delegated(),
+        "btrfs_root": btrfs_root()
     });
+    lab.write_into(&mut out);
     if !rem_low.is_empty() {
         out["saved_low"] = saved_json(&rem_low);
     }
     let _ = write_state(&out);
     n
+}
+
+// ---------- Performance Lab (v0.6) ----------
+//
+// Four rootless runtime knobs, each one recorded in governor.json with the
+// value it replaced BEFORE it is written, and restored on toggle-off, when
+// the app gets the focus, when the condition clears, and by `release_all`:
+//
+// * govIoQos: background scopes hammering the disk (or any disk-active
+//   background scope under I/O / memory contention) get the idle I/O class
+//   (`io.prio.class` when the io controller is delegated, and ioprio_set(2)
+//   on their own-UID processes, keyed by `pid:start` so a reused pid is
+//   never touched).
+// * govTimerslack: gates the existing timerslack_ns coalescing.
+// * govFrameGuard: runtime Hyprland options only (never the user's files):
+//   direct scanout while enabled, blur/shadows off while the machine is
+//   under load, back 10 s after it calms down.
+// * govFocusBoost: focused app weight 500 instead of 300, and on AC power
+//   only, `balanced` -> `performance` while the foreground keeps the CPUs
+//   busy, back 15 s after it stops (or at once on battery).
+
+/// Focused-app cpu.weight with govFocusBoost on.
+pub const CPU_WEIGHT_FOCUS_BOOST: u64 = 500;
+/// Sustained disk throughput (bytes/s) that marks a background scope as a disk hog.
+pub const IO_HAMMER_BPS: f64 = 4.0 * MIB as f64;
+/// Ticks at or above IO_HAMMER_BPS before a scope counts as hammering.
+pub const IO_HAMMER_TICKS: u32 = 2;
+/// Throughput that makes a background scope worth demoting under contention.
+pub const IO_ACTIVE_BPS: f64 = 512.0 * 1024.0;
+/// System I/O pressure (`some avg10`, %) that counts as contention.
+pub const IO_PSI_QOS: f64 = 2.0;
+/// System I/O pressure that arms the frame guard.
+pub const IO_PSI_FRAME_GUARD: f64 = 5.0;
+/// Own-UID processes demoted per scope, and in total.
+pub const IOPRIO_PIDS_PER_SCOPE: usize = 32;
+const IOPRIO_PIDS_MAX: usize = 1024;
+/// Calm needed before blur/shadows come back.
+pub const FRAME_GUARD_CALM: Duration = Duration::from_secs(10);
+/// Time without foreground CPU load before the power profile comes back.
+pub const FOCUS_BOOST_IDLE: Duration = Duration::from_secs(15);
+/// `powerprofilesctl get` is a Python start-up: asked at most this often.
+const POWER_RECHECK: Duration = Duration::from_secs(30);
+const POWERPROFILESCTL: &str = "/usr/bin/powerprofilesctl";
+
+pub const HYPR_DIRECT_SCANOUT: &str = "render:direct_scanout";
+pub const HYPR_BLUR: &str = "decoration:blur:enabled";
+pub const HYPR_SHADOW: &str = "decoration:shadow:enabled";
+
+/// The only Hyprland options the frame guard touches: (key, bool-typed,
+/// value we hold while it is ours).
+const HYPR_KEYS: &[(&str, bool, i64)] = &[
+    (HYPR_DIRECT_SCANOUT, false, 1),
+    (HYPR_BLUR, true, 0),
+    (HYPR_SHADOW, true, 0),
+];
+
+fn hypr_spec(key: &str) -> Option<(bool, i64)> {
+    HYPR_KEYS.iter().find(|(k, _, _)| *k == key).map(|(_, b, w)| (*b, *w))
+}
+
+/// Range check of a saved original (direct_scanout is 0..=2, the rest bools).
+fn hypr_orig_ok(key: &str, v: i64) -> bool {
+    match hypr_spec(key) {
+        Some((true, _)) => v == 0 || v == 1,
+        Some((false, _)) => (0..=2).contains(&v),
+        None => false,
+    }
+}
+
+/// Runtime Lua for one option (`render:direct_scanout` ->
+/// `hl.config({ render = { direct_scanout = 1 } })`), built from the fixed
+/// key table and an int only.
+pub fn hypr_lua(key: &str, v: i64) -> Option<String> {
+    let (is_bool, _) = hypr_spec(key)?;
+    let val = if is_bool {
+        (if v != 0 { "true" } else { "false" }).to_string()
+    } else {
+        v.clamp(0, 2).to_string()
+    };
+    let parts: Vec<&str> = key.split(':').collect();
+    let (last, path) = parts.split_last()?;
+    let mut s = String::from("hl.config({ ");
+    for p in path {
+        s.push_str(p);
+        s.push_str(" = { ");
+    }
+    s.push_str(&format!("{last} = {val}"));
+    for _ in path {
+        s.push_str(" }");
+    }
+    s.push_str(" })");
+    Some(s)
+}
+
+/// Valid `io.prio.class` policies (Linux 5.14+ blk-ioprio).
+const IO_PRIO_CLASSES: &[&str] = &["no-change", "none-to-rt", "promote-to-rt", "restrict-to-be", "idle"];
+
+/// The four Performance Lab switches (prefs.json, validated as bools).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LabPrefs {
+    pub io_qos: bool,
+    pub timerslack: bool,
+    pub frame_guard: bool,
+    pub focus_boost: bool,
+}
+
+impl LabPrefs {
+    pub const DEFAULT: LabPrefs = LabPrefs { io_qos: true, timerslack: true, frame_guard: false, focus_boost: false };
+
+    pub fn current() -> LabPrefs {
+        let on = |k: &str, d: bool| pref_num(k, if d { 1.0 } else { 0.0 }) > 0.0;
+        let d = LabPrefs::DEFAULT;
+        LabPrefs {
+            io_qos: on("govIoQos", d.io_qos),
+            timerslack: on("govTimerslack", d.timerslack),
+            frame_guard: on("govFrameGuard", d.frame_guard),
+            focus_boost: on("govFocusBoost", d.focus_boost),
+        }
+    }
+}
+
+/// Focused-app weight: 500 with govFocusBoost, 300 otherwise.
+pub fn focus_weight(boost: bool) -> u64 {
+    if boost {
+        CPU_WEIGHT_FOCUS_BOOST
+    } else {
+        CPU_WEIGHT_FOREGROUND
+    }
+}
+
+/// `rbytes + wbytes` summed over every device line of a cgroup `io.stat`
+/// (None when no line carries them).
+pub fn parse_io_stat_bytes(text: &str) -> Option<u64> {
+    let mut total: Option<u64> = None;
+    for line in text.lines() {
+        for tok in line.split_whitespace().skip(1) {
+            let n = tok
+                .strip_prefix("rbytes=")
+                .or_else(|| tok.strip_prefix("wbytes="))
+                .and_then(|v| v.parse::<u64>().ok());
+            if let Some(n) = n {
+                total = Some(total.unwrap_or(0).saturating_add(n));
+            }
+        }
+    }
+    total
+}
+
+/// `read_bytes + write_bytes` of a `/proc/<pid>/io` (bytes that really hit
+/// the block layer, not the page cache).
+pub fn parse_proc_io_bytes(text: &str) -> Option<u64> {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let r = field("read_bytes:");
+    let w = field("write_bytes:");
+    if r.is_none() && w.is_none() {
+        return None;
+    }
+    Some(r.unwrap_or(0).saturating_add(w.unwrap_or(0)))
+}
+
+pub fn round2(x: f64) -> f64 {
+    if x.is_finite() {
+        (x * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+/// System I/O pressure `some avg10` (2 decimals) of a `/proc/pressure/io` text.
+pub fn parse_io_psi_some10(text: &str) -> f64 {
+    round2(psi_some_avg10(text).unwrap_or(0.0).clamp(0.0, 100.0))
+}
+
+fn io_psi_some10() -> f64 {
+    read_trim("/proc/pressure/io").map(|s| parse_io_psi_some10(&s)).unwrap_or(0.0)
+}
+
+/// The filesystem type mounted at `/` (the last mount wins, like the kernel).
+pub fn root_fstype(mounts: &str) -> Option<String> {
+    mounts
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let _dev = it.next()?;
+            let mnt = it.next()?;
+            let fs = it.next()?;
+            (mnt == "/").then(|| fs.to_string())
+        })
+        .last()
+}
+
+fn btrfs_root() -> bool {
+    // /proc/mounts is a symlink (the safe reader never follows one).
+    crate::read_capped("/proc/self/mounts", 256 * 1024)
+        .and_then(|m| root_fstype(&m))
+        .is_some_and(|f| f == "btrfs")
+}
+
+/// The io controller is available to our delegated subtree.
+fn io_delegated() -> bool {
+    has_controller(&user_root(), "cgroup.controllers", "io")
+}
+
+/// One `/sys/class/power_supply` entry: (type, scope, online).
+pub type Supply = (String, Option<String>, Option<u8>);
+
+/// On AC power: a system (non-`Device`) Mains/USB supply is online, or the
+/// machine has no system battery at all (a desktop). A laptop whose adapter
+/// state cannot be read counts as on battery.
+pub fn on_ac_from(supplies: &[Supply]) -> bool {
+    let system = |s: &Supply| s.1.as_deref() != Some("Device");
+    if supplies
+        .iter()
+        .any(|s| system(s) && (s.0 == "Mains" || s.0.starts_with("USB")) && s.2 == Some(1))
+    {
+        return true;
+    }
+    !supplies.iter().any(|s| system(s) && s.0 == "Battery")
+}
+
+fn power_supplies() -> Vec<Supply> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir("/sys/class/power_supply") else {
+        return out;
+    };
+    for e in rd.flatten().take(32) {
+        let dir = e.path();
+        let Some(dir) = dir.to_str() else { continue };
+        let Some(kind) = read_trim(&format!("{dir}/type")) else { continue };
+        let scope = read_trim(&format!("{dir}/scope"));
+        let online = read_trim(&format!("{dir}/online")).and_then(|s| s.parse::<u8>().ok());
+        out.push((kind, scope, online));
+    }
+    out
+}
+
+/// Bytes moved since the previous sample, over the keys present in both
+/// (key 0 = the whole cgroup from io.stat, other keys = pids): a pid that
+/// came or went, or a counter that went backwards, contributes nothing.
+pub fn io_delta_bytes(prev: &BTreeMap<u32, u64>, cur: &BTreeMap<u32, u64>) -> u64 {
+    cur.iter()
+        .filter_map(|(k, c)| prev.get(k).map(|p| c.saturating_sub(*p)))
+        .fold(0u64, |a, b| a.saturating_add(b))
+}
+
+/// Per-scope disk throughput tracker.
+#[derive(Clone, Debug, Default)]
+pub struct IoTrack {
+    last: Option<(Instant, BTreeMap<u32, u64>)>,
+    pub rate_bps: f64,
+    pub hot_ticks: u32,
+}
+
+impl IoTrack {
+    pub fn observe(&mut self, sample: BTreeMap<u32, u64>, now: Instant) {
+        if let Some((at, prev)) = &self.last {
+            let dt = now.duration_since(*at).as_secs_f64();
+            if dt >= 0.2 {
+                self.rate_bps = io_delta_bytes(prev, &sample) as f64 / dt;
+                if self.rate_bps >= IO_HAMMER_BPS {
+                    self.hot_ticks = self.hot_ticks.saturating_add(1);
+                } else {
+                    self.hot_ticks = 0;
+                }
+            } else {
+                return; // too close to the last reading to be a rate
+            }
+        }
+        self.last = Some((now, sample));
+    }
+
+    pub fn hammering(&self) -> bool {
+        self.hot_ticks >= IO_HAMMER_TICKS
+    }
+}
+
+/// Own-UID processes of a scope, the biggest first, at most `cap`.
+fn own_pids(pids: &[u64], cap: usize) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = crate::sys::uid();
+    let mut own: Vec<u32> = pids
+        .iter()
+        .filter_map(|p| u32::try_from(*p).ok())
+        .filter(|p| *p > 0 && fs::metadata(format!("/proc/{p}")).is_ok_and(|m| m.uid() == uid))
+        .collect();
+    if own.len() > cap {
+        own.sort_by_key(|p| std::cmp::Reverse(crate::rss_kb(*p as u64)));
+        own.truncate(cap);
+    }
+    own
+}
+
+/// Disk counters of a scope: io.stat when the io controller is on there,
+/// else `/proc/<pid>/io` of its own-UID processes (resolved into `own`,
+/// reused for ioprio when the scope becomes a target).
+fn io_sample(rel: &str, pids: &[u64], own: &mut Option<Vec<u32>>) -> BTreeMap<u32, u64> {
+    let mut m = BTreeMap::new();
+    if let Some(n) = read_trim(&format!("{CGROOT}{rel}/io.stat")).and_then(|s| parse_io_stat_bytes(&s)) {
+        m.insert(0, n);
+        return m;
+    }
+    for &p in own.get_or_insert_with(|| own_pids(pids, IOPRIO_PIDS_PER_SCOPE)).iter() {
+        if let Some(n) = crate::read_capped(&format!("/proc/{p}/io"), 4096).and_then(|s| parse_proc_io_bytes(&s)) {
+            m.insert(p, n);
+        }
+    }
+    m
+}
+
+/// What the governor knows about one scope, for `io_qos_want`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoFacts {
+    /// The scope or its app holds the focus.
+    pub focused: bool,
+    /// Session, our own daemon, protected comms, `pin` rules, terminals/audio.
+    pub protected: bool,
+    /// Its app has a window on screen.
+    pub visible: bool,
+    /// Some other app holds the focus.
+    pub other_focused: bool,
+    /// >= IO_HAMMER_BPS for IO_HAMMER_TICKS ticks.
+    pub hammering: bool,
+    /// >= IO_ACTIVE_BPS now.
+    pub active: bool,
+    /// Already demoted by us.
+    pub held: bool,
+}
+
+/// Whether a scope should run in the idle I/O class this tick. Never the
+/// focused app nor a protected scope. A disk hog is demoted while another
+/// app has the focus; under contention (I/O pressure or memory level) any
+/// disk-active background scope with no window on screen is. Once demoted it
+/// stays so until it stops hammering AND the system is calm again.
+pub fn io_qos_want(on: bool, f: IoFacts, io_psi: f64, level: Level) -> bool {
+    if !on || f.focused || f.protected {
+        return false;
+    }
+    if f.hammering && (f.other_focused || f.held) {
+        return true;
+    }
+    let contention = io_psi >= IO_PSI_QOS || level != Level::Calm;
+    contention && !f.visible && (f.active || f.held)
+}
+
+/// One scope the I/O QoS wants demoted this tick.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IoTarget {
+    pub pids: Vec<u32>,
+    pub label: String,
+    pub reason: String,
+    pub mb_s: u64,
+}
+
+/// Where the Performance Lab reads and writes; faked in tests.
+pub trait LabBackend {
+    fn io_prio_class_get(&mut self, rel: &str) -> Option<String>;
+    fn io_prio_class_set(&mut self, rel: &str, v: &str) -> bool;
+    fn ioprio_get(&mut self, pid: u32) -> Option<i32>;
+    fn ioprio_set(&mut self, pid: u32, v: i32) -> bool;
+    fn start_time(&mut self, pid: u32) -> Option<u64>;
+    fn hypr_get(&mut self, key: &str) -> Option<i64>;
+    fn hypr_set(&mut self, key: &str, v: i64) -> bool;
+    fn hypr_sig(&mut self) -> Option<String>;
+    fn power_get(&mut self) -> Option<String>;
+    fn power_set(&mut self, profile: &str) -> bool;
+    fn on_ac(&mut self) -> bool;
+    /// Record ownership (governor.json) before a write: false = do not write.
+    fn persist(&mut self, lab: &PerfLab) -> bool;
+}
+
+/// The real system. `persist: false` inside `release_all`, which writes the
+/// remaining state itself once at the end.
+pub struct LiveLab {
+    pub persist: bool,
+}
+
+impl LabBackend for LiveLab {
+    fn io_prio_class_get(&mut self, rel: &str) -> Option<String> {
+        if !crate::cg_path_ok(rel) {
+            return None;
+        }
+        read_trim(&format!("{CGROOT}{rel}/io.prio.class")).filter(|s| IO_PRIO_CLASSES.contains(&s.as_str()))
+    }
+    fn io_prio_class_set(&mut self, rel: &str, v: &str) -> bool {
+        IO_PRIO_CLASSES.contains(&v) && cg_write(rel, "io.prio.class", v)
+    }
+    fn ioprio_get(&mut self, pid: u32) -> Option<i32> {
+        if pid == 0 {
+            return None;
+        }
+        crate::sys::ioprio_get(pid)
+    }
+    fn ioprio_set(&mut self, pid: u32, v: i32) -> bool {
+        pid != 0 && crate::sys::ioprio_set(pid, v)
+    }
+    fn start_time(&mut self, pid: u32) -> Option<u64> {
+        thread_start_time(pid, pid)
+    }
+    fn hypr_get(&mut self, key: &str) -> Option<i64> {
+        match hypr_spec(key)? {
+            (true, _) => crate::hypr::get_option_bool(key).map(i64::from),
+            (false, _) => crate::hypr::get_option_int(key),
+        }
+    }
+    fn hypr_set(&mut self, key: &str, v: i64) -> bool {
+        let Some(lua) = hypr_lua(key, v) else {
+            return false;
+        };
+        // Lua-config Hyprland (0.55+) answers `eval`; older builds only know
+        // `keyword`. Both are runtime-only: nothing is written to any file.
+        crate::hypr::eval(&lua)
+            || (crate::hypr::valid_option(key)
+                && crate::hypr::request_capped(&format!("keyword {key} {v}"), 4096)
+                    .is_some_and(|r| r.trim() == "ok"))
+    }
+    fn hypr_sig(&mut self) -> Option<String> {
+        crate::hypr::instance_signature()
+    }
+    fn power_get(&mut self) -> Option<String> {
+        crate::run_capture(POWERPROFILESCTL, &["get"], 3000, 256)
+            .map(|s| s.trim().to_string())
+            .filter(|s| matches!(s.as_str(), "balanced" | "performance" | "power-saver"))
+    }
+    fn power_set(&mut self, profile: &str) -> bool {
+        matches!(profile, "balanced" | "performance" | "power-saver")
+            && crate::run_capture(POWERPROFILESCTL, &["set", profile], 5000, 256).is_some()
+    }
+    fn on_ac(&mut self) -> bool {
+        on_ac_from(&power_supplies())
+    }
+    fn persist(&mut self, lab: &PerfLab) -> bool {
+        if !self.persist {
+            return true;
+        }
+        let mut v = read_state();
+        lab.write_into(&mut v);
+        write_state(&v)
+    }
+}
+
+fn parse_pid_key(k: &str) -> Option<(u32, u64)> {
+    let (p, s) = k.split_once(':')?;
+    let pid = p.parse::<u32>().ok().filter(|p| *p > 0)?;
+    let start = s.parse::<u64>().ok()?;
+    Some((pid, start))
+}
+
+/// Owned state of the Performance Lab knobs (persisted in governor.json).
+#[derive(Clone, Debug, Default)]
+pub struct PerfLab {
+    /// cgroup -> (io.prio.class before us, value we wrote).
+    pub saved_io_prio: BTreeMap<String, (String, String)>,
+    /// `"pid:start"` -> (ioprio before us, ioprio we wrote).
+    pub saved_ioprio_pids: BTreeMap<String, (i32, i32)>,
+    /// Hyprland option -> its value before us.
+    pub saved_hypr_opts: BTreeMap<String, i64>,
+    /// Compositor instance the saved options belong to.
+    pub hypr_sig: Option<String>,
+    /// Power profile before the focus boost (only ever `balanced`).
+    pub saved_power_profile: Option<String>,
+    pub frame_guard_active: bool,
+    pub focus_boost_active: bool,
+    /// Scopes in the idle I/O class (in memory: for the count and on_focus).
+    io_scopes: BTreeSet<String>,
+    io_scope_keys: BTreeMap<String, BTreeSet<String>>,
+    ioprio_failed: BTreeSet<String>,
+    io_prio_failed: BTreeSet<String>,
+    fg_calm_since: Option<Instant>,
+    fb_idle_since: Option<Instant>,
+    power_checked: Option<Instant>,
+}
+
+impl PerfLab {
+    /// Re-validated from governor.json: anything malformed is dropped.
+    pub fn load(v: &Value) -> PerfLab {
+        let mut lab = PerfLab::default();
+        if let Some(m) = v.get("saved_io_prio").and_then(Value::as_object) {
+            for (k, e) in m.iter().take(1024) {
+                if !crate::cg_path_ok(k) {
+                    continue;
+                }
+                let orig = e.get("orig").and_then(Value::as_str).filter(|o| IO_PRIO_CLASSES.contains(o));
+                let wrote = e.get("wrote").and_then(Value::as_str).filter(|o| IO_PRIO_CLASSES.contains(o));
+                if let (Some(o), Some(w)) = (orig, wrote) {
+                    lab.saved_io_prio.insert(k.clone(), (o.to_string(), w.to_string()));
+                }
+            }
+        }
+        if let Some(m) = v.get("saved_ioprio_pids").and_then(Value::as_object) {
+            for (k, e) in m.iter().take(IOPRIO_PIDS_MAX) {
+                if parse_pid_key(k).is_none() {
+                    continue;
+                }
+                let get = |n: &str| {
+                    e.get(n)
+                        .and_then(Value::as_i64)
+                        .and_then(|x| i32::try_from(x).ok())
+                        .filter(|x| crate::sys::ioprio_valid_unprivileged(*x))
+                };
+                if let (Some(o), Some(w)) = (get("orig"), get("wrote")) {
+                    lab.saved_ioprio_pids.insert(k.clone(), (o, w));
+                }
+            }
+        }
+        if let Some(m) = v.get("saved_hypr_opts").and_then(Value::as_object) {
+            for (k, e) in m {
+                if let Some(o) = e.as_i64().filter(|o| hypr_orig_ok(k, *o)) {
+                    lab.saved_hypr_opts.insert(k.clone(), o);
+                }
+            }
+        }
+        lab.hypr_sig = v
+            .get("saved_hypr_sig")
+            .and_then(Value::as_str)
+            .filter(|s| crate::hypr::valid_signature(s))
+            .map(str::to_string);
+        lab.saved_power_profile = v
+            .get("saved_power_profile")
+            .and_then(Value::as_str)
+            .filter(|p| matches!(*p, "balanced" | "power-saver"))
+            .map(str::to_string);
+        lab.frame_guard_active = false;
+        lab.focus_boost_active = lab.saved_power_profile.is_some();
+        lab
+    }
+
+    /// Ownership fields into a governor.json object.
+    pub fn write_into(&self, v: &mut Value) {
+        let io: Map = self
+            .saved_io_prio
+            .iter()
+            .map(|(k, (o, w))| (k.clone(), json!({"orig": o, "wrote": w})))
+            .collect();
+        let pids: Map = self
+            .saved_ioprio_pids
+            .iter()
+            .map(|(k, (o, w))| (k.clone(), json!({"orig": *o, "wrote": *w})))
+            .collect();
+        let hypr: Map = self.saved_hypr_opts.iter().map(|(k, o)| (k.clone(), Value::from(*o))).collect();
+        v["saved_io_prio"] = Value::Object(io);
+        v["saved_ioprio_pids"] = Value::Object(pids);
+        v["saved_hypr_opts"] = Value::Object(hypr);
+        v["saved_hypr_sig"] = Value::from(self.hypr_sig.clone());
+        v["saved_power_profile"] = Value::from(self.saved_power_profile.clone());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.saved_io_prio.is_empty()
+            && self.saved_ioprio_pids.is_empty()
+            && self.saved_hypr_opts.is_empty()
+            && self.saved_power_profile.is_none()
+    }
+
+    pub fn io_qos_count(&self) -> usize {
+        self.io_scopes.len()
+    }
+
+    pub fn io_held(&self, rel: &str) -> bool {
+        self.io_scopes.contains(rel)
+    }
+
+    // ----- I/O QoS -----
+
+    /// Demote every target, restore every scope that is no longer one.
+    pub fn io_sync<B: LabBackend>(
+        &mut self,
+        b: &mut B,
+        targets: &BTreeMap<String, IoTarget>,
+        events: &mut VecDeque<GovEvent>,
+    ) {
+        let stale: Vec<String> = self
+            .io_scopes
+            .iter()
+            .chain(self.saved_io_prio.keys())
+            .chain(self.io_scope_keys.keys())
+            .filter(|k| !targets.contains_key(*k))
+            .cloned()
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
+        for rel in stale {
+            self.io_release_scope(b, &rel, None);
+        }
+        // Pids owned by no scope (left by a previous run, or the pid moved).
+        let attached: BTreeSet<String> = self.io_scope_keys.values().flatten().cloned().collect();
+        let orphans: Vec<String> =
+            self.saved_ioprio_pids.keys().filter(|k| !attached.contains(*k)).cloned().collect();
+        if !orphans.is_empty() {
+            self.io_restore_keys(b, &orphans);
+            let _ = b.persist(self);
+        }
+        for (rel, t) in targets {
+            self.io_apply_scope(b, rel, t, events);
+        }
+        if self.ioprio_failed.len() > 4096 {
+            self.ioprio_failed.clear();
+        }
+    }
+
+    fn io_apply_scope<B: LabBackend>(
+        &mut self,
+        b: &mut B,
+        rel: &str,
+        t: &IoTarget,
+        events: &mut VecDeque<GovEvent>,
+    ) {
+        let newly = !self.io_scopes.contains(rel);
+        // 1. The scope's own io.prio.class, when the io controller is there.
+        if let Some((_, wrote)) = self.saved_io_prio.get(rel).cloned() {
+            if b.io_prio_class_get(rel).as_deref() != Some(wrote.as_str()) {
+                self.saved_io_prio.remove(rel); // changed by someone else: theirs now
+                let _ = b.persist(self);
+            }
+        } else if !self.io_prio_failed.contains(rel) {
+            if let Some(cur) = b.io_prio_class_get(rel).filter(|c| c != "idle") {
+                self.saved_io_prio.insert(rel.to_string(), (cur, "idle".to_string()));
+                if !b.persist(self) {
+                    self.saved_io_prio.remove(rel);
+                } else if !b.io_prio_class_set(rel, "idle") {
+                    self.saved_io_prio.remove(rel);
+                    self.io_prio_failed.insert(rel.to_string());
+                    let _ = b.persist(self);
+                }
+            }
+        }
+        // 2. ioprio_set(2) on its own-UID processes (pid:start keyed).
+        let mut keys = self.io_scope_keys.remove(rel).unwrap_or_default();
+        let mut gone = Vec::new();
+        for k in &keys {
+            let alive = parse_pid_key(k).is_some_and(|(p, s)| b.start_time(p) == Some(s));
+            let ours = alive
+                && self
+                    .saved_ioprio_pids
+                    .get(k)
+                    .is_some_and(|(_, w)| parse_pid_key(k).and_then(|(p, _)| b.ioprio_get(p)) == Some(*w));
+            if !ours {
+                gone.push(k.clone());
+            }
+        }
+        for k in &gone {
+            keys.remove(k);
+            self.saved_ioprio_pids.remove(k);
+        }
+        let mut pending: Vec<(String, u32, i32)> = Vec::new();
+        for &pid in t.pids.iter().take(IOPRIO_PIDS_PER_SCOPE) {
+            if keys.len() + pending.len() >= IOPRIO_PIDS_PER_SCOPE
+                || self.saved_ioprio_pids.len() + pending.len() >= IOPRIO_PIDS_MAX
+            {
+                break;
+            }
+            let Some(start) = b.start_time(pid) else { continue };
+            let key = format!("{pid}:{start}");
+            if keys.contains(&key) || self.saved_ioprio_pids.contains_key(&key) || self.ioprio_failed.contains(&key) {
+                continue;
+            }
+            let Some(cur) = b.ioprio_get(pid) else {
+                self.ioprio_failed.insert(key);
+                continue;
+            };
+            // Never take over a real-time task (we could not restore it) and
+            // leave one that already runs idle alone (nothing to own).
+            let class = crate::sys::ioprio_class(cur);
+            if class == crate::sys::IOPRIO_CLASS_RT
+                || class == crate::sys::IOPRIO_CLASS_IDLE
+                || !crate::sys::ioprio_valid_unprivileged(cur)
+            {
+                continue;
+            }
+            pending.push((key, pid, cur));
+        }
+        if !pending.is_empty() {
+            for (k, _, orig) in &pending {
+                self.saved_ioprio_pids.insert(k.clone(), (*orig, crate::sys::IOPRIO_IDLE));
+            }
+            if !b.persist(self) {
+                for (k, _, _) in &pending {
+                    self.saved_ioprio_pids.remove(k);
+                }
+            } else {
+                let mut failed = false;
+                for (k, pid, _) in pending {
+                    if b.ioprio_set(pid, crate::sys::IOPRIO_IDLE) {
+                        keys.insert(k);
+                    } else {
+                        failed = true;
+                        self.saved_ioprio_pids.remove(&k);
+                        self.ioprio_failed.insert(k);
+                    }
+                }
+                if failed {
+                    let _ = b.persist(self);
+                }
+            }
+        } else if !gone.is_empty() {
+            let _ = b.persist(self);
+        }
+        let held = !keys.is_empty() || self.saved_io_prio.contains_key(rel);
+        if !keys.is_empty() {
+            self.io_scope_keys.insert(rel.to_string(), keys);
+        }
+        if held {
+            self.io_scopes.insert(rel.to_string());
+            if newly {
+                eprintln!("governor: idle I/O class for {} ({})", t.label, t.reason);
+                push_event(events, "io_idle", &t.label, t.mb_s, &t.reason);
+            }
+        } else {
+            self.io_scopes.remove(rel);
+        }
+    }
+
+    /// Restore the given `pid:start` keys still holding what we wrote;
+    /// failures stay owned for a retry. Returns how many were restored.
+    fn io_restore_keys<B: LabBackend>(&mut self, b: &mut B, keys: &[String]) -> usize {
+        let mut n = 0;
+        for k in keys {
+            let Some((orig, wrote)) = self.saved_ioprio_pids.get(k).copied() else { continue };
+            let Some((pid, start)) = parse_pid_key(k) else {
+                self.saved_ioprio_pids.remove(k);
+                continue;
+            };
+            if b.start_time(pid) != Some(start) || b.ioprio_get(pid) != Some(wrote) {
+                self.saved_ioprio_pids.remove(k); // gone, reused or changed since: not ours
+                continue;
+            }
+            if b.ioprio_set(pid, orig) {
+                self.saved_ioprio_pids.remove(k);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Restore one scope's io.prio.class and process ioprio (plus any owned
+    /// key of a pid in `pids`, e.g. the scope's live pids on focus).
+    /// Returns true when something was restored.
+    pub fn io_release_scope<B: LabBackend>(&mut self, b: &mut B, rel: &str, pids: Option<&BTreeSet<u32>>) -> bool {
+        let mut n = 0;
+        let mut changed = false;
+        if let Some((orig, wrote)) = self.saved_io_prio.get(rel).cloned() {
+            changed = true;
+            if b.io_prio_class_get(rel).as_deref() != Some(wrote.as_str()) {
+                self.saved_io_prio.remove(rel);
+            } else if b.io_prio_class_set(rel, &orig) {
+                self.saved_io_prio.remove(rel);
+                n += 1;
+            }
+        }
+        let mut keys: BTreeSet<String> = self.io_scope_keys.remove(rel).unwrap_or_default();
+        if let Some(pids) = pids {
+            keys.extend(
+                self.saved_ioprio_pids
+                    .keys()
+                    .filter(|k| parse_pid_key(k).is_some_and(|(p, _)| pids.contains(&p)))
+                    .cloned(),
+            );
+        }
+        if !keys.is_empty() {
+            changed = true;
+            let keys: Vec<String> = keys.into_iter().collect();
+            n += self.io_restore_keys(b, &keys);
+            let left: BTreeSet<String> = keys.into_iter().filter(|k| self.saved_ioprio_pids.contains_key(k)).collect();
+            if !left.is_empty() {
+                self.io_scope_keys.insert(rel.to_string(), left);
+            }
+        }
+        if !self.saved_io_prio.contains_key(rel) && !self.io_scope_keys.contains_key(rel) {
+            self.io_scopes.remove(rel);
+        }
+        if changed {
+            let _ = b.persist(self);
+        }
+        n > 0
+    }
+
+    /// Restore every I/O knob we own. Returns how many were restored.
+    pub fn io_release_all<B: LabBackend>(&mut self, b: &mut B) -> usize {
+        let mut n = 0;
+        let rels: Vec<String> = self.saved_io_prio.keys().cloned().collect();
+        for rel in rels {
+            let Some((orig, wrote)) = self.saved_io_prio.get(&rel).cloned() else { continue };
+            if b.io_prio_class_get(&rel).as_deref() != Some(wrote.as_str()) {
+                self.saved_io_prio.remove(&rel);
+            } else if b.io_prio_class_set(&rel, &orig) {
+                self.saved_io_prio.remove(&rel);
+                n += 1;
+            }
+        }
+        let keys: Vec<String> = self.saved_ioprio_pids.keys().cloned().collect();
+        n += self.io_restore_keys(b, &keys);
+        self.io_scope_keys.clear();
+        self.io_scopes = self.saved_io_prio.keys().cloned().collect();
+        self.ioprio_failed.clear();
+        self.io_prio_failed.clear();
+        let _ = b.persist(self);
+        n
+    }
+
+    /// Forget scopes that no longer exist (their settings died with them).
+    pub fn io_retain(&mut self, live: &BTreeSet<String>) {
+        self.io_scopes.retain(|k| live.contains(k));
+        self.io_scope_keys.retain(|k, _| live.contains(k));
+        self.saved_io_prio.retain(|k, _| still_there(k));
+        self.io_prio_failed.retain(|k| live.contains(k));
+    }
+
+    // ----- frame guard -----
+
+    /// Own `key` at its held value. A value changed under us (a config
+    /// reload, the user) is theirs: ownership is dropped, and re-taken at the
+    /// next activation (each tick for direct scanout).
+    fn hypr_hold<B: LabBackend>(&mut self, b: &mut B, key: &str, sig: &str) -> bool {
+        let Some((_, want)) = hypr_spec(key) else {
+            return false;
+        };
+        let Some(live) = b.hypr_get(key) else {
+            return false;
+        };
+        if self.saved_hypr_opts.contains_key(key) {
+            if live == want {
+                return true;
+            }
+            self.saved_hypr_opts.remove(key);
+            let _ = b.persist(self);
+            return false;
+        }
+        if live == want || !hypr_orig_ok(key, live) {
+            return live == want;
+        }
+        let prev_sig = self.hypr_sig.clone();
+        self.saved_hypr_opts.insert(key.to_string(), live);
+        self.hypr_sig = Some(sig.to_string());
+        if !b.persist(self) {
+            self.saved_hypr_opts.remove(key);
+            self.hypr_sig = prev_sig;
+            return false;
+        }
+        if b.hypr_set(key, want) && b.hypr_get(key) == Some(want) {
+            return true;
+        }
+        // Not applied (or not verifiable): put back what we may have changed.
+        let _ = b.hypr_set(key, live);
+        self.saved_hypr_opts.remove(key);
+        let _ = b.persist(self);
+        false
+    }
+
+    /// Give one option back: only if it still holds our value.
+    fn hypr_release<B: LabBackend>(&mut self, b: &mut B, key: &str) -> bool {
+        let Some(orig) = self.saved_hypr_opts.get(key).copied() else {
+            return false;
+        };
+        let Some((_, want)) = hypr_spec(key) else {
+            self.saved_hypr_opts.remove(key);
+            return false;
+        };
+        match b.hypr_get(key) {
+            Some(live) if live == want => {
+                if b.hypr_set(key, orig) {
+                    self.saved_hypr_opts.remove(key);
+                    true
+                } else {
+                    false // kept for a retry
+                }
+            }
+            Some(_) => {
+                self.saved_hypr_opts.remove(key);
+                false
+            }
+            None => false, // compositor not answering: retry later
+        }
+    }
+
+    /// Restore every option we hold (a different compositor instance never
+    /// had our values: those are just forgotten).
+    pub fn hypr_release_all<B: LabBackend>(&mut self, b: &mut B) -> usize {
+        let mut n = 0;
+        if !self.saved_hypr_opts.is_empty() {
+            let sig = b.hypr_sig();
+            if sig.is_some() && sig != self.hypr_sig {
+                self.saved_hypr_opts.clear();
+            } else {
+                let keys: Vec<String> = self.saved_hypr_opts.keys().cloned().collect();
+                for k in keys {
+                    if self.hypr_release(b, &k) {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        if self.saved_hypr_opts.is_empty() {
+            self.hypr_sig = None;
+        }
+        self.frame_guard_active = false;
+        self.fg_calm_since = None;
+        let _ = b.persist(self);
+        n
+    }
+
+    /// One frame guard step. `load`: CPU busy, memory pressure or heavy I/O
+    /// pressure. `calm`: none of them (and I/O pressure low).
+    pub fn frame_guard_tick<B: LabBackend>(
+        &mut self,
+        b: &mut B,
+        on: bool,
+        load: bool,
+        calm: bool,
+        reason: &str,
+        now: Instant,
+        events: &mut VecDeque<GovEvent>,
+    ) {
+        if !on {
+            if !self.saved_hypr_opts.is_empty() || self.frame_guard_active {
+                self.hypr_release_all(b);
+            }
+            return;
+        }
+        let Some(sig) = b.hypr_sig() else {
+            return; // no compositor: nothing to guard
+        };
+        if !self.saved_hypr_opts.is_empty() && self.hypr_sig.as_deref() != Some(sig.as_str()) {
+            // The compositor restarted: our values died with the old instance.
+            self.saved_hypr_opts.clear();
+            self.frame_guard_active = false;
+            self.fg_calm_since = None;
+            self.hypr_sig = None;
+            let _ = b.persist(self);
+        }
+        self.hypr_hold(b, HYPR_DIRECT_SCANOUT, &sig);
+        if load {
+            self.fg_calm_since = None;
+            if !self.frame_guard_active {
+                self.hypr_hold(b, HYPR_BLUR, &sig);
+                self.hypr_hold(b, HYPR_SHADOW, &sig);
+                self.frame_guard_active = true;
+                eprintln!("governor: frame guard on ({reason}): blur and shadows off");
+                push_event(events, "frame_guard", "Hyprland", 0, reason);
+            }
+        } else if self.frame_guard_active {
+            if !calm {
+                self.fg_calm_since = None;
+                return;
+            }
+            let since = *self.fg_calm_since.get_or_insert(now);
+            if now.duration_since(since) >= FRAME_GUARD_CALM {
+                self.hypr_release(b, HYPR_BLUR);
+                self.hypr_release(b, HYPR_SHADOW);
+                let _ = b.persist(self);
+                if !self.saved_hypr_opts.contains_key(HYPR_BLUR) && !self.saved_hypr_opts.contains_key(HYPR_SHADOW) {
+                    self.frame_guard_active = false;
+                    self.fg_calm_since = None;
+                    eprintln!("governor: frame guard off (calm): blur and shadows restored");
+                }
+            }
+        }
+    }
+
+    // ----- focus boost -----
+
+    /// Give the power profile back if it is still the one we set; one that
+    /// was changed since is the user's and is just forgotten.
+    pub fn power_release<B: LabBackend>(&mut self, b: &mut B) -> bool {
+        let Some(orig) = self.saved_power_profile.clone() else {
+            self.focus_boost_active = false;
+            return false;
+        };
+        let mut restored = false;
+        match b.power_get() {
+            Some(cur) if cur == "performance" => {
+                if b.power_set(&orig) {
+                    self.saved_power_profile = None;
+                    restored = true;
+                }
+            }
+            Some(_) => self.saved_power_profile = None,
+            None => {} // daemon unreachable: kept for a retry
+        }
+        self.fb_idle_since = None;
+        self.power_checked = None;
+        self.focus_boost_active = self.saved_power_profile.is_some();
+        let _ = b.persist(self);
+        restored
+    }
+
+    /// One focus boost step. `busy`: the CPUs are contended while an app
+    /// has the focus.
+    pub fn focus_boost_tick<B: LabBackend>(
+        &mut self,
+        b: &mut B,
+        on: bool,
+        busy: bool,
+        app: &str,
+        now: Instant,
+        events: &mut VecDeque<GovEvent>,
+    ) {
+        if !on {
+            if self.saved_power_profile.is_some() {
+                self.power_release(b);
+            }
+            self.focus_boost_active = false;
+            self.fb_idle_since = None;
+            return;
+        }
+        let ac = b.on_ac();
+        if ac && busy {
+            self.fb_idle_since = None;
+            let due = self.power_checked.is_none_or(|t| now.duration_since(t) >= POWER_RECHECK);
+            if self.saved_power_profile.is_none() && due {
+                self.power_checked = Some(now);
+                if b.power_get().as_deref() == Some("balanced") {
+                    self.saved_power_profile = Some("balanced".to_string());
+                    if !b.persist(self) {
+                        self.saved_power_profile = None;
+                    } else if b.power_set("performance") {
+                        eprintln!("governor: focus boost: power profile balanced -> performance");
+                        push_event(events, "focus_boost", app, 0, "ac + cpu busy");
+                    } else {
+                        self.saved_power_profile = None;
+                        let _ = b.persist(self);
+                    }
+                }
+            }
+        } else if self.saved_power_profile.is_some() {
+            if !ac {
+                self.power_release(b);
+            } else {
+                let since = *self.fb_idle_since.get_or_insert(now);
+                if now.duration_since(since) >= FOCUS_BOOST_IDLE {
+                    self.power_release(b);
+                }
+            }
+        }
+        self.focus_boost_active = self.saved_power_profile.is_some();
+    }
+
+    /// Everything back (governor off, daemon start/stop).
+    pub fn release_all<B: LabBackend>(&mut self, b: &mut B) -> usize {
+        let mut n = self.io_release_all(b);
+        n += self.hypr_release_all(b);
+        if self.saved_power_profile.is_some() && self.power_release(b) {
+            n += 1;
+        }
+        self.focus_boost_active = self.saved_power_profile.is_some();
+        n
+    }
 }
 
 // ---------- the controller ----------
@@ -2364,6 +3439,17 @@ pub struct Governor {
     /// Thread identities (`"pid:tid:start"`) where `timerslack_ns` write failed
     /// (e.g. `EPERM` on non-user-namespace threads — never retried).
     timerslack_failed: BTreeSet<String>,
+    /// Performance Lab knobs (I/O QoS, frame guard, focus boost).
+    lab: PerfLab,
+    /// Per-scope disk throughput.
+    io_track: BTreeMap<String, IoTrack>,
+    /// System I/O pressure, `some avg10` (%).
+    io_psi: f64,
+    io_delegated: bool,
+    btrfs_root: bool,
+    /// CPU contention (hysteresis) regardless of App Nap / sched_ext: drives
+    /// the frame guard and the focus boost.
+    cpu_load: bool,
 }
 
 impl Governor {
@@ -2403,6 +3489,12 @@ impl Governor {
             ctrl_failed: BTreeSet::new(),
             session_tid_failed: BTreeSet::new(),
             timerslack_failed: BTreeSet::new(),
+            lab: PerfLab::load(&rem),
+            io_track: BTreeMap::new(),
+            io_psi: 0.0,
+            io_delegated: io_delegated(),
+            btrfs_root: btrfs_root(),
+            cpu_load: false,
         }
     }
 
@@ -2467,9 +3559,10 @@ impl Governor {
         }
         // 3. Immediately boost focused scope if pressured or CPU contended (unless sched_ext).
         if !sched_ext_active() && (self.level != Level::Calm || self.cpu_busy) && pref_num("govAppNap", 1.0) > 0.0 {
+            let w = focus_weight(LabPrefs::current().focus_boost);
             for node in &nodes {
                 if read_cpu_weight(node).is_some() {
-                    let _ = self.apply_cpu_weight(node, Some(CPU_WEIGHT_FOREGROUND));
+                    let _ = self.apply_cpu_weight(node, Some(w));
                 }
             }
         }
@@ -2496,6 +3589,13 @@ impl Governor {
                     woke = true;
                 }
             }
+        }
+        // 5. Give the focused scope its I/O priority back (io.prio.class and
+        // the ioprio of every owned pid in it).
+        if (self.lab.io_held(&rel) || !self.lab.saved_ioprio_pids.is_empty())
+            && self.lab.io_release_scope(&mut LiveLab { persist: true }, &rel, Some(&pids))
+        {
+            woke = true;
         }
         if woke {
             let _ = self.persist();
@@ -2535,6 +3635,10 @@ impl Governor {
             self.nudge = Value::Null;
             self.session_tid_failed.clear();
             self.timerslack_failed.clear();
+            self.io_track.clear();
+            self.cpu_load = false;
+            self.lab.frame_guard_active = false;
+            self.lab.focus_boost_active = self.lab.saved_power_profile.is_some();
             if !self.saved.is_empty()
                 || !self.saved_cpu.is_empty()
                 || !self.saved_cpu_idle.is_empty()
@@ -2543,6 +3647,7 @@ impl Governor {
                 || !self.saved_session_tids.is_empty()
                 || !self.saved_timerslack_tids.is_empty()
                 || !self.saved_ctrl.is_empty()
+                || !self.lab.is_empty()
             {
                 let _ = self.persist();
                 release_all();
@@ -2555,6 +3660,7 @@ impl Governor {
                 self.saved_session_tids = load_saved_session_tids(&rem);
                 self.saved_timerslack_tids = load_saved_timerslack_tids(&rem);
                 self.saved_ctrl = load_saved_ctrl(&rem);
+                self.lab = PerfLab::load(&rem);
                 if self.saved.is_empty()
                     && self.saved_cpu.is_empty()
                     && self.saved_cpu_idle.is_empty()
@@ -2563,6 +3669,7 @@ impl Governor {
                     && self.saved_session_tids.is_empty()
                     && self.saved_timerslack_tids.is_empty()
                     && self.saved_ctrl.is_empty()
+                    && self.lab.is_empty()
                 {
                     eprintln!("governor: disabled by pref, limits released");
                 }
@@ -2576,6 +3683,7 @@ impl Governor {
         let free_swp = swap_free_mb();
         let reclaim_on = pref_num("govReclaim", 1.0) > 0.0;
         let app_nap_on = pref_num("govAppNap", 1.0) > 0.0;
+        let lab = LabPrefs::current();
         let session_boost_mode = pref_str("govSessionBoost", "auto");
         let rules = mem_rules();
         let scx_on = sched_ext_active();
@@ -2638,6 +3746,9 @@ impl Governor {
             );
             self.cpu_busy = cpu_busy;
         }
+        self.cpu_load = cpu_busy_next(self.cpu_load, cpu_psi, &mode);
+        self.io_psi = io_psi_some10();
+        self.io_delegated = io_delegated();
         let topo = cpu_topology();
         let ecore = topo.map(|(pct, _)| pct);
         let desk = desktop();
@@ -2658,6 +3769,8 @@ impl Governor {
         let mut targets: BTreeMap<String, QosTarget> = BTreeMap::new();
         let mut idle_targets: BTreeSet<String> = BTreeSet::new();
         let mut slack_targets: BTreeMap<u32, u64> = BTreeMap::new(); // pid -> target timerslack_ns
+        let mut io_targets: BTreeMap<String, IoTarget> = BTreeMap::new();
+        let io_psi = self.io_psi;
         let mut demoted: Vec<(String, Vec<u64>)> = Vec::new();
         let mut biggest_hog: Option<(u64, String)> = None;
 
@@ -2711,7 +3824,12 @@ impl Governor {
                     exempt_from_nap: exempt_nap,
                     idle_s: idle.as_secs(),
                 };
-                qos_policy(class, lvl, cpu_busy, facts, &p, &mode, ecore)
+                let t = qos_policy(class, lvl, cpu_busy, facts, &p, &mode, ecore);
+                if t.cpu_weight == Some(CPU_WEIGHT_FOREGROUND) {
+                    QosTarget { cpu_weight: Some(focus_weight(lab.focus_boost)), ..t }
+                } else {
+                    t
+                }
             };
             targets.insert(rel.clone(), qos);
             if qos.cpu_weight.is_some_and(|w| w < 100) {
@@ -2738,22 +3856,47 @@ impl Governor {
             // Browser/Electron or napped scopes (works rootlessly on Chromium/
             // Electron sandboxed renderers & Flatpak/bwrap!).
             if !desk.blind && app_nap_on && !exempt_nap && !app_focused && !app_visible {
-                let want_slack = if qos.cpu_weight == Some(CPU_WEIGHT_NAPPED) || (browser_electron && lvl == Level::Critical) {
-                    Some(TIMERSLACK_NAPPED_NS)
-                } else if browser_electron
-                    && lvl == Level::Elevated
-                    && idle.as_secs() >= (p.idle_elevated_s / 3).min(20)
-                {
-                    Some(TIMERSLACK_ELEVATED_NS)
-                } else {
-                    None
-                };
+                let napped = qos.cpu_weight == Some(CPU_WEIGHT_NAPPED);
+                let want_slack = timerslack_want(lab.timerslack, napped, browser_electron, lvl, idle.as_secs(), &p);
                 if let Some(ns) = want_slack {
                     for &pid in &pids {
                         if let Ok(p32) = u32::try_from(pid) {
                             slack_targets.insert(p32, ns);
                         }
                     }
+                }
+            }
+
+            // I/O QoS: background disk hogs (and disk-active background
+            // scopes under contention) run in the idle I/O class.
+            let io_never = app_focused || class == Class::Protected || exempt_nap;
+            if io_never {
+                self.io_track.remove(&rel);
+            } else if lab.io_qos && !desk.blind {
+                let mut own: Option<Vec<u32>> = None;
+                let sample = io_sample(&rel, &pids, &mut own);
+                let tr = self.io_track.entry(rel.clone()).or_default();
+                tr.observe(sample, now);
+                let f = IoFacts {
+                    focused: app_focused,
+                    protected: false,
+                    visible: app_visible,
+                    other_focused: desk.focus.is_some(),
+                    hammering: tr.hammering(),
+                    active: tr.rate_bps >= IO_ACTIVE_BPS,
+                    held: self.lab.io_held(&rel),
+                };
+                if io_qos_want(true, f, io_psi, lvl) {
+                    let mb_s = (tr.rate_bps / MIB as f64).round() as u64;
+                    let reason = if f.hammering {
+                        format!("disk {mb_s} MB/s")
+                    } else if io_psi >= IO_PSI_QOS {
+                        format!("io pressure {io_psi:.1}%")
+                    } else {
+                        lvl.as_str().to_string()
+                    };
+                    let own = own.unwrap_or_else(|| own_pids(&pids, IOPRIO_PIDS_PER_SCOPE));
+                    io_targets.insert(rel.clone(), IoTarget { pids: own, label: lbl.clone(), reason, mb_s });
                 }
             }
 
@@ -2901,6 +4044,35 @@ impl Governor {
         let applied = self.apply_qos_plan(&plan, &idle_targets, &app_slice);
         // Rootless UserNS timerslack_ns coalescing on hidden Browser/Electron renderers.
         self.apply_timerslack(&slack_targets);
+        // Performance Lab: I/O QoS, frame guard, focus boost.
+        let mut live_lab = LiveLab { persist: true };
+        if lab.io_qos {
+            self.lab.io_sync(&mut live_lab, &io_targets, &mut self.events);
+        } else if !self.lab.saved_io_prio.is_empty()
+            || !self.lab.saved_ioprio_pids.is_empty()
+            || self.lab.io_qos_count() > 0
+        {
+            let n = self.lab.io_release_all(&mut live_lab);
+            eprintln!("governor: I/O QoS off, restored {n} I/O priorit(ies)");
+        }
+        if !lab.io_qos {
+            self.io_track.clear();
+        }
+        let fg_load = self.cpu_load || lvl != Level::Calm || io_psi >= IO_PSI_FRAME_GUARD;
+        let fg_calm = !self.cpu_load && lvl == Level::Calm && io_psi < IO_PSI_QOS;
+        let fg_reason = if lvl != Level::Calm {
+            lvl.as_str().to_string()
+        } else if io_psi >= IO_PSI_FRAME_GUARD {
+            format!("io pressure {io_psi:.1}%")
+        } else {
+            format!("cpu pressure {cpu_psi:.0}%")
+        };
+        self.lab
+            .frame_guard_tick(&mut live_lab, lab.frame_guard, fg_load, fg_calm, &fg_reason, now, &mut self.events);
+        let fg_app = desk.focus_comm.clone().unwrap_or_default();
+        let fb_busy = self.cpu_load && desk.focus.is_some();
+        self.lab
+            .focus_boost_tick(&mut live_lab, lab.focus_boost, fb_busy, &fg_app, now, &mut self.events);
         // Heterogeneous P+E CPUs: keep session.slice threads (compositor + shell)
         // above E-core capacity via sched_setattr(2) when permitted by pref and
         // topology (auto-skipped on <= 2 P-core SoCs such as MacBook Neo / A18 Pro).
@@ -2930,6 +4102,8 @@ impl Governor {
         self.idle_reclaimed.retain(|k, _| live.contains(k));
         self.recent_peak.retain(|k, _| live.contains(k));
         self.scope_loop.retain(|k, _| live.contains(k));
+        self.io_track.retain(|k, _| live.contains(k));
+        self.lab.io_retain(&live);
 
         // Proactive reclaim: batch/helper first, then MRU-oldest / longest-idle /
         // biggest cold `inactive_anon`.
@@ -3563,6 +4737,7 @@ impl Governor {
         v["saved_session_uclamp_tids"] = saved_tids_json(&self.saved_session_tids);
         v["saved_timerslack_tids"] = saved_slack_json(&self.saved_timerslack_tids);
         v["saved_ctrl"] = ctrl_json(&self.saved_ctrl);
+        self.lab.write_into(&mut v);
         write_state(&v)
     }
 
@@ -3617,7 +4792,14 @@ impl Governor {
             "refault_mb_s": (self.refault_rate * 10.0).round() / 10.0,
             "cpu_busy": self.cpu_busy,
             "reclaimed_mb": self.reclaimed_total / MIB,
+            "io_qos_count": self.lab.io_qos_count(),
+            "io_psi_some10": round2(self.io_psi),
+            "frame_guard_active": self.lab.frame_guard_active,
+            "focus_boost_active": self.lab.focus_boost_active,
+            "io_delegated": self.io_delegated,
+            "btrfs_root": self.btrfs_root,
         });
+        self.lab.write_into(&mut v);
         if let Some(low) = prev.get("saved_low").filter(|m| m.as_object().is_some_and(|o| !o.is_empty())) {
             v["saved_low"] = low.clone();
         }
@@ -3789,6 +4971,21 @@ pub fn cmd_explain() {
         if st["cpu_busy"].as_bool().unwrap_or(false) { "on" } else { "off" },
         cpu_psi_some(),
         ecore_uclamp_pct().map(|v| format!("{v}%")).unwrap_or_else(|| "homogeneous CPUs".into()),
+    );
+    let lab = LabPrefs::current();
+    let onoff = |b: bool| if b { "on" } else { "off" };
+    println!(
+        "performance lab: io qos {} ({} scope(s) idle, io pressure {:.2}%, io controller {}, btrfs root {})  timerslack {}  frame guard {} ({})  focus boost {} ({})",
+        onoff(lab.io_qos),
+        st["io_qos_count"].as_u64().unwrap_or(0),
+        io_psi_some10(),
+        if io_delegated() { "delegated" } else { "not delegated: per-process ioprio" },
+        if btrfs_root() { "yes" } else { "no" },
+        onoff(lab.timerslack),
+        onoff(lab.frame_guard),
+        if st["frame_guard_active"].as_bool().unwrap_or(false) { "active" } else { "idle" },
+        onoff(lab.focus_boost),
+        if st["focus_boost_active"].as_bool().unwrap_or(false) { "performance profile held" } else { "idle" },
     );
     let root = format!("{}/", user_root());
     let short = |k: &str| k.strip_prefix(&root).unwrap_or(k).to_string();
@@ -3981,7 +5178,13 @@ pub fn status_json() -> String {
         "filecache_guard": v["filecache_guard"].as_bool().unwrap_or(false),
         "refault_mb_s": v["refault_mb_s"].as_f64().filter(|r| r.is_finite()).unwrap_or(0.0).clamp(0.0, 1e6),
         "cpu_busy": v["cpu_busy"].as_bool().unwrap_or(false),
-        "reclaimed_mb": v["reclaimed_mb"].as_u64().unwrap_or(0)
+        "reclaimed_mb": v["reclaimed_mb"].as_u64().unwrap_or(0),
+        "io_qos_count": v["io_qos_count"].as_u64().unwrap_or(0).min(4096),
+        "io_psi_some10": round2(v["io_psi_some10"].as_f64().filter(|r| r.is_finite()).unwrap_or(0.0).clamp(0.0, 100.0)),
+        "frame_guard_active": v["frame_guard_active"].as_bool().unwrap_or(false),
+        "focus_boost_active": v["focus_boost_active"].as_bool().unwrap_or(false),
+        "io_delegated": v["io_delegated"].as_bool().unwrap_or(false),
+        "btrfs_root": v["btrfs_root"].as_bool().unwrap_or(false)
     })
     .to_string()
 }
@@ -4782,5 +5985,615 @@ mod tests {
         assert_eq!(slacks.borrow().get(&(200, 202)), Some(&TIMERSLACK_NAPPED_NS)); // recycled TID untouched!
         let j = json!({"saved_timerslack_tids": saved_slack_json(&saved)});
         assert_eq!(load_saved_timerslack_tids(&j), saved);
+    }
+}
+
+#[cfg(test)]
+mod lab_tests {
+    use super::*;
+    use crate::sys::{ioprio_value, IOPRIO_CLASS_BE, IOPRIO_CLASS_RT, IOPRIO_IDLE};
+
+    const SIG: &str = "abc123_1700000000_42";
+
+    /// In-memory system: every write asserts the ownership it changes was
+    /// persisted first.
+    #[derive(Default)]
+    struct Fake {
+        io_class: BTreeMap<String, String>,
+        ioprio: BTreeMap<u32, i32>,
+        start: BTreeMap<u32, u64>,
+        ioprio_deny: BTreeSet<u32>,
+        hypr: BTreeMap<String, i64>,
+        sig: Option<String>,
+        hypr_fail: bool,
+        power: Option<String>,
+        ac: bool,
+        persisted: Option<PerfLab>,
+        persist_fail: bool,
+        writes: Vec<String>,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            let mut f = Fake { sig: Some(SIG.into()), ac: true, ..Default::default() };
+            f.hypr.insert(HYPR_DIRECT_SCANOUT.into(), 0);
+            f.hypr.insert(HYPR_BLUR.into(), 1);
+            f.hypr.insert(HYPR_SHADOW.into(), 1);
+            f.power = Some("balanced".into());
+            f
+        }
+        fn proc(&mut self, pid: u32, start: u64, prio: i32) {
+            self.start.insert(pid, start);
+            self.ioprio.insert(pid, prio);
+        }
+        fn saved(&self) -> PerfLab {
+            self.persisted.clone().unwrap_or_default()
+        }
+    }
+
+    impl LabBackend for Fake {
+        fn io_prio_class_get(&mut self, rel: &str) -> Option<String> {
+            self.io_class.get(rel).cloned()
+        }
+        fn io_prio_class_set(&mut self, rel: &str, v: &str) -> bool {
+            if v == "idle" {
+                assert_eq!(
+                    self.saved().saved_io_prio.get(rel).map(|(_, w)| w.as_str()),
+                    Some("idle"),
+                    "io.prio.class written before its original was persisted"
+                );
+            }
+            self.writes.push(format!("io.prio.class {rel}={v}"));
+            self.io_class.insert(rel.into(), v.into());
+            true
+        }
+        fn ioprio_get(&mut self, pid: u32) -> Option<i32> {
+            self.ioprio.get(&pid).copied()
+        }
+        fn ioprio_set(&mut self, pid: u32, v: i32) -> bool {
+            if self.ioprio_deny.contains(&pid) || !self.ioprio.contains_key(&pid) {
+                return false;
+            }
+            if v == IOPRIO_IDLE {
+                let key = format!("{pid}:{}", self.start[&pid]);
+                assert!(self.saved().saved_ioprio_pids.contains_key(&key), "ioprio written before persist");
+            }
+            self.writes.push(format!("ioprio {pid}={v}"));
+            self.ioprio.insert(pid, v);
+            true
+        }
+        fn start_time(&mut self, pid: u32) -> Option<u64> {
+            self.start.get(&pid).copied()
+        }
+        fn hypr_get(&mut self, key: &str) -> Option<i64> {
+            self.sig.as_ref()?;
+            self.hypr.get(key).copied()
+        }
+        fn hypr_set(&mut self, key: &str, v: i64) -> bool {
+            if self.hypr_fail || self.sig.is_none() {
+                return false;
+            }
+            let (_, want) = hypr_spec(key).unwrap();
+            if v == want {
+                assert!(self.saved().saved_hypr_opts.contains_key(key), "{key} set before persist");
+            }
+            self.writes.push(format!("hypr {key}={v}"));
+            self.hypr.insert(key.into(), v);
+            true
+        }
+        fn hypr_sig(&mut self) -> Option<String> {
+            self.sig.clone()
+        }
+        fn power_get(&mut self) -> Option<String> {
+            self.power.clone()
+        }
+        fn power_set(&mut self, profile: &str) -> bool {
+            if profile == "performance" {
+                assert!(self.saved().saved_power_profile.is_some(), "profile changed before persist");
+                assert!(self.ac, "power profile changed on battery");
+            }
+            self.writes.push(format!("power {profile}"));
+            self.power = Some(profile.into());
+            true
+        }
+        fn on_ac(&mut self) -> bool {
+            self.ac
+        }
+        fn persist(&mut self, lab: &PerfLab) -> bool {
+            if self.persist_fail {
+                return false;
+            }
+            self.persisted = Some(lab.clone());
+            true
+        }
+    }
+
+    fn rel(name: &str) -> String {
+        format!("{}/app.slice/{name}", user_root())
+    }
+
+    fn target(pids: &[u32]) -> IoTarget {
+        IoTarget { pids: pids.to_vec(), label: "rsync".into(), reason: "disk 40 MB/s".into(), mb_s: 40 }
+    }
+
+    fn be4() -> i32 {
+        ioprio_value(IOPRIO_CLASS_BE, 4)
+    }
+
+    #[test]
+    fn io_stat_and_proc_io_parsing() {
+        let io = "8:0 rbytes=1048576 wbytes=2097152 rios=10 wios=20 dbytes=0 dios=0\n\
+                  259:0 rbytes=100 wbytes=50 rios=1 wios=1 dbytes=9 dios=1\n";
+        assert_eq!(parse_io_stat_bytes(io), Some(1048576 + 2097152 + 150));
+        assert_eq!(parse_io_stat_bytes(""), None);
+        assert_eq!(parse_io_stat_bytes("8:0 rios=1 wios=2"), None);
+        // dbytes (discards) never count.
+        assert_eq!(parse_io_stat_bytes("8:0 rbytes=0 wbytes=0 dbytes=999"), Some(0));
+        let pio = "rchar: 999\nwchar: 999\nsyscr: 1\nsyscw: 1\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 0\n";
+        assert_eq!(parse_proc_io_bytes(pio), Some(12288));
+        assert_eq!(parse_proc_io_bytes("rchar: 5\n"), None);
+    }
+
+    #[test]
+    fn io_pressure_parsing_rounds_to_two_decimals() {
+        let t = "some avg10=2.346 avg60=1.00 avg300=0.50 total=123\nfull avg10=9.99 avg60=0 avg300=0 total=1\n";
+        assert_eq!(parse_io_psi_some10(t), 2.35);
+        assert_eq!(parse_io_psi_some10("full avg10=3.00 avg60=0 avg300=0 total=1"), 0.0);
+        assert_eq!(parse_io_psi_some10(""), 0.0);
+        assert_eq!(parse_io_psi_some10("some avg10=250.0 avg60=0 avg300=0 total=1"), 100.0);
+        assert_eq!(round2(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn root_filesystem_and_ac_power_detection() {
+        let m = "proc /proc proc rw 0 0\n/dev/nvme0n1p2 / btrfs rw,subvol=/@ 0 0\n/dev/nvme0n1p1 /boot vfat rw 0 0\n";
+        assert_eq!(root_fstype(m).as_deref(), Some("btrfs"));
+        assert_eq!(root_fstype("overlay / overlay rw 0 0\n/dev/x / ext4 rw 0 0\n").as_deref(), Some("ext4"));
+        assert_eq!(root_fstype("proc /proc proc rw 0 0\n"), None);
+        let s = |k: &str, scope: Option<&str>, on: Option<u8>| (k.to_string(), scope.map(str::to_string), on);
+        // Desktop: only peripheral (Device-scope) batteries.
+        assert!(on_ac_from(&[s("Battery", Some("Device"), None), s("Battery", Some("Device"), Some(0))]));
+        assert!(on_ac_from(&[]));
+        // Laptop on battery / on the adapter / USB-C PD / unknown adapter state.
+        assert!(!on_ac_from(&[s("Battery", None, None), s("Mains", None, Some(0))]));
+        assert!(on_ac_from(&[s("Battery", None, None), s("Mains", None, Some(1))]));
+        assert!(on_ac_from(&[s("Battery", Some("System"), None), s("USB", None, Some(1))]));
+        assert!(!on_ac_from(&[s("Battery", None, None), s("Mains", None, None)]));
+        // A charging mouse dock is not the machine's adapter.
+        assert!(!on_ac_from(&[s("Battery", None, None), s("USB", Some("Device"), Some(1))]));
+    }
+
+    #[test]
+    fn io_rate_tracking_needs_sustained_hammering() {
+        let t0 = Instant::now();
+        let mut tr = IoTrack::default();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        tr.observe(BTreeMap::from([(10, 0), (11, 0)]), at(0));
+        assert!(!tr.hammering());
+        // 2 s, pid 10 wrote 20 MiB (10 MiB/s), pid 11 vanished, pid 12 is new.
+        tr.observe(BTreeMap::from([(10, 20 * MIB), (12, 900 * MIB)]), at(2));
+        assert!((tr.rate_bps - 10.0 * MIB as f64).abs() < 1.0);
+        assert!(!tr.hammering(), "one hot tick is not sustained");
+        tr.observe(BTreeMap::from([(10, 40 * MIB), (12, 900 * MIB)]), at(4));
+        assert!(tr.hammering());
+        tr.observe(BTreeMap::from([(10, 41 * MIB), (12, 900 * MIB)]), at(6));
+        assert!(!tr.hammering(), "0.5 MiB/s ends the streak");
+        assert!(tr.rate_bps >= IO_ACTIVE_BPS);
+        // A counter going backwards (cgroup recreated) contributes nothing.
+        assert_eq!(io_delta_bytes(&BTreeMap::from([(0, 100)]), &BTreeMap::from([(0, 50)])), 0);
+    }
+
+    #[test]
+    fn io_qos_decision() {
+        let bg = IoFacts { other_focused: true, ..Default::default() };
+        let hog = IoFacts { hammering: true, active: true, ..bg };
+        assert!(io_qos_want(true, hog, 0.0, Level::Calm));
+        assert!(!io_qos_want(false, hog, 9.0, Level::Critical), "pref off");
+        assert!(!io_qos_want(true, IoFacts { focused: true, ..hog }, 9.0, Level::Critical));
+        assert!(!io_qos_want(true, IoFacts { protected: true, ..hog }, 9.0, Level::Critical));
+        // Nobody focused: a hog alone is not demoted, unless already held.
+        let alone = IoFacts { other_focused: false, ..hog };
+        assert!(!io_qos_want(true, alone, 0.0, Level::Calm));
+        assert!(io_qos_want(true, IoFacts { held: true, ..alone }, 0.0, Level::Calm));
+        // Contention: any disk-active hidden background scope.
+        let active = IoFacts { active: true, ..bg };
+        assert!(!io_qos_want(true, active, 1.99, Level::Calm));
+        assert!(io_qos_want(true, active, 2.0, Level::Calm));
+        assert!(io_qos_want(true, active, 0.0, Level::Elevated));
+        assert!(!io_qos_want(true, IoFacts { visible: true, ..active }, 5.0, Level::Critical));
+        assert!(!io_qos_want(true, bg, 5.0, Level::Critical), "no disk activity: left alone");
+        // Held: kept while contended, released once quiet AND calm.
+        let held = IoFacts { held: true, ..bg };
+        assert!(io_qos_want(true, held, 3.0, Level::Calm));
+        assert!(!io_qos_want(true, held, 0.5, Level::Calm));
+    }
+
+    #[test]
+    fn io_qos_applies_idle_records_first_and_restores_on_focus() {
+        let mut f = Fake::new();
+        let r = rel("app-rsync-1.scope");
+        f.io_class.insert(r.clone(), "no-change".into());
+        f.proc(100, 5000, 0);
+        f.proc(101, 5001, be4());
+        f.proc(102, 5002, ioprio_value(IOPRIO_CLASS_RT, 0)); // never taken over
+        f.proc(103, 5003, IOPRIO_IDLE); // already idle: nothing to own
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let targets = BTreeMap::from([(r.clone(), target(&[100, 101, 102, 103]))]);
+        lab.io_sync(&mut f, &targets, &mut ev);
+        assert_eq!(f.io_class[&r], "idle");
+        assert_eq!(f.ioprio[&100], IOPRIO_IDLE);
+        assert_eq!(f.ioprio[&101], IOPRIO_IDLE);
+        assert_eq!(f.ioprio[&102], ioprio_value(IOPRIO_CLASS_RT, 0));
+        assert_eq!(lab.io_qos_count(), 1);
+        assert_eq!(lab.saved_io_prio[&r], ("no-change".to_string(), "idle".to_string()));
+        assert_eq!(lab.saved_ioprio_pids["100:5000"], (0, IOPRIO_IDLE));
+        assert_eq!(lab.saved_ioprio_pids["101:5001"], (be4(), IOPRIO_IDLE));
+        assert!(!lab.saved_ioprio_pids.contains_key("102:5002"));
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "io_idle");
+        assert_eq!(ev[0].mb, 40);
+        // Next tick: still a target, no new event, no rewrite.
+        let n = f.writes.len();
+        lab.io_sync(&mut f, &targets, &mut ev);
+        assert_eq!((ev.len(), f.writes.len()), (1, n));
+        // Focus: everything back at once.
+        assert!(lab.io_release_scope(&mut f, &r, Some(&BTreeSet::from([100, 101]))));
+        assert_eq!(f.io_class[&r], "no-change");
+        assert_eq!(f.ioprio[&100], 0);
+        assert_eq!(f.ioprio[&101], be4());
+        assert_eq!(lab.io_qos_count(), 0);
+        assert!(lab.is_empty());
+        assert!(f.saved().is_empty(), "restoration persisted");
+    }
+
+    #[test]
+    fn io_qos_never_restores_reused_or_changed_pids() {
+        let mut f = Fake::new();
+        let r = rel("app-build-2.scope");
+        f.proc(200, 7000, 0);
+        f.proc(201, 7001, 0);
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), target(&[200, 201]))]), &mut ev);
+        // pid 200 exited and was reused; pid 201 was re-niced by the user.
+        f.proc(200, 9999, IOPRIO_IDLE);
+        f.ioprio.insert(201, be4());
+        // Calm again / pref off: no targets.
+        lab.io_sync(&mut f, &BTreeMap::new(), &mut ev);
+        assert_eq!(f.ioprio[&200], IOPRIO_IDLE, "a reused pid is never touched");
+        assert_eq!(f.ioprio[&201], be4(), "a value changed since is theirs");
+        assert!(lab.is_empty());
+        assert_eq!(lab.io_qos_count(), 0);
+    }
+
+    #[test]
+    fn io_qos_caps_pids_and_rolls_back_when_persist_fails() {
+        let mut f = Fake::new();
+        let r = rel("app-many-3.scope");
+        let pids: Vec<u32> = (1000..1100).collect();
+        for &p in &pids {
+            f.proc(p, p as u64, 0);
+        }
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        f.persist_fail = true;
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), target(&pids))]), &mut ev);
+        assert!(lab.is_empty() && f.writes.is_empty(), "nothing written without recorded ownership");
+        assert_eq!(lab.io_qos_count(), 0);
+        assert!(ev.is_empty());
+        f.persist_fail = false;
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), target(&pids))]), &mut ev);
+        assert_eq!(lab.saved_ioprio_pids.len(), IOPRIO_PIDS_PER_SCOPE);
+        // A denied pid (EPERM: not ours) is dropped and not retried.
+        let mut g = Fake::new();
+        g.proc(5, 5, 0);
+        g.ioprio_deny.insert(5);
+        let mut lab2 = PerfLab::default();
+        lab2.io_sync(&mut g, &BTreeMap::from([(r.clone(), target(&[5]))]), &mut ev);
+        assert!(lab2.saved_ioprio_pids.is_empty());
+        assert!(lab2.ioprio_failed.contains("5:5"));
+    }
+
+    #[test]
+    fn io_qos_toggle_off_restores_everything() {
+        let mut f = Fake::new();
+        let (a, b) = (rel("app-a-1.scope"), rel("app-b-2.scope"));
+        f.io_class.insert(a.clone(), "restrict-to-be".into());
+        f.proc(300, 1, be4());
+        f.proc(301, 2, 0);
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        lab.io_sync(
+            &mut f,
+            &BTreeMap::from([(a.clone(), target(&[300])), (b.clone(), target(&[301]))]),
+            &mut ev,
+        );
+        assert_eq!(lab.io_qos_count(), 2);
+        assert_eq!(lab.io_release_all(&mut f), 3);
+        assert_eq!(f.io_class[&a], "restrict-to-be");
+        assert_eq!((f.ioprio[&300], f.ioprio[&301]), (be4(), 0));
+        assert_eq!(lab.io_qos_count(), 0);
+        assert!(lab.is_empty() && f.saved().is_empty());
+    }
+
+    #[test]
+    fn lab_state_round_trips_and_is_validated() {
+        let mut lab = PerfLab::default();
+        let r = rel("app-x-9.scope");
+        lab.saved_io_prio.insert(r.clone(), ("no-change".into(), "idle".into()));
+        lab.saved_ioprio_pids.insert("42:777".into(), (be4(), IOPRIO_IDLE));
+        lab.saved_hypr_opts.insert(HYPR_BLUR.into(), 1);
+        lab.saved_hypr_opts.insert(HYPR_DIRECT_SCANOUT.into(), 2);
+        lab.hypr_sig = Some(SIG.into());
+        lab.saved_power_profile = Some("balanced".into());
+        let mut v = json!({});
+        lab.write_into(&mut v);
+        let back = PerfLab::load(&crate::json::from_str(&v.to_string()).unwrap());
+        assert_eq!(back.saved_io_prio, lab.saved_io_prio);
+        assert_eq!(back.saved_ioprio_pids, lab.saved_ioprio_pids);
+        assert_eq!(back.saved_hypr_opts, lab.saved_hypr_opts);
+        assert_eq!(back.hypr_sig.as_deref(), Some(SIG));
+        assert_eq!(back.saved_power_profile.as_deref(), Some("balanced"));
+        assert!(back.focus_boost_active);
+        let bad = crate::json::from_str(
+            r#"{"saved_io_prio": {"/etc": {"orig": "no-change", "wrote": "idle"}},
+                "saved_ioprio_pids": {"0:1": {"orig": 0, "wrote": 24576}, "7:x": {"orig": 0, "wrote": 24576},
+                                      "8:1": {"orig": 8192, "wrote": 24576}},
+                "saved_hypr_opts": {"misc:vfr": 1, "decoration:blur:enabled": 5},
+                "saved_hypr_sig": "../../etc",
+                "saved_power_profile": "performance"}"#,
+        )
+        .unwrap();
+        let b = PerfLab::load(&bad);
+        assert!(b.is_empty(), "{b:?}");
+        assert!(b.hypr_sig.is_none() && !b.focus_boost_active);
+    }
+
+    #[test]
+    fn hypr_runtime_lua_is_built_from_the_key_table_only() {
+        assert_eq!(
+            hypr_lua(HYPR_DIRECT_SCANOUT, 1).as_deref(),
+            Some("hl.config({ render = { direct_scanout = 1 } })")
+        );
+        assert_eq!(
+            hypr_lua(HYPR_BLUR, 0).as_deref(),
+            Some("hl.config({ decoration = { blur = { enabled = false } } })")
+        );
+        assert_eq!(
+            hypr_lua(HYPR_SHADOW, 1).as_deref(),
+            Some("hl.config({ decoration = { shadow = { enabled = true } } })")
+        );
+        assert_eq!(hypr_lua("misc:enable_anr_dialog", 0), None);
+        assert_eq!(hypr_lua(HYPR_DIRECT_SCANOUT, 99).as_deref(), Some("hl.config({ render = { direct_scanout = 2 } })"));
+        for (k, _, _) in HYPR_KEYS {
+            assert!(crate::hypr::valid_option(k));
+            assert!(crate::hypr::safe_command(&hypr_lua(k, 1).unwrap()));
+        }
+    }
+
+    #[test]
+    fn frame_guard_transitions_and_exact_restore() {
+        let mut f = Fake::new();
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // On, calm: only direct scanout.
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(0), &mut ev);
+        assert_eq!(f.hypr[HYPR_DIRECT_SCANOUT], 1);
+        assert_eq!(f.hypr[HYPR_BLUR], 1);
+        assert!(!lab.frame_guard_active && ev.is_empty());
+        assert_eq!(f.saved().saved_hypr_opts.get(HYPR_DIRECT_SCANOUT), Some(&0));
+        assert_eq!(f.saved().hypr_sig.as_deref(), Some(SIG));
+        // Load: blur and shadows off, one event.
+        lab.frame_guard_tick(&mut f, true, true, false, "cpu pressure 40%", at(2), &mut ev);
+        assert_eq!((f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]), (0, 0));
+        assert!(lab.frame_guard_active);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "frame_guard");
+        lab.frame_guard_tick(&mut f, true, true, false, "x", at(4), &mut ev);
+        assert_eq!(ev.len(), 1);
+        // Calm for less than 10 s, interrupted, then 10 s.
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(6), &mut ev);
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(14), &mut ev);
+        assert!(lab.frame_guard_active);
+        lab.frame_guard_tick(&mut f, true, false, false, "", at(15), &mut ev); // not calm: timer reset
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(16), &mut ev);
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(25), &mut ev);
+        assert!(lab.frame_guard_active);
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(26), &mut ev);
+        assert!(!lab.frame_guard_active);
+        assert_eq!((f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]), (1, 1));
+        assert_eq!(f.hypr[HYPR_DIRECT_SCANOUT], 1, "direct scanout stays while the guard is on");
+        // Toggle off: everything back, map cleared.
+        lab.frame_guard_tick(&mut f, true, true, false, "x", at(30), &mut ev);
+        lab.frame_guard_tick(&mut f, false, true, false, "x", at(32), &mut ev);
+        assert_eq!(f.hypr[HYPR_DIRECT_SCANOUT], 0);
+        assert_eq!((f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]), (1, 1));
+        assert!(lab.saved_hypr_opts.is_empty() && !lab.frame_guard_active);
+        assert!(f.saved().saved_hypr_opts.is_empty() && f.saved().hypr_sig.is_none());
+    }
+
+    #[test]
+    fn frame_guard_respects_user_changes_and_compositor_restarts() {
+        let mut f = Fake::new();
+        f.hypr.insert(HYPR_SHADOW.into(), 0); // user runs without shadows
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t0 = Instant::now();
+        lab.frame_guard_tick(&mut f, true, true, false, "x", t0, &mut ev);
+        assert!(lab.saved_hypr_opts.contains_key(HYPR_BLUR));
+        assert!(!lab.saved_hypr_opts.contains_key(HYPR_SHADOW), "already off: nothing to own");
+        // The user turns blur back on by hand: theirs, never reverted by release.
+        f.hypr.insert(HYPR_BLUR.into(), 1);
+        lab.hypr_release_all(&mut f);
+        assert_eq!(f.hypr[HYPR_BLUR], 1);
+        assert_eq!(f.hypr[HYPR_SHADOW], 0);
+        assert_eq!(f.hypr[HYPR_DIRECT_SCANOUT], 0, "ours, restored");
+        // A new compositor instance never had our values: forgotten, not written.
+        lab.frame_guard_tick(&mut f, true, true, false, "x", t0, &mut ev);
+        assert!(!lab.saved_hypr_opts.is_empty());
+        f.sig = Some("def456_1700000001_7".into());
+        f.hypr.insert(HYPR_DIRECT_SCANOUT.into(), 1);
+        let n = f.writes.len();
+        lab.hypr_release_all(&mut f);
+        assert_eq!(f.writes.len(), n);
+        assert!(lab.saved_hypr_opts.is_empty());
+        // A failed set leaves no ownership behind.
+        let mut g = Fake::new();
+        g.hypr_fail = true;
+        let mut lab2 = PerfLab::default();
+        lab2.frame_guard_tick(&mut g, true, true, false, "x", t0, &mut ev);
+        assert!(lab2.saved_hypr_opts.is_empty() && g.saved().saved_hypr_opts.is_empty());
+    }
+
+    #[test]
+    fn focus_boost_only_on_ac_and_restores_cleanly() {
+        let mut f = Fake::new();
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Off: never touches the profile.
+        lab.focus_boost_tick(&mut f, false, true, "firefox", at(0), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        // On battery: never.
+        f.ac = false;
+        lab.focus_boost_tick(&mut f, true, true, "firefox", at(0), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        assert!(f.writes.is_empty());
+        // On AC + busy: balanced -> performance, original recorded first.
+        f.ac = true;
+        lab.focus_boost_tick(&mut f, true, true, "firefox", at(1), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("performance"));
+        assert!(lab.focus_boost_active);
+        assert_eq!(f.saved().saved_power_profile.as_deref(), Some("balanced"));
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "focus_boost");
+        assert_eq!(ev[0].app, "firefox");
+        // 15 s without load (a busy tick in between resets the timer).
+        lab.focus_boost_tick(&mut f, true, false, "", at(2), &mut ev);
+        lab.focus_boost_tick(&mut f, true, true, "", at(10), &mut ev);
+        lab.focus_boost_tick(&mut f, true, false, "", at(11), &mut ev);
+        lab.focus_boost_tick(&mut f, true, false, "", at(25), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("performance"));
+        lab.focus_boost_tick(&mut f, true, false, "", at(26), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        assert!(!lab.focus_boost_active && lab.saved_power_profile.is_none());
+        assert!(f.saved().saved_power_profile.is_none());
+        // Unplugged while boosted: back at once.
+        lab.focus_boost_tick(&mut f, true, true, "", at(100), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("performance"));
+        f.ac = false;
+        lab.focus_boost_tick(&mut f, true, true, "", at(101), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        // Toggle off while boosted: back at once.
+        f.ac = true;
+        lab.focus_boost_tick(&mut f, true, true, "", at(200), &mut ev);
+        assert!(lab.focus_boost_active);
+        lab.focus_boost_tick(&mut f, false, true, "", at(201), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        assert!(!lab.focus_boost_active);
+    }
+
+    #[test]
+    fn focus_boost_leaves_user_profiles_alone() {
+        let mut f = Fake::new();
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t0 = Instant::now();
+        // Already performance / power-saver: nothing to own.
+        f.power = Some("power-saver".into());
+        lab.focus_boost_tick(&mut f, true, true, "", t0, &mut ev);
+        assert!(f.writes.is_empty() && !lab.focus_boost_active);
+        // Rechecked only after POWER_RECHECK (powerprofilesctl is slow).
+        f.power = Some("balanced".into());
+        lab.focus_boost_tick(&mut f, true, true, "", t0 + Duration::from_secs(5), &mut ev);
+        assert!(f.writes.is_empty());
+        lab.focus_boost_tick(&mut f, true, true, "", t0 + POWER_RECHECK, &mut ev);
+        assert_eq!(f.power.as_deref(), Some("performance"));
+        // The user picks power-saver while boosted: theirs, not overwritten.
+        f.power = Some("power-saver".into());
+        let n = f.writes.len();
+        lab.release_all(&mut f);
+        assert_eq!(f.writes.len(), n);
+        assert_eq!(f.power.as_deref(), Some("power-saver"));
+        assert!(lab.saved_power_profile.is_none());
+    }
+
+    #[test]
+    fn release_all_restores_every_lab_knob() {
+        let mut f = Fake::new();
+        let r = rel("app-hog-5.scope");
+        f.proc(400, 1, 0);
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t0 = Instant::now();
+        lab.io_sync(&mut f, &BTreeMap::from([(r, target(&[400]))]), &mut ev);
+        lab.frame_guard_tick(&mut f, true, true, false, "x", t0, &mut ev);
+        lab.focus_boost_tick(&mut f, true, true, "", t0, &mut ev);
+        assert!(!lab.is_empty());
+        // 1 ioprio + 3 hypr options + 1 power profile.
+        assert_eq!(lab.release_all(&mut f), 5);
+        assert!(lab.is_empty());
+        assert_eq!(f.ioprio[&400], 0);
+        assert_eq!(
+            (f.hypr[HYPR_DIRECT_SCANOUT], f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]),
+            (0, 1, 1)
+        );
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        assert!(!lab.frame_guard_active && !lab.focus_boost_active);
+        assert_eq!(lab.io_qos_count(), 0);
+    }
+
+    #[test]
+    fn timerslack_pref_gates_coalescing_and_off_restores_all() {
+        let p = MemProfile::for_total_mb(16 * 1024);
+        assert_eq!(timerslack_want(true, true, false, Level::Calm, 0, &p), Some(TIMERSLACK_NAPPED_NS));
+        assert_eq!(timerslack_want(true, false, true, Level::Critical, 0, &p), Some(TIMERSLACK_NAPPED_NS));
+        assert_eq!(timerslack_want(true, false, true, Level::Elevated, 3600, &p), Some(TIMERSLACK_ELEVATED_NS));
+        assert_eq!(timerslack_want(true, false, false, Level::Critical, 3600, &p), None);
+        for lvl in [Level::Calm, Level::Elevated, Level::Critical] {
+            for napped in [false, true] {
+                assert_eq!(timerslack_want(false, napped, true, lvl, 3600, &p), None);
+            }
+        }
+        // Off = no targets: every owned thread goes back (apply_timerslack
+        // releases all non-targeted entries through this path).
+        let saved: OwnedSlack = BTreeMap::from([
+            ("10:10:100".to_string(), (50_000, TIMERSLACK_NAPPED_NS)),
+            ("11:11:110".to_string(), (60_000, TIMERSLACK_ELEVATED_NS)),
+        ]);
+        let live = std::cell::RefCell::new(BTreeMap::from([(10u32, TIMERSLACK_NAPPED_NS), (11, TIMERSLACK_ELEVATED_NS)]));
+        let (n, rem) = release_timerslack_tids_with(
+            &saved,
+            |p, _| Some(p as u64 * 10),
+            |p, _| live.borrow().get(&p).copied(),
+            |p, _, v| {
+                live.borrow_mut().insert(p, v);
+                true
+            },
+        );
+        assert_eq!((n, rem.len()), (2, 0));
+        let live = live.into_inner();
+        assert_eq!((live[&10], live[&11]), (50_000, 60_000));
+    }
+
+    #[test]
+    fn focus_weight_and_lab_defaults() {
+        assert_eq!(focus_weight(false), CPU_WEIGHT_FOREGROUND);
+        assert_eq!(focus_weight(true), 500);
+        let d = LabPrefs::DEFAULT;
+        assert!(d.io_qos && d.timerslack && !d.frame_guard && !d.focus_boost);
+    }
+
+    #[test]
+    fn status_json_exposes_lab_fields() {
+        // Field names the UI reads; values re-validated by status_json.
+        let v = crate::json::from_str(&status_json()).unwrap();
+        for k in ["io_qos_count", "io_psi_some10", "frame_guard_active", "focus_boost_active", "io_delegated", "btrfs_root"] {
+            assert!(v.get(k).is_some(), "{k} missing");
+        }
     }
 }

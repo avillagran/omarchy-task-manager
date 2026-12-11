@@ -142,6 +142,42 @@ fn run_bounded(prog: &str, args: &[&str], secs: u64) -> bool {
     }
 }
 
+/// Run a helper with a deadline and return its stdout (at most `cap` bytes)
+/// when it exits successfully. Absolute paths only: no PATH lookup.
+fn run_capture(prog: &str, args: &[&str], timeout_ms: u64, cap: usize) -> Option<String> {
+    use std::io::Read;
+    if !prog.starts_with('/') || !std::path::Path::new(prog).is_file() {
+        return None;
+    }
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut out = Vec::new();
+    child.stdout.take()?.take(cap as u64).read_to_end(&mut out).ok()?;
+    String::from_utf8(out).ok()
+}
+
 #[derive(Clone)]
 struct Win {
     pid: u64,
@@ -3148,6 +3184,12 @@ const PREF_KEYS: &[(&str, &str)] = &[
     ("governorProfile", "gov_profile"),
     ("govReclaim", "bool"),
     ("govAppNap", "bool"),
+    // Performance Lab (v0.6): rootless runtime knobs, restored on toggle-off,
+    // on focus and on exit. Defaults live in governor::LabPrefs.
+    ("govIoQos", "bool"),
+    ("govTimerslack", "bool"),
+    ("govFrameGuard", "bool"),
+    ("govFocusBoost", "bool"),
     ("govSessionBoost", "session_boost"),
     ("smoothGraphs", "bool"),
     ("anrMode", "anr_mode"),
@@ -5016,6 +5058,33 @@ mod tests {
         assert!(pref_value("ram", "100").is_none());
         assert!(pref_value("cpu", "0").is_some());
         assert!(super::PREF_KEYS.contains(&("autoOpenOnPressure", "bool")));
+    }
+
+    #[test]
+    fn performance_lab_prefs_are_validated_bools() {
+        for key in ["govIoQos", "govTimerslack", "govFrameGuard", "govFocusBoost"] {
+            let (_, kind) = super::PREF_KEYS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .unwrap_or_else(|| panic!("{key} not registered"));
+            assert_eq!(*kind, "bool", "{key}");
+            assert_eq!(pref_value(kind, "1").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(pref_value(kind, "true").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(pref_value(kind, "0").and_then(|v| v.as_bool()), Some(false));
+            assert_eq!(pref_value(kind, "false").and_then(|v| v.as_bool()), Some(false));
+            assert!(pref_value(kind, "on").is_none());
+            assert!(pref_value(kind, "2").is_none());
+            assert!(pref_value(kind, "").is_none());
+        }
+        // Defaults: I/O QoS and timer coalescing on, frame guard and focus boost off.
+        let d = crate::governor::LabPrefs::DEFAULT;
+        assert!(d.io_qos && d.timerslack && !d.frame_guard && !d.focus_boost);
+    }
+
+    #[test]
+    fn run_capture_refuses_relative_programs() {
+        assert!(crate::run_capture("powerprofilesctl", &["get"], 100, 64).is_none());
+        assert!(crate::run_capture("/nonexistent/powerprofilesctl", &["get"], 100, 64).is_none());
     }
 
     #[test]

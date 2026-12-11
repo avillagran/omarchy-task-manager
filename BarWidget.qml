@@ -110,6 +110,12 @@ BarWidget {
   property int govTimerslackCount: 0
   property int govCpuIdleCount: 0
   property bool govSchedExt: false
+  property int govIoQosCount: 0
+  property real govIoPsiSome10: 0.0
+  property bool govFrameGuardActive: false
+  property bool govFocusBoostActive: false
+  property bool govIoDelegated: false
+  property bool govBtrfsRoot: false
   property var govLimitedByUnit: ({})
   property var govNappedByUnit: ({})
   property bool govHasEcoNap: false
@@ -153,7 +159,10 @@ BarWidget {
     else if (ev.kind === "throttle") body = root.trFmt("govEvThrottle", root.fmtMem(ev.mb || 0))
     else if (ev.kind === "filecache") body = root.trFmt("govEvFilecache", root.fmtMem(ev.mb || 0))
     else if (ev.kind === "unnap") body = root.tr("govEvUnnap")
-    else body = ev.kind
+    else if (ev.kind === "io_idle") body = root.tr("govEvIoIdle")
+    else if (ev.kind === "frame_guard") body = root.tr("govEvFrameGuard")
+    else if (ev.kind === "focus_boost") body = root.tr("govEvFocusBoost")
+    else body = String(ev.kind)
     var r = ev.reason ? (" (" + ev.reason + ")") : ""
     return (app ? (app + " · ") : "") + body + r
   }
@@ -217,6 +226,15 @@ BarWidget {
     if (root.govFilecacheGuard) {
       parts.push(root.tr("govCacheGuard") + " (" + root.govRefaultMbS.toFixed(1) + " MB/s)")
     }
+    if (root.govFrameGuardActive) {
+      parts.push(root.tr("govFrameGuardActive"))
+    }
+    if (root.govFocusBoostActive) {
+      parts.push(root.tr("govFocusBoostActive"))
+    }
+    if (root.govIoQosCount > 0) {
+      parts.push(root.trFmt("stackIoQos", root.govIoQosCount))
+    }
     if (parts.length > 0) {
       var savedMb = root.compSavedMb()
       if (savedMb >= 64) parts.push(root.trFmt("memSaved", root.fmtMem(savedMb), root.compRatio().toFixed(1)))
@@ -261,6 +279,12 @@ BarWidget {
     if (root.umaGpuMb >= 64) aux.push("UMA GPU " + root.fmtMem(root.umaGpuMb))
     if (root.govTimerslackCount > 0) aux.push("timerslack: " + root.govTimerslackCount + " threads")
     if (root.govCpuIdleCount > 0) aux.push("SCHED_IDLE: " + root.govCpuIdleCount)
+    if (root.govIoQosCount > 0) aux.push("I/O QoS: " + root.govIoQosCount)
+    if (root.govIoPsiSome10 >= 0.5) aux.push("I/O PSI " + root.govIoPsiSome10.toFixed(1))
+    if (root.govFrameGuardActive) aux.push("Frame-Guard")
+    if (root.govFocusBoostActive) aux.push("Focus Boost")
+    if (root.govIoDelegated) aux.push("+io")
+    if (root.govBtrfsRoot) aux.push("btrfs")
     if (root.govSchedExt) aux.push("sched_ext active")
     lines.push(aux.join("  ·  "))
     if (root.govLimited.length > 0) {
@@ -474,6 +498,10 @@ BarWidget {
     var order = ["auto", "on", "off"]
     setPref("govSessionBoost", order[(order.indexOf(root.govSessionBoost) + 1) % order.length])
   }
+  readonly property bool govIoQos: root.pref("govIoQos", true) === true
+  readonly property bool govTimerslack: root.pref("govTimerslack", true) === true
+  readonly property bool govFrameGuard: root.pref("govFrameGuard", false) === true
+  readonly property bool govFocusBoost: root.pref("govFocusBoost", false) === true
   readonly property bool smoothGraphs: root.pref("smoothGraphs", true) === true
 
   // ANR dialog guard mode: auto (RAM-adaptive) / freeze (only while frozen/pressured) / off.
@@ -739,6 +767,46 @@ BarWidget {
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
       onClicked: chip.clicked()
+    }
+  }
+  // Two-line setting row (title + subtle description) with an On/Off Chip toggle.
+  component ToggleRow: RowLayout {
+    id: trRow
+    property string title: ""
+    property string desc: ""
+    property bool checked: false
+    signal toggled()
+    width: parent ? parent.width : 0
+    spacing: Style.space(8)
+    ColumnLayout {
+      Layout.fillWidth: true
+      spacing: 1
+      Text {
+        textFormat: Text.PlainText
+        Layout.fillWidth: true
+        text: trRow.title
+        color: Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        font.bold: true
+        wrapMode: Text.WordWrap
+      }
+      Text {
+        textFormat: Text.PlainText
+        visible: trRow.desc !== ""
+        Layout.fillWidth: true
+        text: trRow.desc
+        color: root.dimText(0.60)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption - 1
+        wrapMode: Text.WordWrap
+      }
+    }
+    Chip {
+      Layout.alignment: Qt.AlignVCenter
+      label: trRow.checked ? root.tr("prefsOn") : root.tr("prefsOff")
+      active: trRow.checked
+      onClicked: trRow.toggled()
     }
   }
   // Clickable column title; fixed trailing arrow slot keeps right-aligned
@@ -1477,9 +1545,19 @@ BarWidget {
       root.govStallSomeMs = (g.stall_ms_5m && g.stall_ms_5m.some) ? g.stall_ms_5m.some : 0
       root.govStallFullMs = (g.stall_ms_5m && g.stall_ms_5m.full) ? g.stall_ms_5m.full : 0
       root.govNudge = (g.nudge && typeof g.nudge === "object" && g.nudge.kind) ? g.nudge : null
-      root.govTimerslackCount = g.timerslack_count || 0
-      root.govCpuIdleCount = g.cpu_idle_count || 0
+      root.govTimerslackCount = (typeof g.timerslack_count === "number" && isFinite(g.timerslack_count) && g.timerslack_count > 0)
+                                ? Math.round(g.timerslack_count) : 0
+      root.govCpuIdleCount = (typeof g.cpu_idle_count === "number" && isFinite(g.cpu_idle_count) && g.cpu_idle_count > 0)
+                             ? Math.round(g.cpu_idle_count) : 0
       root.govSchedExt = g.sched_ext === true
+      root.govIoQosCount = (typeof g.io_qos_count === "number" && isFinite(g.io_qos_count) && g.io_qos_count > 0)
+                           ? Math.round(g.io_qos_count) : 0
+      root.govIoPsiSome10 = (typeof g.io_psi_some10 === "number" && isFinite(g.io_psi_some10) && g.io_psi_some10 > 0)
+                            ? g.io_psi_some10 : 0.0
+      root.govFrameGuardActive = g.frame_guard_active === true
+      root.govFocusBoostActive = g.focus_boost_active === true
+      root.govIoDelegated = g.io_delegated === true
+      root.govBtrfsRoot = g.btrfs_root === true
       var limArr = Array.isArray(g.limited) ? g.limited : []
       var napArr = Array.isArray(g.napped) ? g.napped : []
       root.govLimited = limArr
@@ -2848,6 +2926,8 @@ BarWidget {
             Layout.preferredHeight: 24
             readonly property bool acting: root.govLimited.length > 0 || root.govNapped.length > 0
                                            || root.govFilecacheGuard || root.govCpuBusy
+                                           || root.govFrameGuardActive || root.govFocusBoostActive
+                                           || root.govIoQosCount > 0
                                            || root.governorLevel !== "calm" || root.govNudge !== null
             radius: Style.cornerRadius - 2
             color: acting
@@ -3288,6 +3368,162 @@ BarWidget {
               iconText: root.tr("boost_" + root.govSessionBoost)
               bordered: true
               onClicked: root.cycleSessionBoost()
+            }
+          }
+
+          // Performance Lab: v0.6 runtime tuning toggles for live A/B benchmarking
+          // + compact 1-line Runtime Stack status strip.
+          Rectangle {
+            id: perfLabCard
+            width: parent.width
+            implicitHeight: perfLabCol.implicitHeight + Style.space(16)
+            radius: Style.cornerRadius - 2
+            color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
+            border.color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.14)
+            border.width: 1
+
+            Column {
+              id: perfLabCol
+              width: parent.width - Style.space(16)
+              anchors.centerIn: parent
+              spacing: Style.space(8)
+
+              RowLayout {
+                width: parent.width
+                spacing: Style.space(6)
+                Text {
+                  textFormat: Text.PlainText
+                  Layout.fillWidth: true
+                  text: root.tr("perfLabTitle")
+                  color: Color.accent
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.tr("perfLabHint")
+                  color: root.dimText(0.55)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                }
+              }
+
+              // Compact 1-line Runtime Stack status strip showing live badges.
+              Rectangle {
+                id: runtimeStackStrip
+                width: parent.width
+                height: 24
+                radius: Style.cornerRadius - 4
+                clip: true
+                color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
+                readonly property bool hasAnyBadge: root.govSchedExt || root.govIoDelegated
+                                                    || root.govIoQosCount > 0 || root.govFrameGuardActive
+                                                    || root.govFocusBoostActive || root.govBtrfsRoot
+
+                RowLayout {
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(6)
+                  anchors.rightMargin: Style.space(6)
+                  spacing: Style.space(4)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.tr("perfLabStack")
+                    color: root.dimText(0.60)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption - 1
+                    font.bold: true
+                  }
+                  Pill {
+                    visible: root.govSchedExt
+                    label: "sched_ext"
+                    tint: Color.accent
+                  }
+                  Pill {
+                    visible: root.govIoDelegated
+                    label: "+io"
+                    tint: Color.accent
+                  }
+                  Pill {
+                    visible: root.govIoQosCount > 0
+                    label: root.trFmt("stackIoQos", root.govIoQosCount)
+                    tint: root.govIoPsiSome10 >= 10.0 ? Color.warning : Color.accent
+                  }
+                  Pill {
+                    visible: root.govFrameGuardActive
+                    label: root.tr("stackFrameGuard")
+                    tint: Color.warning
+                  }
+                  Pill {
+                    visible: root.govFocusBoostActive
+                    label: root.tr("stackBoost")
+                    tint: Color.accent
+                  }
+                  Pill {
+                    visible: root.govBtrfsRoot
+                    label: "btrfs"
+                    tint: root.dimText(0.75)
+                  }
+                  Text {
+                    visible: !runtimeStackStrip.hasAnyBadge
+                    textFormat: Text.PlainText
+                    text: root.tr("perfLabStackIdle")
+                    color: root.dimText(0.50)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption - 1
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                  }
+                  Item {
+                    visible: runtimeStackStrip.hasAnyBadge
+                    Layout.fillWidth: true
+                    height: 1
+                  }
+                  Text {
+                    visible: root.govIoPsiSome10 >= 0.5
+                    textFormat: Text.PlainText
+                    text: "I/O PSI " + root.govIoPsiSome10.toFixed(1)
+                    color: root.govIoPsiSome10 >= 10.0 ? Color.warning : root.dimText(0.58)
+                    font.family: root.iconFont
+                    font.pixelSize: Style.font.caption - 1
+                  }
+                }
+              }
+
+              Rectangle {
+                width: parent.width
+                height: 1
+                color: root.dimText(0.10)
+              }
+
+              ToggleRow {
+                title: root.tr("prefsGovIoQos")
+                desc: root.tr("prefsGovIoQosDesc")
+                checked: root.govIoQos
+                onToggled: root.setPref("govIoQos", !root.govIoQos)
+              }
+
+              ToggleRow {
+                title: root.tr("prefsGovTimerslack")
+                desc: root.tr("prefsGovTimerslackDesc")
+                checked: root.govTimerslack
+                onToggled: root.setPref("govTimerslack", !root.govTimerslack)
+              }
+
+              ToggleRow {
+                title: root.tr("prefsGovFrameGuard")
+                desc: root.tr("prefsGovFrameGuardDesc")
+                checked: root.govFrameGuard
+                onToggled: root.setPref("govFrameGuard", !root.govFrameGuard)
+              }
+
+              ToggleRow {
+                title: root.tr("prefsGovFocusBoost")
+                desc: root.tr("prefsGovFocusBoostDesc")
+                checked: root.govFocusBoost
+                onToggled: root.setPref("govFocusBoost", !root.govFocusBoost)
+              }
             }
           }
 

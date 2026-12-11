@@ -760,6 +760,441 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(slacks[(200, 201)], 50000)
         self.assertEqual(slacks[(200, 202)], tm.TIMERSLACK_NAPPED_NS)
 
+    def test_v06_perf_lab_prefs_and_defaults(self):
+        for key in ("govIoQos", "govTimerslack", "govFrameGuard", "govFocusBoost"):
+            self.assertEqual(tm.PREF_KEYS.get(key), "bool")
+            self.assertIs(tm.pref_value("bool", "true"), True)
+            self.assertIs(tm.pref_value("bool", "false"), False)
+            self.assertIs(tm.pref_value("bool", "1"), True)
+            self.assertIs(tm.pref_value("bool", "0"), False)
+            self.assertIsNone(tm.pref_value("bool", "maybe"))
+        # Clean prefs.json -> defaults: govIoQos=True, govTimerslack=True, govFrameGuard=False, govFocusBoost=False.
+        tm.state_dir().remove(tm.PREFS)
+        self.assertTrue(tm.pref_num("govIoQos", 1.0) > 0.0)
+        self.assertTrue(tm.pref_num("govTimerslack", 1.0) > 0.0)
+        self.assertFalse(tm.pref_num("govFrameGuard", 0.0) > 0.0)
+        self.assertFalse(tm.pref_num("govFocusBoost", 0.0) > 0.0)
+        # Round-trip through cmd_pref + read_prefs.
+        tm.cmd_pref("govIoQos", "0")
+        tm.cmd_pref("govTimerslack", "false")
+        tm.cmd_pref("govFrameGuard", "true")
+        tm.cmd_pref("govFocusBoost", "1")
+        prefs = tm.read_prefs()
+        self.assertIs(prefs["govIoQos"], False)
+        self.assertIs(prefs["govTimerslack"], False)
+        self.assertIs(prefs["govFrameGuard"], True)
+        self.assertIs(prefs["govFocusBoost"], True)
+        tm.state_dir().remove(tm.PREFS)
+
+    def test_v06_io_stat_pressure_mounts_and_policy_parsers(self):
+        # io.stat multi-device parsing
+        io_stat = (
+            "259:0 rbytes=1048576 wbytes=2097152 rios=10 wios=20 dbytes=0 dios=0\n"
+            "8:0 rbytes=524288 wbytes=524288 rios=4 wios=4\n"
+        )
+        self.assertEqual(tm.parse_io_stat(io_stat), 4 * tm.MIB)
+        self.assertIsNone(tm.parse_io_stat(""))
+        self.assertIsNone(tm.parse_io_stat("garbage\n"))
+
+        # /proc/<pid>/io parsing (uses read_bytes + write_bytes, ignores rchar/wchar)
+        proc_io = (
+            "rchar: 999999999\nwchar: 888888888\n"
+            "syscr: 100\nsyscw: 200\n"
+            "read_bytes: 2097152\nwrite_bytes: 3145728\ncancelled_write_bytes: 0\n"
+        )
+        self.assertEqual(tm.parse_proc_io(proc_io), 5 * tm.MIB)
+        self.assertIsNone(tm.parse_proc_io("rchar: 123\n"))
+
+        # /proc/pressure/io parsing via io_psi_some()
+        with patch.object(tm, "read_trim", return_value="some avg10=3.456 avg60=1.20 avg300=0.40 total=99\n"):
+            self.assertAlmostEqual(tm.io_psi_some(), 3.456, places=3)
+        with patch.object(tm, "read_trim", return_value=None):
+            self.assertEqual(tm.io_psi_some(), 0.0)
+
+        # io_delegated detection
+        with patch.object(tm, "read_trim", return_value="cpuset cpu io memory pids"):
+            self.assertTrue(tm.io_delegated())
+        with patch.object(tm, "read_trim", return_value="cpu memory pids"):
+            self.assertFalse(tm.io_delegated())
+
+        # btrfs_root detection
+        self.assertTrue(tm.parse_btrfs_root(
+            "rootfs / rootfs rw 0 0\n/dev/nvme0n1p2 / btrfs rw,relatime 0 0\n"))
+        self.assertFalse(tm.parse_btrfs_root(
+            "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n/dev/nvme0n1p3 /home btrfs rw 0 0\n"))
+        self.assertFalse(tm.parse_btrfs_root(""))
+
+        # Disk rate & io_qos_should_idle policy
+        self.assertAlmostEqual(tm.io_rate_mb_s(0, 8 * tm.MIB, 2.0), 4.0)
+        self.assertEqual(tm.io_rate_mb_s(100, 50, 2.0), 0.0)
+        self.assertEqual(tm.io_rate_mb_s(0, 100, 0.0), 0.0)
+        # Focused / visible interactive / protected / exempt are never throttled.
+        self.assertIsNone(tm.io_qos_should_idle("foreground", "critical", True, True, False, 50.0, 20.0))
+        self.assertIsNone(tm.io_qos_should_idle("interactive", "critical", False, True, False, 50.0, 20.0))
+        self.assertIsNone(tm.io_qos_should_idle("protected", "critical", False, False, False, 50.0, 20.0))
+        self.assertIsNone(tm.io_qos_should_idle("batch", "critical", False, False, True, 50.0, 20.0))
+        # Background scope hammering >= 4 MB/s triggers even at calm + 0 PSI.
+        self.assertIsNotNone(tm.io_qos_should_idle("interactive", "calm", False, False, False, 4.0, 0.0))
+        self.assertIsNone(tm.io_qos_should_idle("interactive", "calm", False, False, False, 3.9, 0.0))
+        # IO PSI >= 2.0 or level != calm triggers background/idle scopes.
+        self.assertIsNotNone(tm.io_qos_should_idle("batch", "calm", False, False, False, 0.0, 2.0))
+        self.assertIsNotNone(tm.io_qos_should_idle("helper", "elevated", False, False, False, 0.0, 0.0))
+
+    def test_v06_io_qos_apply_focus_restore_and_release(self):
+        root = tm.user_root()
+        rel = root + "/app.slice/app-indexer.scope"
+        disk = {}
+        live_io_prio = {rel: "no-change"}
+        # Include 35 own-UID PIDs + 1 non-owned PID to verify 32-PID cap & own-UID guard.
+        own_pids = list(range(5000, 5035))
+        other_pid = 6000
+        live_ioprio = {p: 0 for p in own_pids + [other_pid]}
+        live_starts = {p: 10000 + p for p in own_pids + [other_pid]}
+
+        def fake_read_trim(path, *a):
+            if path == tm.CGROOT + rel + "/io.prio.class":
+                return live_io_prio.get(rel)
+            if path == tm.CGROOT + root + "/cgroup.controllers":
+                return "cpu io memory pids"
+            if path == "/proc/mounts":
+                return "/dev/nvme0n1p2 / btrfs rw 0 0\n"
+            return None
+
+        def fake_cg_write(r, name, val):
+            if name == "io.prio.class":
+                live_io_prio[r] = val
+                return True
+            return False
+
+        def fake_ioprio_set(pid, val):
+            live_ioprio[pid] = val
+            return True
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(tm, "gov_state", side_effect=lambda: dict(disk)))
+            stack.enter_context(patch.object(tm, "gov_write_state", side_effect=lambda v: disk.clear() or disk.update(v) or True))
+            stack.enter_context(patch.object(tm, "read_trim", side_effect=fake_read_trim))
+            stack.enter_context(patch.object(tm, "cg_write", side_effect=fake_cg_write))
+            stack.enter_context(patch.object(tm, "owned_by_us", side_effect=lambda p: p != other_pid))
+            stack.enter_context(patch.object(tm, "start_time", side_effect=lambda p: live_starts.get(p)))
+            stack.enter_context(patch.object(tm, "ioprio_get", side_effect=lambda p: live_ioprio.get(p)))
+            stack.enter_context(patch.object(tm, "ioprio_set", side_effect=fake_ioprio_set))
+            stack.enter_context(patch.object(tm, "proc_cgroup", return_value=(rel, "app-indexer.scope")))
+            stack.enter_context(patch.object(tm, "unit_procs", return_value=[other_pid] + own_pids))
+            stack.enter_context(patch.object(tm, "comm", return_value="indexer"))
+            stack.enter_context(patch.object(tm, "read_scope_stat", return_value={"active_anon": 0}))
+            stack.enter_context(patch.object(tm, "cg_int", return_value=None))
+            stack.enter_context(patch.object(tm, "marker_units", return_value=[]))
+            stack.enter_context(patch.object(tm.sys, "stderr", unittest.mock.Mock()))
+
+            gov = tm.Governor()
+            self.assertTrue(gov.io_delegated)
+            self.assertTrue(gov.btrfs_root)
+
+            # Apply IO QoS to hammering background scope.
+            gov._apply_io_qos({rel: ("indexer", [other_pid] + own_pids, 12.4, "12.4 MB/s")})
+            self.assertEqual(live_io_prio[rel], "idle")
+            self.assertEqual(gov.saved_io_prio[rel], ("no-change", "idle"))
+            # Up to 32 own-UID PIDs throttled, other-UID PID untouched.
+            self.assertEqual(len(gov.saved_ioprio_pids), 32)
+            self.assertEqual(live_ioprio[other_pid], 0)
+            self.assertEqual(live_ioprio[5000], tm.IOPRIO_CLASS_IDLE)
+            self.assertEqual(live_ioprio[5031], tm.IOPRIO_CLASS_IDLE)
+            self.assertEqual(live_ioprio[5032], 0)
+            self.assertEqual(gov._io_qos_count(), 1)
+            self.assertTrue(any(e["kind"] == "io_idle" and e["app"] == "indexer" for e in gov.events))
+
+            # Immediate restore on focus.
+            gov.on_focus(5000)
+            self.assertEqual(live_io_prio[rel], "no-change")
+            self.assertEqual(gov.saved_io_prio, {})
+            self.assertEqual(gov.saved_ioprio_pids, {})
+            self.assertEqual(live_ioprio[5000], 0)
+            self.assertEqual(gov._io_qos_count(), 0)
+
+            # Re-apply, then verify governor_release() restores all persisted entries
+            # while skipping recycled PIDs.
+            gov._apply_io_qos({rel: ("indexer", [5000, 5001], 8.0, "8.0 MB/s")})
+            self.assertEqual(live_io_prio[rel], "idle")
+            self.assertEqual(live_ioprio[5000], tm.IOPRIO_CLASS_IDLE)
+            self.assertEqual(live_ioprio[5001], tm.IOPRIO_CLASS_IDLE)
+            # Simulate PID 5001 recycled (different start time) -> must not be touched.
+            live_starts[5001] = 999999
+            restored = tm.governor_release()
+            self.assertEqual(restored, 2)  # 1 cgroup io.prio.class + 1 valid PID (5000)
+            self.assertEqual(live_io_prio[rel], "no-change")
+            self.assertEqual(live_ioprio[5000], 0)
+            self.assertEqual(live_ioprio[5001], tm.IOPRIO_CLASS_IDLE)
+            self.assertEqual(disk["saved_io_prio"], {})
+            self.assertEqual(disk["saved_ioprio_pids"], {})
+
+        # Real rootless ioprio_get / ioprio_set round-trip on a child process.
+        child = subprocess.Popen(["/usr/bin/sleep", "30"])
+        try:
+            orig = tm.ioprio_get(child.pid)
+            self.assertIsNotNone(orig)
+            self.assertTrue(tm.ioprio_set(child.pid, tm.IOPRIO_CLASS_IDLE))
+            self.assertEqual(tm.ioprio_get(child.pid), tm.IOPRIO_CLASS_IDLE)
+            self.assertTrue(tm.ioprio_set(child.pid, orig))
+            self.assertEqual(tm.ioprio_get(child.pid), orig)
+        finally:
+            child.kill()
+            child.wait()
+
+    def test_v06_timerslack_toggle_off_restores_immediately(self):
+        disk = {}
+        slacks = {(300, 300): 50_000}
+        starts = {(300, 300): 7777}
+        prefs = {"govTimerslack": True, "govIoQos": False, "govAppNap": True}
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(tm, "gov_state", side_effect=lambda: dict(disk)))
+            stack.enter_context(patch.object(tm, "gov_write_state", side_effect=lambda v: disk.clear() or disk.update(v) or True))
+            stack.enter_context(patch.object(tm, "read_prefs", side_effect=lambda: dict(prefs)))
+            stack.enter_context(patch.object(tm, "_thread_start_time", side_effect=lambda p, t: starts.get((p, t))))
+            stack.enter_context(patch.object(tm, "_read_timerslack_ns", side_effect=lambda p, t: slacks.get((p, t))))
+            stack.enter_context(patch.object(tm, "_write_timerslack_ns", side_effect=lambda p, t, v: slacks.__setitem__((p, t), v) or True))
+            stack.enter_context(patch.object(tm, "marker_units", return_value=[]))
+            stack.enter_context(patch.object(tm, "vm_swappiness", return_value=60))
+            stack.enter_context(patch.object(tm, "zram_stats", return_value=(0, 0)))
+            stack.enter_context(patch.object(tm, "swap_free_mb", return_value=0))
+            stack.enter_context(patch.object(tm, "refault_file_pages", return_value=None))
+            stack.enter_context(patch.object(tm, "cpu_psi_some", return_value=0.0))
+            stack.enter_context(patch.object(tm, "io_psi_some", return_value=0.0))
+            stack.enter_context(patch.object(tm, "cpu_topology", return_value=None))
+            stack.enter_context(patch.object(tm, "sched_ext_active", return_value=False))
+            stack.enter_context(patch.object(tm, "focused_pid", return_value=None))
+            stack.enter_context(patch.object(tm.sys, "stderr", unittest.mock.Mock()))
+
+            gov = tm.Governor()
+            gov._apply_timerslack({300: tm.TIMERSLACK_NAPPED_NS})
+            self.assertEqual(slacks[(300, 300)], tm.TIMERSLACK_NAPPED_NS)
+            self.assertIn("300:300:7777", gov.saved_timerslack_tids)
+
+            # Toggle govTimerslack OFF -> tick() restores immediately even in calm.
+            prefs["govTimerslack"] = False
+            gov.tick(60.0, 0.0)
+            self.assertEqual(slacks[(300, 300)], 50_000)
+            self.assertEqual(gov.saved_timerslack_tids, {})
+            self.assertEqual(disk["timerslack_count"], 0)
+
+    def test_v06_frame_guard_state_transitions_and_restore(self):
+        disk = {}
+        hypr_opts = {
+            "render:direct_scanout": "0",
+            "decoration:blur:enabled": "1",
+            "decoration:shadow:enabled": "1",
+        }
+
+        def fake_get_opt(opt):
+            return hypr_opts.get(opt)
+
+        def fake_kw(opt, val):
+            if opt in hypr_opts:
+                hypr_opts[opt] = str(val)
+                return True
+            return False
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(tm, "gov_state", side_effect=lambda: dict(disk)))
+            stack.enter_context(patch.object(tm, "gov_write_state", side_effect=lambda v: disk.clear() or disk.update(v) or True))
+            stack.enter_context(patch.object(tm, "hypr_get_option_str", side_effect=fake_get_opt))
+            stack.enter_context(patch.object(tm, "hypr_keyword", side_effect=fake_kw))
+            stack.enter_context(patch.object(tm, "marker_units", return_value=[]))
+            stack.enter_context(patch.object(tm.sys, "stderr", unittest.mock.Mock()))
+
+            gov = tm.Governor()
+            # 1. ON + calm: enables direct_scanout, keeps blur/shadow intact.
+            gov._update_frame_guard(True, False, 100.0)
+            self.assertEqual(hypr_opts["render:direct_scanout"], "1")
+            self.assertEqual(hypr_opts["decoration:blur:enabled"], "1")
+            self.assertEqual(hypr_opts["decoration:shadow:enabled"], "1")
+            self.assertFalse(gov.frame_guard_active)
+
+            # 2. Under load (io_psi >= 5.0 / cpu_busy / level != calm): disables blur & shadow, emits event.
+            gov.io_psi_some10 = 6.2
+            gov._update_frame_guard(True, True, 102.0)
+            self.assertEqual(hypr_opts["decoration:blur:enabled"], "0")
+            self.assertEqual(hypr_opts["decoration:shadow:enabled"], "0")
+            self.assertTrue(gov.frame_guard_active)
+            fg_events = [e for e in gov.events if e["kind"] == "frame_guard"]
+            self.assertEqual(len(fg_events), 1)
+
+            # 3. Calm for 9s: blur/shadow remain off.
+            gov._update_frame_guard(True, False, 110.0)
+            gov._update_frame_guard(True, False, 119.0)
+            self.assertTrue(gov.frame_guard_active)
+            self.assertEqual(hypr_opts["decoration:blur:enabled"], "0")
+
+            # 4. Calm for 10s: blur & shadow restored, direct_scanout stays 1 while toggle ON.
+            gov._update_frame_guard(True, False, 120.0)
+            self.assertFalse(gov.frame_guard_active)
+            self.assertEqual(hypr_opts["decoration:blur:enabled"], "1")
+            self.assertEqual(hypr_opts["decoration:shadow:enabled"], "1")
+            self.assertEqual(hypr_opts["render:direct_scanout"], "1")
+
+            # 5. Toggle OFF: restores ALL saved_hypr_opts including direct_scanout.
+            gov._update_frame_guard(False, False, 122.0)
+            self.assertEqual(hypr_opts["render:direct_scanout"], "0")
+            self.assertEqual(gov.saved_hypr_opts, {})
+
+            # 6. Crash / release_all restores all persisted hypr opts.
+            gov._update_frame_guard(True, True, 130.0)
+            self.assertEqual(hypr_opts["render:direct_scanout"], "1")
+            self.assertEqual(hypr_opts["decoration:blur:enabled"], "0")
+            self.assertEqual(hypr_opts["decoration:shadow:enabled"], "0")
+            restored = tm.governor_release()
+            self.assertEqual(restored, 3)
+            self.assertEqual(hypr_opts, {
+                "render:direct_scanout": "0",
+                "decoration:blur:enabled": "1",
+                "decoration:shadow:enabled": "1",
+            })
+            self.assertEqual(disk["saved_hypr_opts"], {})
+            self.assertIs(disk["frame_guard_active"], False)
+
+    def test_v06_focus_boost_weight_power_profile_and_battery_guard(self):
+        # 1. Focused scope cpu.weight = 500 vs 300.
+        p = tm.MemProfile.for_total_mb(16 * 1024)
+        focused = tm.qos_facts(True, True, False, 0)
+        self.assertEqual(tm.gov_qos_policy("foreground", "elevated", False, focused, p, "auto", 46, False), (300, None))
+        self.assertEqual(tm.gov_qos_policy("foreground", "elevated", False, focused, p, "auto", 46, True), (500, None))
+        self.assertEqual(tm.gov_qos_policy("foreground", "calm", True, focused, p, "auto", 46, True), (500, None))
+        self.assertEqual(tm.gov_qos_policy("foreground", "calm", False, focused, p, "auto", 46, True), tm.QOS_NONE)
+
+        # 2. Pure battery-safety guard + temp sysfs directory check.
+        self.assertTrue(tm.is_ac_power_from([("Mains", "1"), ("Battery", None)]))
+        self.assertFalse(tm.is_ac_power_from([("Mains", "0"), ("Battery", None)]))
+        self.assertFalse(tm.is_ac_power_from([("Battery", "1")]))
+        self.assertFalse(tm.is_ac_power_from([]))
+        with tempfile.TemporaryDirectory() as psu:
+            os.mkdir(os.path.join(psu, "AC"))
+            with open(os.path.join(psu, "AC", "type"), "w") as f:
+                f.write("Mains\n")
+            with open(os.path.join(psu, "AC", "online"), "w") as f:
+                f.write("0\n")
+            self.assertFalse(tm.is_ac_power(psu))
+            with open(os.path.join(psu, "AC", "online"), "w") as f:
+                f.write("1\n")
+            self.assertTrue(tm.is_ac_power(psu))
+
+        # 3. Power profile transitions: battery safety, AC+cpu_busy, power-saver respect, 15s restore, release.
+        disk = {}
+        pp = ["balanced"]
+        on_ac = [False]
+
+        def fake_pp_set(val):
+            pp[0] = val
+            return True
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(tm, "gov_state", side_effect=lambda: dict(disk)))
+            stack.enter_context(patch.object(tm, "gov_write_state", side_effect=lambda v: disk.clear() or disk.update(v) or True))
+            stack.enter_context(patch.object(tm, "is_ac_power", side_effect=lambda: on_ac[0]))
+            stack.enter_context(patch.object(tm, "power_profile_get", side_effect=lambda: pp[0]))
+            stack.enter_context(patch.object(tm, "power_profile_set", side_effect=fake_pp_set))
+            stack.enter_context(patch.object(tm, "marker_units", return_value=[]))
+            stack.enter_context(patch.object(tm.sys, "stderr", unittest.mock.Mock()))
+
+            gov = tm.Governor()
+            # On battery + cpu_busy: MUST NOT switch to performance.
+            gov._update_focus_boost(True, True, 100.0)
+            self.assertEqual(pp[0], "balanced")
+            self.assertFalse(gov.focus_boost_active)
+
+            # On AC + cpu_busy + user chose power-saver: MUST NOT override.
+            on_ac[0] = True
+            pp[0] = "power-saver"
+            gov._update_focus_boost(True, True, 102.0)
+            self.assertEqual(pp[0], "power-saver")
+            self.assertFalse(gov.focus_boost_active)
+
+            # On AC + cpu_busy + balanced: switches to performance & emits focus_boost event.
+            pp[0] = "balanced"
+            gov._update_focus_boost(True, True, 104.0)
+            self.assertEqual(pp[0], "performance")
+            self.assertTrue(gov.focus_boost_active)
+            self.assertTrue(any(e["kind"] == "focus_boost" for e in gov.events))
+
+            # Calm for 14s on AC: stays in performance.
+            gov._update_focus_boost(True, False, 110.0)
+            gov._update_focus_boost(True, False, 124.0)
+            self.assertEqual(pp[0], "performance")
+            self.assertTrue(gov.focus_boost_active)
+
+            # Calm for 15s on AC: restores balanced.
+            gov._update_focus_boost(True, False, 125.0)
+            self.assertEqual(pp[0], "balanced")
+            self.assertFalse(gov.focus_boost_active)
+            self.assertIsNone(gov.saved_power_profile)
+
+            # Boost again, then unplug AC (battery): restores balanced IMMEDIATELY.
+            gov._update_focus_boost(True, True, 130.0)
+            self.assertEqual(pp[0], "performance")
+            on_ac[0] = False
+            gov._update_focus_boost(True, True, 131.0)
+            self.assertEqual(pp[0], "balanced")
+            self.assertFalse(gov.focus_boost_active)
+
+            # Boost again, then toggle OFF: restores balanced immediately.
+            on_ac[0] = True
+            gov._update_focus_boost(True, True, 140.0)
+            self.assertEqual(pp[0], "performance")
+            gov._update_focus_boost(False, True, 141.0)
+            self.assertEqual(pp[0], "balanced")
+            self.assertFalse(gov.focus_boost_active)
+
+            # Boost again, then governor_release() restores balanced from governor.json.
+            gov._update_focus_boost(True, True, 150.0)
+            self.assertEqual(pp[0], "performance")
+            self.assertEqual(tm.governor_release(), 1)
+            self.assertEqual(pp[0], "balanced")
+            self.assertIsNone(disk["saved_power_profile"])
+            self.assertIs(disk["focus_boost_active"], False)
+
+    def test_v06_governor_status_schema_and_sanitization(self):
+        disk = {}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(tm, "gov_state", side_effect=lambda: dict(disk)))
+            stack.enter_context(patch.object(tm, "gov_write_state", side_effect=lambda v: disk.clear() or disk.update(v) or True))
+            stack.enter_context(patch.object(tm, "marker_units", return_value=[]))
+            stack.enter_context(patch.object(tm.sys, "stderr", unittest.mock.Mock()))
+
+            gov = tm.Governor()
+            gov.io_psi_some10 = 4.567
+            gov.io_idle_scopes = {"/a", "/b"}
+            gov.frame_guard_active = True
+            gov.focus_boost_active = True
+            gov.io_delegated = True
+            gov.btrfs_root = True
+            gov.write_status([])
+            st = tm.governor_status()
+            self.assertEqual(st["io_qos_count"], 2)
+            self.assertEqual(st["io_psi_some10"], 4.57)
+            self.assertIs(st["frame_guard_active"], True)
+            self.assertIs(st["focus_boost_active"], True)
+            self.assertIs(st["io_delegated"], True)
+            self.assertIs(st["btrfs_root"], True)
+
+            # Hostile values are sanitized safely.
+            disk.clear()
+            disk.update({
+                "level": "calm",
+                "io_qos_count": True,
+                "io_psi_some10": float("nan"),
+                "frame_guard_active": "yes",
+                "focus_boost_active": 1,
+                "io_delegated": "true",
+                "btrfs_root": 1,
+            })
+            st = tm.governor_status()
+            self.assertEqual(st["io_qos_count"], 0)
+            self.assertEqual(st["io_psi_some10"], 0.0)
+            self.assertIs(st["frame_guard_active"], False)
+            self.assertIs(st["focus_boost_active"], False)
+            self.assertIs(st["io_delegated"], False)
+            self.assertIs(st["btrfs_root"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
