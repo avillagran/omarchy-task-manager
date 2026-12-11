@@ -11,6 +11,15 @@ PLUGIN_PATH="${PLUGINS_DIR}/${ID}"
 DROPIN_DIR="${HOME}/.config/systemd/user/app-.scope.d"
 DROPIN_FILE="${DROPIN_DIR}/10-omarchy-cpu.conf"
 
+if [ -z "${OMARCHY_PATH:-}" ]; then
+  if [ -d "/usr/share/omarchy/default" ]; then
+    OMARCHY_PATH="/usr/share/omarchy"
+  elif [ -d "${HOME}/.local/share/omarchy/default" ]; then
+    OMARCHY_PATH="${HOME}/.local/share/omarchy"
+  fi
+  [ -n "${OMARCHY_PATH:-}" ] && export OMARCHY_PATH
+fi
+
 if ! command -v omarchy >/dev/null 2>&1; then
   printf 'omarchy-task-manager: "omarchy" command not found — this installer is for Omarchy.\n' >&2
   exit 1
