@@ -1834,12 +1834,12 @@ fn write_cpu_idle(rel: &str, value: &str) -> bool {
 /// Chromium/Electron renderers): `"pid:tid:start"` -> `(orig_ns, wrote_ns)`.
 type OwnedSlack = BTreeMap<String, (u64, u64)>;
 
-fn read_timerslack_ns(pid: u32, tid: u32) -> Option<u64> {
-    read_trim(&format!("/proc/{pid}/task/{tid}/timerslack_ns")).and_then(|s| s.parse().ok())
+fn read_timerslack_ns(pid: u32, _tid: u32) -> Option<u64> {
+    read_trim(&format!("/proc/{pid}/timerslack_ns")).and_then(|s| s.parse().ok())
 }
 
-fn write_timerslack_ns(pid: u32, tid: u32, ns: u64) -> bool {
-    crate::safefs::write_kernel_io(&format!("/proc/{pid}/task/{tid}/timerslack_ns"), &ns.to_string()).is_ok()
+fn write_timerslack_ns(pid: u32, _tid: u32, ns: u64) -> bool {
+    crate::safefs::write_kernel_io(&format!("/proc/{pid}/timerslack_ns"), &ns.to_string()).is_ok()
 }
 
 fn load_saved_timerslack_tids(v: &Value) -> OwnedSlack {
@@ -3226,41 +3226,28 @@ impl Governor {
             if self.saved_timerslack_tids.len() + pending.len() >= 512 {
                 break;
             }
-            let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            let Some(start) = thread_start_time(pid, pid) else {
                 continue;
             };
-            let mut per_pid = 0usize;
-            for ent in rd.flatten() {
-                if per_pid >= 32 || self.saved_timerslack_tids.len() + pending.len() >= 512 {
-                    break;
-                }
-                let Some(tid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-                    continue;
-                };
-                let Some(start) = thread_start_time(pid, tid) else {
-                    continue;
-                };
-                per_pid += 1;
-                let key = format!("{pid}:{tid}:{start}");
-                if self.timerslack_failed.contains(&key) {
-                    continue;
-                }
-                let Some(cur) = read_timerslack_ns(pid, tid) else {
-                    self.timerslack_failed.insert(key);
-                    continue;
-                };
-                let prev = self.saved_timerslack_tids.get(&key).copied();
-                let ours = prev.is_some_and(|(_, w)| cur == w);
-                if !ours && prev.is_some() {
-                    self.saved_timerslack_tids.remove(&key);
-                }
-                if (ours && cur == want_ns) || (!ours && cur >= want_ns) {
-                    continue;
-                }
-                let rollback = if ours { prev } else { None };
-                let orig = rollback.map(|(o, _)| o).unwrap_or(cur);
-                pending.push((key, pid, tid, orig, want_ns, rollback));
+            let key = format!("{pid}:{pid}:{start}");
+            if self.timerslack_failed.contains(&key) {
+                continue;
             }
+            let Some(cur) = read_timerslack_ns(pid, pid) else {
+                self.timerslack_failed.insert(key);
+                continue;
+            };
+            let prev = self.saved_timerslack_tids.get(&key).copied();
+            let ours = prev.is_some_and(|(_, w)| cur == w);
+            if !ours && prev.is_some() {
+                self.saved_timerslack_tids.remove(&key);
+            }
+            if (ours && cur == want_ns) || (!ours && cur >= want_ns) {
+                continue;
+            }
+            let rollback = if ours { prev } else { None };
+            let orig = rollback.map(|(o, _)| o).unwrap_or(cur);
+            pending.push((key, pid, pid, orig, want_ns, rollback));
         }
         if pending.is_empty() {
             return;

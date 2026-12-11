@@ -791,11 +791,11 @@ BarWidget {
     height: 16
     Layout.preferredWidth: 54
     Layout.preferredHeight: 16
-    visible: root.pref("sparklines", false)
+    visible: !!root && root.pref("sparklines", false)
     Layout.alignment: Qt.AlignVCenter
     property var sd: []
     property bool muted: false
-    property int paintTick: root.sparkPaintTick
+    property int paintTick: root ? root.sparkPaintTick : 0
     property bool _flatZero: true
 
     onSdChanged: {

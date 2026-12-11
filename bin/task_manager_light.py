@@ -4924,14 +4924,14 @@ def sched_ext_active():
     return read_trim("/sys/kernel/sched_ext/state") == "enabled"
 
 
-def _read_timerslack_ns(pid, tid):
-    s = read_trim("/proc/%d/task/%d/timerslack_ns" % (pid, tid))
+def _read_timerslack_ns(pid, _tid):
+    s = read_trim("/proc/%d/timerslack_ns" % pid)
     return int(s) if s and s.isdigit() else None
 
 
-def _write_timerslack_ns(pid, tid, ns):
+def _write_timerslack_ns(pid, _tid, ns):
     try:
-        write_kernel_io("/proc/%d/task/%d/timerslack_ns" % (pid, tid), str(ns))
+        write_kernel_io("/proc/%d/timerslack_ns" % pid, str(ns))
         return True
     except OSError:
         return False
@@ -5618,37 +5618,25 @@ class Governor:
         for pid, want_ns in targets.items():
             if len(self.saved_timerslack_tids) + len(pending) >= 512:
                 break
-            try:
-                tids = os.listdir("/proc/%d/task" % pid)
-            except OSError:
+            st = _thread_start_time(pid, pid)
+            if st is None:
                 continue
-            per_pid = 0
-            for tname in tids:
-                if per_pid >= 32 or len(self.saved_timerslack_tids) + len(pending) >= 512:
-                    break
-                if not tname.isdigit():
-                    continue
-                tid = int(tname)
-                st = _thread_start_time(pid, tid)
-                if st is None:
-                    continue
-                per_pid += 1
-                key = "%d:%d:%d" % (pid, tid, st)
-                if key in self.timerslack_failed:
-                    continue
-                cur = _read_timerslack_ns(pid, tid)
-                if cur is None:
-                    self.timerslack_failed.add(key)
-                    continue
-                prev = self.saved_timerslack_tids.get(key)
-                ours = prev is not None and cur == prev[1]
-                if not ours and prev is not None:
-                    self.saved_timerslack_tids.pop(key, None)
-                if (ours and cur == want_ns) or (not ours and cur >= want_ns):
-                    continue
-                rollback = prev if ours else None
-                orig = rollback[0] if rollback is not None else cur
-                pending.append((key, pid, tid, orig, want_ns, rollback))
+            key = "%d:%d:%d" % (pid, pid, st)
+            if key in self.timerslack_failed:
+                continue
+            cur = _read_timerslack_ns(pid, pid)
+            if cur is None:
+                self.timerslack_failed.add(key)
+                continue
+            prev = self.saved_timerslack_tids.get(key)
+            ours = prev is not None and cur == prev[1]
+            if not ours and prev is not None:
+                self.saved_timerslack_tids.pop(key, None)
+            if (ours and cur == want_ns) or (not ours and cur >= want_ns):
+                continue
+            rollback = prev if ours else None
+            orig = rollback[0] if rollback is not None else cur
+            pending.append((key, pid, pid, orig, want_ns, rollback))
         if not pending:
             return
         for key, _, _, orig, want_ns, _ in pending:
