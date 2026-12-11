@@ -514,6 +514,45 @@ class LightEngine(unittest.TestCase):
             "/u/app.slice/t.slice/d.scope": (20, None),
         })
 
+    def test_smaps_rollup_pss_and_gpu_dedup(self):
+        rollup = (
+            "00010000-fffff6734000 ---p 00000000 00:00 0                              [rollup]\n"
+            "Rss:              104400 kB\n"
+            "Pss:               59894 kB\n"
+            "Pss_Dirty:         41912 kB\n"
+            "Pss_Anon:          42672 kB\n"
+            "Pss_File:          16846 kB\n"
+            "Pss_Shmem:           376 kB\n"
+        )
+        self.assertEqual(tm.parse_smaps_rollup_pss_kb(rollup), 59894)
+        self.assertIsNone(tm.parse_smaps_rollup_pss_kb(""))
+        self.assertIsNone(tm.parse_smaps_rollup_pss_kb("Pss_Dirty:\t41912 kB\n"))
+
+        status = (
+            "Name:\tchrome\nVmRSS:\t487968 kB\nRssAnon:\t42736 kB\n"
+            "RssFile:\t61152 kB\nRssShmem:\t384080 kB\nVmSwap:\t71504 kB\n"
+        )
+        self.assertEqual(tm.parse_status_kb(status), (487968, 71504, 384080))
+        self.assertEqual(tm.parse_status_kb("VmRSS:\t1200 kB\nVmSwap:\t0 kB\n"), (1200, 0, 0))
+
+        drm_kb = 446 * 1024
+        procs = [
+            (132 * 1024, 191 * 1024, 1024),
+            (497 * 1024, 559 * 1024, 8 * 1024),
+            (58 * 1024, 476 * 1024, 375 * 1024),
+        ]
+        self.assertEqual(tm.family_mem_kb_from(procs, drm_kb), (132 + 497 + 58) * 1024)
+
+        self.assertEqual(tm.family_mem_kb_from([(None, 476 * 1024, 375 * 1024)], drm_kb), (476 - 375) * 1024)
+        self.assertEqual(tm.family_mem_kb_from([(None, 500 * 1024, 300 * 1024)], 100 * 1024), 400 * 1024)
+
+        per_pid = tm.drm_clients_to_per_pid([
+            (100, "aurora:266", 400 * 1024),
+            (101, "aurora:266", 420 * 1024),
+            (102, "aurora:267", 50 * 1024),
+        ])
+        self.assertEqual(per_pid, {100: 420 * 1024, 102: 50 * 1024})
+
     def test_drm_fdinfo_and_effective_avail(self):
         asahi = "pos:\t0\ndrm-driver:\tasahi\ndrm-client-id:\t42\ndrm-resident-memory:\t294912 KiB\ndrm-shared-memory:\t8192 KiB\n"
         self.assertEqual(tm.parse_drm_fdinfo(asahi), ("asahi:42", 294912))

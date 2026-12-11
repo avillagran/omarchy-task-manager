@@ -3757,6 +3757,7 @@ BarWidget {
                         // share the parent's comm, the role is the real info
                         // ("renderer" = a tab, "gpu", "network", ...).
                         text: "└ " + (proc.role && proc.role !== "" ? proc.role : proc.comm)
+                              + ((proc.gpu_mb || 0) >= 16 ? "  ·  GPU " + root.fmtMem(proc.gpu_mb) : "")
                         color: root.dimText(0.72)
                         font.family: root.iconFont
                         font.pixelSize: Style.font.caption
@@ -3775,7 +3776,7 @@ BarWidget {
                       }
                       ValueCell {
                         cellWidth: root.ramColW
-                        text: root.fmtMem(proc.rss_mb || 0)
+                        text: root.fmtMem((proc.rss_mb || 0) + (proc.gpu_mb || 0))
                         color: root.dimText(0.60)
                       }
                       // Single-thread control: signals on this pid only —

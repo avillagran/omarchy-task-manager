@@ -392,16 +392,82 @@ def comm(pid):
     return _memo_get("comm", pid, lambda p: read_trim("/proc/%d/comm" % p) or "?")
 
 
-def _status(pid):
-    s = read_trim("/proc/%d/status" % pid, CAP_STATUS)
-    rss = swap = 0
-    if s:
-        for line in s.splitlines():
+def parse_status_kb(text):
+    """Parse (VmRSS, VmSwap, RssShmem) in kB from /proc/PID/status."""
+    rss = swap = shmem = 0
+    if text:
+        for line in text.splitlines():
             if line.startswith("VmRSS:"):
                 rss = _first_int(line[6:])
             elif line.startswith("VmSwap:"):
                 swap = _first_int(line[7:])
-    return rss, swap
+            elif line.startswith("RssShmem:"):
+                shmem = _first_int(line[9:])
+    return rss, swap, shmem
+
+
+def _status(pid):
+    return parse_status_kb(read_trim("/proc/%d/status" % pid, CAP_STATUS))
+
+
+def parse_smaps_rollup_pss_kb(text):
+    """Parse `Pss:` (in kB) from /proc/PID/smaps_rollup, or None.
+
+    PSS deduplicates shared binaries/libraries across multi-process families
+    (Chromium, Electron, Firefox, Steam) and skips VM_PFNMAP /dev/dri/* GEM
+    mappings that /proc/PID/status VmRSS/RssShmem counts on unified-memory
+    drivers (e.g. Apple Silicon aurora), preventing double-counting when
+    gpu_mb is added.
+    """
+    if not text:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Pss:"):
+            parts = line[4:].split()
+            if parts:
+                try:
+                    v = int(parts[0])
+                    if v >= 0:
+                        return v
+                except ValueError:
+                    return None
+            return None
+    return None
+
+
+def _pss(pid):
+    return parse_smaps_rollup_pss_kb(read_trim("/proc/%d/smaps_rollup" % pid, CAP_STATUS))
+
+
+def pss_kb(pid):
+    return _memo_get("pss", pid, _pss)
+
+
+def family_mem_kb_from(samples, drm_kb):
+    """Combine per-process (pss_kb_or_None, vmrss_kb, rss_shmem_kb) for a
+    family whose resident DRM memory is drm_kb. Prefers smaps_rollup PSS; for
+    any process falling back to VmRSS, subtracts RssShmem overlap capped at
+    drm_kb so unified GPU memory is never counted twice."""
+    total = 0
+    fallback_shmem = 0
+    for pss, vmrss, shmem in samples:
+        if pss is not None:
+            total += pss
+        else:
+            total += vmrss
+            fallback_shmem += shmem
+    return max(0, total - min(fallback_shmem, drm_kb))
+
+
+def family_mem_kb(pids, drm_kb=0):
+    samples = []
+    for p in pids:
+        pss = pss_kb(p)
+        if pss is not None:
+            samples.append((pss, 0, 0))
+        else:
+            samples.append((None, rss_kb(p), shmem_kb(p)))
+    return family_mem_kb_from(samples, drm_kb)
 
 
 def _first_int(s):
@@ -452,11 +518,28 @@ def parse_drm_fdinfo(text):
     return ("%s:%s" % (driver, client_id), resident_kb)
 
 
-def drm_family_kb(pids):
-    """Resident DRM/GEM unified GPU memory (KiB) across an app's family.
-    Pre-filters via /proc/PID/fd/* symlinks so non-DRM fds are never opened."""
+def drm_clients_to_per_pid(entries):
+    """Attribute each deduplicated (driver, client-id) DRM resident total to a
+    single owning pid (first pid seen; sorted pid lists assign inherited FDs to
+    the parent). Sum of values equals the family DRM total."""
     by_client = {}
-    for pid in pids[:64]:
+    for pid, key, kb in entries:
+        prev = by_client.get(key)
+        if prev is None:
+            by_client[key] = (pid, kb)
+        elif kb > prev[1]:
+            by_client[key] = (prev[0], kb)
+    per_pid = {}
+    for owner, kb in by_client.values():
+        per_pid[owner] = per_pid.get(owner, 0) + kb
+    return per_pid
+
+
+def drm_per_pid_kb(pids):
+    """Resident DRM/GEM unified GPU memory (KiB) per owning pid across a family.
+    Pre-filters via /proc/PID/fd/* symlinks so non-DRM fds are never opened."""
+    entries = []
+    for pid in sorted(set(pids))[:64]:
         fd_dir = "/proc/%d/fd" % pid
         try:
             it = os.scandir(fd_dir)
@@ -481,10 +564,13 @@ def drm_family_kb(pids):
                     continue
                 parsed = parse_drm_fdinfo(info)
                 if parsed is not None:
-                    k, kb = parsed
-                    if kb > by_client.get(k, 0):
-                        by_client[k] = kb
-    return sum(by_client.values())
+                    entries.append((pid, parsed[0], parsed[1]))
+    return drm_clients_to_per_pid(entries)
+
+
+def drm_family_kb(pids):
+    """Resident DRM/GEM unified GPU memory (KiB) across an app's family."""
+    return sum(drm_per_pid_kb(pids).values())
 
 
 def rss_kb(pid):
@@ -493,6 +579,10 @@ def rss_kb(pid):
 
 def swap_kb(pid):
     return _memo_get("status", pid, _status)[1]
+
+
+def shmem_kb(pid):
+    return _memo_get("status", pid, _status)[2]
 
 
 def _stat_fields(pid):
@@ -2139,7 +2229,7 @@ def now_from_history():
 
 # ---------- state ----------
 
-def collect_background(by_pid, marks):
+def collect_background(by_pid, marks, use_pss=False):
     windowed = {comm(p) for p in by_pid} - EXCLUDE_COMMS
     groups = {}
     for pid, u in all_pids():
@@ -2163,7 +2253,10 @@ def collect_background(by_pid, marks):
             mech, unit, frozen = "signal", "", biggest in marks and pid_stopped(biggest)
         if rkb + skb < MIN_BG_RSS_KB and not frozen:
             continue
-        rows.append({"pid": biggest, "name": name, "rss_mb": rkb // 1024,
+        mem_kb = family_mem_kb(pids, 0) if use_pss else rkb
+        if mem_kb + skb < MIN_BG_RSS_KB and not frozen:
+            continue
+        rows.append({"pid": biggest, "name": name, "rss_mb": mem_kb // 1024,
                      "swap_mb": skb // 1024, "procs": len(pids), "unit": unit,
                      "mechanism": mech, "frozen": frozen})
     rows.sort(key=lambda r: -(r["rss_mb"] + r["swap_mb"]))
@@ -2209,8 +2302,9 @@ def app_rows(by_pid, brief=False):
             continue
         family = [pid] if brief else comm_family(pid)
         scopes = family_scopes(family)
-        rss = sum(rss_kb(p) for p in family)
-        gpu_mb = 0 if brief else (drm_family_kb(family) // 1024)
+        drm_kb = 0 if brief else drm_family_kb(family)
+        rss = family_mem_kb(family, drm_kb)
+        gpu_mb = drm_kb // 1024
         if scopes:
             frozen = any(scope_frozen(cg) for cg, _ in scopes) or any(u in units for _, u in scopes)
             mech, unit = "scope", scopes[0][1]
@@ -2240,7 +2334,7 @@ def cmd_state(brief=False):
         m["fullscreen"], m["fs_addr"] = bool(fs), fs
     by_pid = group_by_pid(wins)
     apps, marks = app_rows(by_pid, brief)
-    background = [] if brief else collect_background(by_pid, marks)
+    background = [] if brief else collect_background(by_pid, marks, use_pss=True)
     system = [] if brief else collect_system(by_pid)
     for row in apps + background + system:
         row["start"] = start_time(row["pid"]) or 0
@@ -2682,12 +2776,17 @@ ROLE_RANK = {"browser": 0, "renderer": 1, "gpu": 2, "network": 3, "audio": 4,
 
 def cmd_procs(t):
     verify(t)[0].close()
+    members = comm_family(t[0])
+    drm_by_pid = drm_per_pid_kb(members)
     rows = []
-    for p in comm_family(t[0]):
+    for p in members:
+        pid_drm_kb = drm_by_pid.get(p, 0)
+        mem_kb = family_mem_kb([p], pid_drm_kb)
         rows.append({"pid": p, "start": 0, "comm": cap_str(comm(p)),
                      "role": cap_str("browser" if p == t[0] else proc_role(p)),
-                     "rss_mb": rss_kb(p) // 1024, "state": pid_state(p)})
-    rows.sort(key=lambda r: (ROLE_RANK.get(r["role"], 1), -r["rss_mb"]))
+                     "rss_mb": mem_kb // 1024, "gpu_mb": pid_drm_kb // 1024,
+                     "state": pid_state(p)})
+    rows.sort(key=lambda r: (ROLE_RANK.get(r["role"], 1), -(r["rss_mb"] + r["gpu_mb"])))
     rows = rows[:40]
     for r in rows:
         r["start"] = start_time(r["pid"]) or 0
@@ -5628,7 +5727,8 @@ def freeze_biggest(skip):
         if name in skip or name in seen:
             return
         seen.add(name)
-        kb = sum(rss_kb(p) for p in family)
+        drm_kb = drm_family_kb(family)
+        kb = family_mem_kb(family, drm_kb) + drm_kb
         if kb < MIN_FREEZE_MB * 1024 or any(pid_stopped(p) for p in family):
             return
         scopes = family_scopes(family)
