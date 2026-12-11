@@ -12,6 +12,34 @@ Rootless direct install for Omarchy. It places **Task Manager** on your bar and 
 - **App Nap CPU QoS & `< 1 ms` focus wakeup** — activates `+cpu` weights in `app-graphical.slice` at runtime, puts deeply idle background scopes into `cpu.idle=1` (`SCHED_IDLE`), coalesces UserNS browser/Electron renderer timers via `/proc/<pid>/timerslack_ns`, defers automatically when `sched_ext` is active, and restores focused scopes in `< 1 ms` over Hyprland `socket2` (an optional helper script to persist the `+cpu` user drop-in across reloads lives on the [`install` branch](https://github.com/avillagran/omarchy-task-manager/blob/install/run.sh)).
 - **Transparent memory UX & per-app rules** — live measured zram savings ledger (`+GB saved (3.0×)`), compressed-pool overlay in the RAM bar, per-app packed memory readout, 5-minute stall proof, live Explain event feed, 1-verb Smart Nudge, and per-app `HOT` (pin) / `EAGER` memory rules (`M` key or `task-manager rule <app> <pin|eager|smart>`).
 
+### Dev preview + OS memory patches (one-liner)
+
+To test the full two-layer memory stack (**Task Manager v0.5 from `dev`** plus reversible previews of the companion upstream Omarchy OS patches) in a single command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh
+```
+
+Script source: [`install/dev.sh`](https://github.com/avillagran/omarchy-task-manager/blob/install/dev.sh). What it installs and configures:
+
+1. **Task Manager v0.5 (`dev` branch)** — installs/updates the plugin to `origin/dev`, compiles the Rust release engine (`4 MB` RSS) when `cargo` is available (or falls back automatically to the built-in Python v0.5 engine with full feature parity), places it on the bar, and restarts/reloads `omarchy-shell`.
+2. **Persistent `+cpu` cgroup v2 controller for app scopes** (preview of [`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607)) — writes `~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf` (`CPUWeight=100`) so `app-graphical.slice` keeps `cpu.weight` and `cpu.uclamp.max` active across `systemctl --user daemon-reload`.
+3. **cgroup v2 `io` delegation** (preview of [`omacom/omarchy#22833`](https://github.com/omacom/omarchy/pull/22833)) — adds `Delegate=io` on `user@.service` (`/etc/systemd/system/user@.service.d/26-omarchy-tm-io.conf`) and `IOAccounting=yes` on `~/.config/systemd/user/app-.scope.d/20-omarchy-io.conf` so desktop app scopes expose `io.stat`, `io.max`, `io.prio.class`, and `io.weight` without root.
+4. **Two-tier `zram` recompression (`lzo-rle` + `zstd`)** (preview of [`omacom/omarchy#22832`](https://github.com/omacom/omarchy/pull/22832)) — on `> 8 GiB` machines whose kernel has `CONFIG_ZRAM_MULTI_COMP`, adds `/etc/systemd/zram-generator.conf.d/92-omarchy-tm-recomp.conf` (`compression-algorithm = lzo-rle zstd`), `/usr/local/bin/omarchy-tm-zram-recompress`, and a 15-minute idle-priority timer (`omarchy-tm-zram-recompress.timer`) that recompresses `lzo-rle`-incompressible (`huge`) and cold `idle` pages with `zstd` while keeping fast `lzo-rle` hot swap-out. Skipped automatically on `<= 8 GiB` machines (which already run pure `zstd`).
+5. **MGLRU runtime guard** — ensures `/sys/kernel/mm/lru_gen/enabled=y` via `/etc/tmpfiles.d/99-omarchy-tm-mglru.conf` when the kernel has `CONFIG_LRU_GEN` built in (cleanly skipped and reported on kernels without it, such as `linux-aurora` prior to [`omacom/omarchy-pkgs#5281`](https://github.com/omacom/omarchy-pkgs/pull/5281)).
+
+**Safety & notes:**
+- All system preview files use `*-omarchy-tm-*` names (and `/usr/local/bin/`) so they **never conflict with `pacman`** when the upstream PRs merge.
+- **Reboot once** after running so `zram0` picks up `lzo-rle zstd` and `user@.service` activates `Delegate=io`.
+- **Rootless mode** (Task Manager `dev` + user drop-ins only, no `sudo`):
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh -s -- --rootless
+  ```
+- **Revert all OS preview patches cleanly in one line:**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh -s -- --revert
+  ```
+
 ![Processes tab: unified RAM bar, live memory governor HUD, apps and background groups with CPU sparklines, and smooth CPU/RAM/core activity graph](preview.png)
 
 | GPUs (`2`) | Compositor FPS (`3`) |
