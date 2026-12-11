@@ -456,8 +456,9 @@ def parse_drm_fdinfo(text):
 def drm_family_kb(pids):
     """Resident DRM/GEM unified GPU memory (KiB) across an app's family.
     Pre-filters via /proc/PID/fd/* symlinks so non-DRM fds are never opened."""
+    ordered = sorted(pids, key=rss_kb, reverse=True) if len(pids) > 64 else pids
     by_client = {}
-    for pid in pids[:64]:
+    for pid in ordered[:64]:
         fd_dir = "/proc/%d/fd" % pid
         try:
             it = os.scandir(fd_dir)
@@ -6039,7 +6040,7 @@ class Governor:
         comp = comp_stats()
         zram_full = bool(comp and comp["kind"] == "zram" and comp["cap_mb"] > 0 and comp["free_mb"] <= 64)
         tte = self.holt.tte_critical_s(p)
-        if zram_full and (disk_swp >= 256 or lvl != "calm"):
+        if (zram_full and (disk_swp >= 256 or lvl != "calm")) or (disk_swp >= 1024 and lvl == "critical"):
             self.nudge = {"kind": "zram_full", "mb": disk_swp, "app": cap_str(hog_name)}
         elif tte is not None and tte < 15.0 and self.holt.trend_mb_s < -64.0:
             self.nudge = {"kind": "runway", "secs": max(1, int(round(tte))), "app": cap_str(hog_name)}

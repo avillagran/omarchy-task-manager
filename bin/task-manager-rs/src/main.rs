@@ -505,8 +505,14 @@ fn parse_drm_fdinfo(text: &str) -> Option<(String, u64)> {
 /// Pre-filters via `/proc/PID/fd/*` symlinks so non-DRM FDs are never opened;
 /// deduplicates shared DRM clients by `(driver, client-id)`.
 fn drm_family_kb(pids: &[u64]) -> u64 {
+    let mut ordered: Vec<u64> = pids.to_vec();
+    if ordered.len() > 64 {
+        // Prioritize largest RSS members so Chromium/Electron's --type=gpu-process
+        // is never dropped when a browser has > 64 renderer tabs.
+        ordered.sort_by_key(|p| std::cmp::Reverse(rss_kb(*p)));
+    }
     let mut by_client: BTreeMap<String, u64> = BTreeMap::new();
-    for &pid in pids.iter().take(64) {
+    for &pid in ordered.iter().take(64) {
         let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else {
             continue;
         };

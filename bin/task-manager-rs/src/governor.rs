@@ -3028,7 +3028,9 @@ impl Governor {
         let disk_swp = disk_swap_used_mb();
         let comp = comp_stats();
         let zram_full = comp.as_ref().is_some_and(|c| c.kind == "zram" && c.cap_mb > 0 && c.free_mb <= 64);
-        self.nudge = if zram_full && (disk_swp >= 256 || lvl != Level::Calm) {
+        self.nudge = if (zram_full && (disk_swp >= 256 || lvl != Level::Calm))
+            || (disk_swp >= 1024 && lvl == Level::Critical)
+        {
             json!({
                 "kind": "zram_full",
                 "mb": disk_swp,
