@@ -700,6 +700,66 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(procs[0]["mem_mb"], 4430)
         self.assertEqual(tm.parse_pp_dpm_sclk("0: 500Mhz \n1: 1800Mhz *\n2: 2450Mhz \n"), (1800, 2450))
 
+    def test_v05_browser_electron_policy_aimd_holt_and_rules(self):
+        st = tm.parse_memory_stat(
+            "anon 2147483648\ninactive_anon 1073741824\nactive_anon 1073741824\n"
+            "file 536870912\ninactive_file 268435456\n"
+            "workingset_refault_anon 12\nworkingset_restore_anon 3\n"
+            "pgscan_proactive 500\npgsteal_proactive 420\n"
+        )
+        self.assertEqual(st["inactive_anon"], 1024 * tm.MIB)
+        self.assertEqual(st["inactive_file"], 256 * tm.MIB)
+        self.assertTrue(tm.is_browser_or_electron(["chrome"], "app.scope"))
+        self.assertTrue(tm.is_browser_or_electron(["t3code"], "app.scope"))
+        self.assertFalse(tm.is_browser_or_electron(["rustc"], "build.scope"))
+
+        p16 = tm.MemProfile.for_total_mb(16384)
+        # Bug W3 fix: visible unfocused app on monitor 2 is spared at Elevated.
+        sq, rp = tm.gov_policy_v2("interactive", "elevated", False, True, False, None, 512 * tm.MIB, p16)
+        self.assertFalse(sq)
+        self.assertIsNone(rp)
+        # Focused Browser/Electron with large cold inactive_anon gets gentle cold-tab reclaim.
+        sq, rp = tm.gov_policy_v2("foreground", "elevated", True, True, True, None, 512 * tm.MIB, p16)
+        self.assertFalse(sq)
+        self.assertIsNotNone(rp)
+        self.assertTrue(rp["gentle"])
+        # "pin" rule vetoes reclaim & squeeze even at Critical.
+        sq, rp = tm.gov_policy_v2("batch", "critical", False, False, False, "pin", 2048 * tm.MIB, p16)
+        self.assertEqual((sq, rp), (False, None))
+        # "eager" rule allows reclaiming visible unfocused app with <= 15s delay.
+        _, rp = tm.gov_policy_v2("interactive", "elevated", False, True, False, "eager", 512 * tm.MIB, p16)
+        self.assertIsNotNone(rp)
+        self.assertLessEqual(rp["min_idle_s"], 15)
+
+        # AIMD compressibility cooldown + Holt early escalation.
+        ls = tm.ScopeLoopState()
+        ls.on_reclaim_result(st, st, (0, 0), (16 * tm.MIB, 15 * tm.MIB), 16 * tm.MIB, 100.0)
+        self.assertGreater(ls.incomp_until, 100.0)
+        holt = tm.HoltTracker()
+        holt.sample(1.0, 16384, 3400, 0, 0)
+        holt.sample(2.0, 16384, 3000, 100_000, 20_000)
+        holt.sample(3.0, 16384, 2600, 250_000, 50_000)
+        holt.sample(4.0, 16384, 2200, 400_000, 80_000)
+        self.assertIsNotNone(holt.predictive_level(p16))
+        self.assertEqual(holt.stall_ms_5m(), (400, 80))
+
+        # memRules validation & timerslack ownership rollback.
+        clean = tm.validate_mem_rules({"chrome": "eager", "obsidian": "pin", "bash": "pin", "x": "bad"})
+        self.assertEqual(clean, {"chrome": "eager", "obsidian": "pin"})
+        self.assertEqual(tm.parse_zram_mm_stat("100 50 60 0 60"), (100, 50, 60))
+        slacks = {(200, 201): tm.TIMERSLACK_NAPPED_NS, (200, 202): tm.TIMERSLACK_NAPPED_NS}
+        starts = {(200, 201): 1000, (200, 202): 9999}
+        n, rem = tm._release_timerslack_tids_with(
+            {"200:201:1000": (50000, tm.TIMERSLACK_NAPPED_NS), "200:202:2000": (50000, tm.TIMERSLACK_NAPPED_NS)},
+            lambda p, t: starts.get((p, t)),
+            lambda p, t: slacks.get((p, t)),
+            lambda p, t, v: slacks.__setitem__((p, t), v) or True,
+        )
+        self.assertEqual(n, 1)
+        self.assertEqual(rem, {})
+        self.assertEqual(slacks[(200, 201)], 50000)
+        self.assertEqual(slacks[(200, 202)], tm.TIMERSLACK_NAPPED_NS)
+
 
 if __name__ == "__main__":
     unittest.main()

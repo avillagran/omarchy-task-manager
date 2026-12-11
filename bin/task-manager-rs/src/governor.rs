@@ -34,13 +34,14 @@
 
 use crate::json::{Map, Value};
 use crate::{
-    cg_reclaim, cg_write, clients, comm, file_cache_mb, focus_state, marker_units, mem_info,
-    monitors, pref_num, pref_str, read_trim, runtime, swap_free_mb, user_root, vm_swappiness,
+    cg_reclaim, cg_reclaim_file_only, cg_write, clients, comm, comp_stats, disk_swap_used_mb,
+    file_cache_mb, focus_state, marker_units, mem_info, mem_rules, monitors, pref_num, pref_str,
+    proc_cgroup, read_trim, runtime, swap_free_mb, user_root, vm_swappiness, zram_mm_bytes,
     FocusState, CGROOT, EXCLUDE_COMMS, SWAPPINESS_ANON_ONLY,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MIB: u64 = 1024 * 1024;
 /// A limited leaf stalling this much on its own memory (memory.pressure
@@ -127,6 +128,142 @@ const BUILD_COMMS: &[&str] = &[
     "rustc", "cargo", "cc1", "cc1plus", "clang", "clang++", "ld", "lld", "mold", "cmake",
     "ninja", "javac", "gradle", "tsc", "esbuild", "webpack", "vite", "claude", "codex", "gemini",
 ];
+
+/// Browsers and Electron/Chromium apps: highest cold-anon yield (idle tabs,
+/// V8 heaps, cached DOMs) and prime beneficiaries of cold-tab reclaim and
+/// rootless UserNS timer coalescing.
+pub const BROWSER_ELECTRON_COMMS: &[&str] = &[
+    "chrome",
+    "chromium",
+    "brave",
+    "vivaldi-bin",
+    "vivaldi",
+    "msedge",
+    "firefox",
+    "firefox-bin",
+    "zen-bin",
+    "zen",
+    "librewolf",
+    "opera",
+    "thorium",
+    "helium",
+    "Web Content",
+    "Isolated Web Co",
+    "WebExtensions",
+    "electron",
+    "discord",
+    "Discord",
+    "vesktop",
+    "slack",
+    "signal-desktop",
+    "code",
+    "cursor",
+    "windsurf",
+    "obsidian",
+    "spotify",
+    "t3code",
+    "element-desktop",
+    "notion",
+    "teams",
+    "claude-desktop",
+];
+
+/// Rootless UserNS timer coalescing targets (nanoseconds).
+pub const TIMERSLACK_ELEVATED_NS: u64 = 50_000_000; // 50 ms
+pub const TIMERSLACK_NAPPED_NS: u64 = 100_000_000; // 100 ms
+const RECLAIM_ALLOWANCE_MIN: u64 = 8 * MIB;
+const RECLAIM_ALLOWANCE_STEP: u64 = 16 * MIB;
+const INCOMPRESSIBLE_COOLDOWN: Duration = Duration::from_secs(300);
+const REFAULT_BACKOFF_COOLDOWN: Duration = Duration::from_secs(20);
+const EVENT_RING_MAX: usize = 12;
+
+/// Lockless per-scope counters parsed from `<cgroup>/memory.stat`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScopeStat {
+    pub anon: u64,
+    pub inactive_anon: u64,
+    pub active_anon: u64,
+    pub file: u64,
+    pub inactive_file: u64,
+    pub refault_anon: u64,
+    pub restore_anon: u64,
+    pub pgscan_proactive: u64,
+    pub pgsteal_proactive: u64,
+}
+
+pub fn parse_memory_stat(text: &str) -> ScopeStat {
+    let mut s = ScopeStat::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(' ') else {
+            continue;
+        };
+        let Ok(n) = v.trim().parse::<u64>() else {
+            continue;
+        };
+        match k {
+            "anon" => s.anon = n,
+            "inactive_anon" => s.inactive_anon = n,
+            "active_anon" => s.active_anon = n,
+            "file" => s.file = n,
+            "inactive_file" => s.inactive_file = n,
+            "workingset_refault_anon" => s.refault_anon = n,
+            "workingset_restore_anon" => s.restore_anon = n,
+            "pgscan_proactive" => s.pgscan_proactive = n,
+            "pgsteal_proactive" => s.pgsteal_proactive = n,
+            _ => {}
+        }
+    }
+    s
+}
+
+fn read_scope_stat(rel: &str) -> ScopeStat {
+    read_trim(&format!("{CGROOT}{rel}/memory.stat"))
+        .map(|s| parse_memory_stat(&s))
+        .unwrap_or_default()
+}
+
+pub fn is_browser_or_electron(comms: &[String], unit: &str) -> bool {
+    let ul = unit.to_ascii_lowercase();
+    if ul.contains("browser-prewarm")
+        || ul.contains("chrome")
+        || ul.contains("chromium")
+        || ul.contains("firefox")
+        || ul.contains("electron")
+        || ul.contains("discord")
+        || ul.contains("slack")
+        || ul.contains("obsidian")
+        || ul.contains("t3code")
+        || ul.contains("signal")
+        || ul.contains("spotify")
+    {
+        return true;
+    }
+    comms.iter().any(|c| {
+        BROWSER_ELECTRON_COMMS.iter().any(|b| c.eq_ignore_ascii_case(b))
+            || c.starts_with("Chrome_")
+            || c.starts_with("Web Content")
+            || c.starts_with("Isolated Web")
+    })
+}
+
+/// Resolve a leaf's user memory rule (`"pin"` beats `"eager"` if a scope holds both).
+pub fn leaf_rule<'a>(comms: &[String], rules: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    if rules.is_empty() {
+        return None;
+    }
+    let mut found: Option<&'a str> = None;
+    for c in comms {
+        if let Some(r) = rules.get(c) {
+            if r == "pin" {
+                return Some("pin");
+            }
+            if r == "eager" {
+                found = Some("eager");
+            }
+        }
+    }
+    found
+}
 
 // ---------- RAM-adaptive profile ----------
 
@@ -466,6 +603,7 @@ pub struct ReclaimPolicy {
 }
 
 /// `app_focused`: the leaf or its app (same comm) holds the focus.
+#[cfg(test)]
 pub fn policy(class: Class, level: Level, app_focused: bool, p: &MemProfile) -> Policy {
     let none = Policy { squeeze: false, reclaim: None };
     if level == Level::Calm {
@@ -500,6 +638,112 @@ pub fn policy(class: Class, level: Level, app_focused: bool, p: &MemProfile) -> 
         Class::Interactive => {
             let idle = if crit { p.idle_critical_s } else { p.idle_elevated_s };
             Policy { squeeze: false, reclaim: r(swp, idle, false, true, 2) }
+        }
+    }
+}
+
+/// Extended desktop + memory facts for v0.5 `policy_v2`.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyCtx<'a> {
+    pub class: Class,
+    pub level: Level,
+    pub app_focused: bool,
+    pub app_visible: bool,
+    pub browser_electron: bool,
+    pub rule: Option<&'a str>,
+    pub inactive_anon: u64,
+}
+
+/// v0.5 Browser/Electron-first policy:
+/// * `"pin"` (HOT) rule: never squeezed or reclaimed at any level.
+/// * Visible unfocused apps (e.g. second monitor or tiled side-by-side) are
+///   protected from Elevated reclaim unless explicitly marked `"eager"`.
+/// * Focused Browser/Electron scopes with large cold `inactive_anon`
+///   (>= 256 MiB on <= 8 GB, >= 384 MiB on > 8 GB) gently compress cold tabs
+///   using `swappiness=max` (further gated by zero refaults & `γ = 0.35`).
+/// * Hidden Browser/Electron scopes reclaim twice as fast as generic apps.
+/// * `"eager"` rule halves idle delay (<= 15 s Elevated, 0 s Critical) and
+///   permits gentle reclaim even while visible on another monitor.
+pub fn policy_v2(ctx: &PolicyCtx<'_>, p: &MemProfile) -> Policy {
+    let none = Policy { squeeze: false, reclaim: None };
+    if ctx.rule == Some("pin") || ctx.class == Class::Protected || ctx.level == Level::Calm {
+        return none;
+    }
+    let crit = ctx.level == Level::Critical;
+    let eager = ctx.rule == Some("eager");
+    let swp = if crit { SWAPPINESS_CRITICAL } else { SWAPPINESS_ELEVATED };
+    let focused_cold_min = if p.total_mb <= 8192 { 256 * MIB } else { 384 * MIB };
+    let r = |swappiness, min_idle_s, gentle, per_idle_cap, prio| {
+        Some(ReclaimPolicy { swappiness, min_idle_s, gentle, per_idle_cap, prio })
+    };
+    match ctx.class {
+        Class::Protected => none,
+        Class::Foreground => {
+            if ctx.browser_electron && ctx.inactive_anon >= focused_cold_min {
+                Policy { squeeze: false, reclaim: r(SWAPPINESS_ELEVATED, 0, true, true, 1) }
+            } else {
+                none
+            }
+        }
+        Class::Batch => Policy { squeeze: true, reclaim: r(SWAPPINESS_ELEVATED, 0, false, false, 0) },
+        Class::Service => {
+            let reclaim = match (ctx.app_focused, crit, eager) {
+                (true, true, _) => r(swp, 0, true, true, 1),
+                (true, false, _) => None,
+                (false, true, _) => r(SWAPPINESS_ELEVATED, 0, true, true, 1),
+                (false, false, true) => r(SWAPPINESS_ELEVATED, (p.idle_elevated_s / 4).min(15), true, true, 1),
+                (false, false, false) => r(SWAPPINESS_ELEVATED, p.idle_elevated_s / 2, true, true, 1),
+            };
+            Policy { squeeze: crit && !ctx.app_focused, reclaim }
+        }
+        Class::Helper => {
+            let reclaim = if ctx.app_focused {
+                if crit || (ctx.browser_electron && ctx.inactive_anon >= focused_cold_min) {
+                    r(SWAPPINESS_ELEVATED, 0, true, true, 1)
+                } else {
+                    None
+                }
+            } else if ctx.app_visible && !crit && !eager {
+                None
+            } else if crit {
+                r(swp, 0, ctx.app_visible && !eager, true, 0)
+            } else {
+                let idle = if eager {
+                    (p.idle_elevated_s / 4).min(15)
+                } else if ctx.browser_electron {
+                    (p.idle_elevated_s / 3).min(20)
+                } else {
+                    p.idle_elevated_s / 2
+                };
+                r(swp, idle, ctx.app_visible, true, 0)
+            };
+            Policy { squeeze: false, reclaim }
+        }
+        Class::Interactive => {
+            if ctx.app_focused {
+                return none;
+            }
+            // Bug W3 fix: a visible unfocused window (second monitor / tiled
+            // side-by-side) is spared at Elevated unless marked eager.
+            if ctx.app_visible && !crit && !eager {
+                return none;
+            }
+            let mut idle = if crit {
+                if ctx.browser_electron {
+                    (p.idle_critical_s / 2).min(10)
+                } else {
+                    p.idle_critical_s
+                }
+            } else if ctx.browser_electron {
+                (p.idle_elevated_s / 2).min(30)
+            } else {
+                p.idle_elevated_s
+            };
+            if eager {
+                idle = if crit { 0 } else { (idle / 2).min(15) };
+            }
+            let gentle = ctx.app_visible && !eager;
+            Policy { squeeze: false, reclaim: r(swp, idle, gentle, true, 2) }
         }
     }
 }
@@ -572,6 +816,343 @@ pub fn next_high(
         Some(h) if target >= h => HighAction::Keep,
         None if target >= cur => HighAction::Keep,
         _ => HighAction::Set(target),
+    }
+}
+
+/// Windup-free `memory.high` variant: adds a cold-page floor
+/// `cur - (inactive_anon / 2 + inactive_file)` so `memory.high` never winds up
+/// below a scope's active working set when `memory.stat` is available.
+pub fn next_high_v2(
+    cur: u64,
+    high: Option<u64>,
+    level: Level,
+    squeeze: bool,
+    self_psi: f64,
+    peak: u64,
+    stat: &ScopeStat,
+    p: &MemProfile,
+) -> HighAction {
+    let act = next_high(cur, high, level, squeeze, self_psi, peak, p);
+    if !squeeze || self_psi >= SELF_PSI_HOLD {
+        return act;
+    }
+    let HighAction::Set(target) = act else {
+        return act;
+    };
+    if stat.anon == 0 && stat.file == 0 {
+        return HighAction::Set(target);
+    }
+    let cold = (stat.inactive_anon / 2).saturating_add(stat.inactive_file);
+    let ws_floor = cur.saturating_sub(cold);
+    let clamped = target.max(ws_floor);
+    match high {
+        Some(h) if clamped >= h => HighAction::Keep,
+        None if clamped >= cur => HighAction::Keep,
+        _ => HighAction::Set(clamped),
+    }
+}
+
+/// Per-scope closed-loop AIMD reclaim controller + working-set & compressibility guard.
+#[derive(Clone, Debug)]
+pub struct ScopeLoopState {
+    pub prev_refault_anon: u64,
+    pub prev_restore_anon: u64,
+    pub prev_pgscan: u64,
+    pub prev_pgsteal: u64,
+    pub last_sample: Option<Instant>,
+    pub refault_ewma_fast: f64,
+    pub refault_ewma_slow: f64,
+    pub allowance_bytes: u64,
+    pub backoff_until: Option<Instant>,
+    pub incomp_until: Option<Instant>,
+    pub working_set_bytes: u64,
+}
+
+impl Default for ScopeLoopState {
+    fn default() -> Self {
+        Self {
+            prev_refault_anon: 0,
+            prev_restore_anon: 0,
+            prev_pgscan: 0,
+            prev_pgsteal: 0,
+            last_sample: None,
+            refault_ewma_fast: 0.0,
+            refault_ewma_slow: 0.0,
+            allowance_bytes: RECLAIM_CHUNK_ELEVATED,
+            backoff_until: None,
+            incomp_until: None,
+            working_set_bytes: 0,
+        }
+    }
+}
+
+impl ScopeLoopState {
+    /// Update two-speed EWMA refault telemetry from `memory.stat`.
+    pub fn observe(&mut self, stat: &ScopeStat, now: Instant) {
+        if let Some(prev_at) = self.last_sample {
+            let dt = now.duration_since(prev_at).as_secs_f64().max(0.25);
+            let d_refault = stat.refault_anon.saturating_sub(self.prev_refault_anon);
+            let d_restore = stat.restore_anon.saturating_sub(self.prev_restore_anon);
+            let rate = (d_refault.saturating_add(d_restore)) as f64 / dt;
+            self.refault_ewma_fast = self.refault_ewma_fast * 0.6 + rate * 0.4;
+            self.refault_ewma_slow = self.refault_ewma_slow * 0.94 + rate * 0.06;
+            if self.refault_ewma_fast >= 4.0 || d_refault > 64 || d_restore > 64 {
+                self.allowance_bytes = (self.allowance_bytes / 2).max(RECLAIM_ALLOWANCE_MIN);
+                self.backoff_until = Some(now + REFAULT_BACKOFF_COOLDOWN);
+            }
+        }
+        self.prev_refault_anon = stat.refault_anon;
+        self.prev_restore_anon = stat.restore_anon;
+        self.prev_pgscan = stat.pgscan_proactive;
+        self.prev_pgsteal = stat.pgsteal_proactive;
+        self.last_sample = Some(now);
+    }
+
+    pub fn in_backoff(&self, now: Instant) -> bool {
+        self.backoff_until.is_some_and(|t| now < t)
+    }
+
+    pub fn in_incomp_cooldown(&self, now: Instant) -> bool {
+        self.incomp_until.is_some_and(|t| now < t)
+    }
+
+    /// Record outcome of one proactive reclaim write and adjust AIMD allowance
+    /// + zram compressibility cooldown.
+    pub fn on_reclaim_result(
+        &mut self,
+        before_stat: &ScopeStat,
+        after_stat: &ScopeStat,
+        zram_before: Option<(u64, u64)>,
+        zram_after: Option<(u64, u64)>,
+        swapped: u64,
+        now: Instant,
+    ) {
+        let d_scan = after_stat.pgscan_proactive.saturating_sub(before_stat.pgscan_proactive);
+        let d_steal = after_stat.pgsteal_proactive.saturating_sub(before_stat.pgsteal_proactive);
+        let d_refault = after_stat.refault_anon.saturating_sub(before_stat.refault_anon);
+        let eff = if d_scan >= 64 { d_steal as f64 / d_scan as f64 } else { 1.0 };
+
+        if d_refault > 32 || eff < 0.20 || swapped == 0 {
+            self.allowance_bytes = (self.allowance_bytes / 2).max(RECLAIM_ALLOWANCE_MIN);
+            if d_refault > 32 {
+                self.backoff_until = Some(now + REFAULT_BACKOFF_COOLDOWN);
+            }
+        } else if eff >= 0.25 && self.refault_ewma_fast < 1.0 {
+            self.allowance_bytes = (self.allowance_bytes + RECLAIM_ALLOWANCE_STEP).min(RECLAIM_CHUNK_CRITICAL);
+        }
+
+        if let (Some((o0, u0)), Some((o1, u1))) = (zram_before, zram_after) {
+            let d_orig = o1.saturating_sub(o0);
+            let d_used = u1.saturating_sub(u0);
+            if d_orig >= 8 * MIB && d_used > 0 && (d_orig as f64 / d_used as f64) < 1.15 {
+                self.incomp_until = Some(now + INCOMPRESSIBLE_COOLDOWN);
+                self.allowance_bytes = RECLAIM_ALLOWANCE_MIN;
+            }
+        }
+    }
+
+    /// Bounded safe reclaim chunk for this scope, respecting cold `inactive_anon`,
+    /// working-set floor, and AIMD allowance.
+    pub fn bound_chunk(
+        &self,
+        base_chunk: u64,
+        stat: &ScopeStat,
+        lvl: Level,
+        focused_browser: bool,
+        budget_left: u64,
+    ) -> u64 {
+        if base_chunk == 0 || budget_left == 0 {
+            return 0;
+        }
+        if focused_browser && (self.refault_ewma_fast >= 0.5 || self.refault_ewma_slow >= 1.0) {
+            return 0;
+        }
+        // When memory.stat is unavailable (unit tests / older kernels), trust base_chunk.
+        if stat.anon == 0 && stat.inactive_anon == 0 {
+            return base_chunk.min(self.allowance_bytes).min(budget_left);
+        }
+        let gamma = if focused_browser {
+            0.35
+        } else if lvl == Level::Critical {
+            0.80
+        } else {
+            0.50
+        };
+        let cold_cap = (stat.inactive_anon as f64 * gamma) as u64;
+        if cold_cap < 4 * MIB {
+            return 0;
+        }
+        let ws_cap = if lvl == Level::Critical || self.working_set_bytes == 0 {
+            u64::MAX
+        } else {
+            stat.anon.saturating_sub(self.working_set_bytes)
+        };
+        base_chunk
+            .min(self.allowance_bytes)
+            .min(cold_cap)
+            .min(ws_cap)
+            .min(budget_left)
+    }
+}
+
+/// Holt double-exponential smoothing tracker for rapid allocation spikes +
+/// 5-minute PSI stall ring (`stall_ms_5m`) computed from lag-free `total=` counters.
+#[derive(Clone, Debug, Default)]
+pub struct HoltTracker {
+    pub level_mb: f64,
+    pub trend_mb_s: f64,
+    pub samples: u32,
+    pub last_sample: Option<Instant>,
+    pub prev_psi_us: Option<(u64, u64)>,
+    pub inst_psi_some_pct: f64,
+    pub ring: VecDeque<(Instant, u64, u64)>,
+    pub total_mb: u64,
+}
+
+impl HoltTracker {
+    pub fn sample(
+        &mut self,
+        now: Instant,
+        total_mb: u64,
+        avail_mb: u64,
+        psi_some_us: u64,
+        psi_full_us: u64,
+    ) {
+        self.total_mb = total_mb;
+        let x = avail_mb as f64;
+        if let Some(prev_at) = self.last_sample {
+            let dt = now.duration_since(prev_at).as_secs_f64();
+            if dt >= 0.1 {
+                let prev_l = self.level_mb;
+                if self.samples <= 1 {
+                    self.level_mb = x;
+                    self.trend_mb_s = (x - prev_l) / dt;
+                } else {
+                    let alpha = 0.5;
+                    let beta = 0.35;
+                    let new_l = alpha * x + (1.0 - alpha) * (prev_l + self.trend_mb_s * dt);
+                    let slope = (new_l - prev_l) / dt;
+                    self.trend_mb_s = beta * slope + (1.0 - beta) * self.trend_mb_s;
+                    self.level_mb = new_l;
+                }
+                self.samples = self.samples.saturating_add(1);
+
+                if let Some((ps0, pf0)) = self.prev_psi_us {
+                    let ds = psi_some_us.saturating_sub(ps0);
+                    let df = psi_full_us.saturating_sub(pf0);
+                    self.inst_psi_some_pct = (ds as f64 / (dt * 1_000_000.0) * 100.0).clamp(0.0, 100.0);
+                    self.ring.push_back((now, ds, df));
+                }
+            }
+        } else {
+            self.level_mb = x;
+            self.trend_mb_s = 0.0;
+            self.samples = 1;
+        }
+        self.last_sample = Some(now);
+        self.prev_psi_us = Some((psi_some_us, psi_full_us));
+        let cutoff = Duration::from_secs(300);
+        while let Some(&(t, _, _)) = self.ring.front() {
+            if now.duration_since(t) > cutoff {
+                self.ring.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Estimated seconds until `avail_mb` hits `critical_enter`, or `None` when not draining.
+    pub fn tte_critical_s(&self, p: &MemProfile) -> Option<f64> {
+        if self.total_mb == 0 || self.trend_mb_s >= -32.0 {
+            return None;
+        }
+        let crit_mb = self.total_mb as f64 * (p.critical_enter / 100.0);
+        if self.level_mb <= crit_mb {
+            return Some(0.0);
+        }
+        Some((self.level_mb - crit_mb) / (-self.trend_mb_s))
+    }
+
+    /// Early predictive escalation when memory is draining > 256 MiB/s and
+    /// would hit critical within 4 seconds.
+    pub fn predictive_level(&self, p: &MemProfile) -> Option<Level> {
+        if self.trend_mb_s > -256.0 {
+            return None;
+        }
+        let tte = self.tte_critical_s(p)?;
+        if tte < 2.0 {
+            Some(Level::Critical)
+        } else if tte < 4.0 {
+            Some(Level::Elevated)
+        } else {
+            None
+        }
+    }
+
+    /// `(some_ms, full_ms)` total memory stall over the last 5 minutes.
+    pub fn stall_ms_5m(&self) -> (u64, u64) {
+        let mut some_us = 0u64;
+        let mut full_us = 0u64;
+        for &(_, ds, df) in &self.ring {
+            some_us = some_us.saturating_add(ds);
+            full_us = full_us.saturating_add(df);
+        }
+        (some_us / 1000, full_us / 1000)
+    }
+}
+
+/// Structured live Explain event persisted in `governor.json` (max 12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GovEvent {
+    pub ts: u64,
+    pub kind: String,
+    pub app: String,
+    pub mb: u64,
+    pub reason: String,
+}
+
+impl GovEvent {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ts": self.ts,
+            "kind": crate::cap_str(&self.kind),
+            "app": crate::cap_str(&self.app),
+            "mb": self.mb,
+            "reason": crate::cap_str(&self.reason),
+        })
+    }
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn push_event(ring: &mut VecDeque<GovEvent>, kind: &str, app: &str, mb: u64, reason: &str) {
+    let ts = unix_secs();
+    if kind == "compress" || kind == "filecache" {
+        if let Some(last) = ring.back_mut() {
+            if last.kind == kind && last.app == app && ts.saturating_sub(last.ts) <= 60 {
+                last.mb = last.mb.saturating_add(mb);
+                last.ts = ts;
+                if !reason.is_empty() {
+                    last.reason = reason.to_string();
+                }
+                return;
+            }
+        }
+    }
+    ring.push_back(GovEvent {
+        ts,
+        kind: kind.to_string(),
+        app: app.to_string(),
+        mb,
+        reason: reason.to_string(),
+    });
+    while ring.len() > EVENT_RING_MAX {
+        ring.pop_front();
     }
 }
 
@@ -1186,7 +1767,13 @@ fn has_controller(rel: &str, file: &str, name: &str) -> bool {
     read_trim(&format!("{CGROOT}{rel}/{file}")).is_some_and(|s| s.split_whitespace().any(|c| c == name))
 }
 
-/// True when no child of `rel` carries a CPU setting (weight, quota, clamp)
+/// True when a `sched_ext` BPF scheduler (e.g. `scx_lavd`, `scx_bpfland`) is active:
+/// yield CPU QoS writes so we never fight the external scheduler.
+pub fn sched_ext_active() -> bool {
+    read_trim("/sys/kernel/sched_ext/state").as_deref() == Some("enabled")
+}
+
+/// True when no child of `rel` carries a CPU setting (weight, quota, clamp, idle)
 /// other than the defaults: switching the controller off would drop it.
 fn children_cpu_default(rel: &str) -> bool {
     let Ok(rd) = fs::read_dir(format!("{CGROOT}{rel}")) else {
@@ -1198,6 +1785,7 @@ fn children_cpu_default(rel: &str) -> bool {
         }
         let child = format!("{rel}/{}", e.file_name().to_string_lossy());
         if read_cpu_weight(&child).is_some_and(|w| w != 100)
+            || read_cpu_idle(&child).is_some_and(|i| i != 0)
             || read_uclamp_max(&child).is_some_and(|u| u != "max")
             || read_trim(&format!("{CGROOT}{child}/cpu.max")).is_some_and(|m| !m.starts_with("max"))
         {
@@ -1232,6 +1820,88 @@ fn read_cpu_weight(rel: &str) -> Option<u64> {
 
 fn write_cpu_weight(rel: &str, value: &str) -> bool {
     cg_write(rel, "cpu.weight", value)
+}
+
+fn read_cpu_idle(rel: &str) -> Option<u64> {
+    read_trim(&format!("{CGROOT}{rel}/cpu.idle")).and_then(|s| s.parse().ok())
+}
+
+fn write_cpu_idle(rel: &str, value: &str) -> bool {
+    cg_write(rel, "cpu.idle", value)
+}
+
+/// Owned per-thread `timerslack_ns` overrides (rootless on user-namespace
+/// Chromium/Electron renderers): `"pid:tid:start"` -> `(orig_ns, wrote_ns)`.
+type OwnedSlack = BTreeMap<String, (u64, u64)>;
+
+fn read_timerslack_ns(pid: u32, tid: u32) -> Option<u64> {
+    read_trim(&format!("/proc/{pid}/task/{tid}/timerslack_ns")).and_then(|s| s.parse().ok())
+}
+
+fn write_timerslack_ns(pid: u32, tid: u32, ns: u64) -> bool {
+    crate::safefs::write_kernel_io(&format!("/proc/{pid}/task/{tid}/timerslack_ns"), &ns.to_string()).is_ok()
+}
+
+fn load_saved_timerslack_tids(v: &Value) -> OwnedSlack {
+    let mut out = BTreeMap::new();
+    let Some(obj) = v.get("saved_timerslack_tids").and_then(|x| x.as_object()) else {
+        return out;
+    };
+    for (k, entry) in obj.iter().take(1024) {
+        if parse_tid_key(k).is_none() {
+            continue;
+        }
+        let Some(wrote) = entry.get("wrote").and_then(|x| x.as_u64()).filter(|&x| x >= 1_000_000 && x <= 1_000_000_000) else {
+            continue;
+        };
+        let orig = entry.get("orig").and_then(|x| x.as_u64()).filter(|&x| x > 0 && x <= 1_000_000_000).unwrap_or(50_000);
+        out.insert(k.clone(), (orig, wrote));
+    }
+    out
+}
+
+fn saved_slack_json(saved: &OwnedSlack) -> Value {
+    let m: Map = saved
+        .iter()
+        .map(|(k, (o, w))| (k.clone(), json!({"orig": *o, "wrote": *w})))
+        .collect();
+    Value::Object(m)
+}
+
+fn release_timerslack_tids_with<FStart, FGet, FSet>(
+    saved: &OwnedSlack,
+    mut start_of: FStart,
+    mut get_slack: FGet,
+    mut set_slack: FSet,
+) -> (usize, OwnedSlack)
+where
+    FStart: FnMut(u32, u32) -> Option<u64>,
+    FGet: FnMut(u32, u32) -> Option<u64>,
+    FSet: FnMut(u32, u32, u64) -> bool,
+{
+    let mut n = 0;
+    let mut rem = BTreeMap::new();
+    for (k, &(orig, wrote)) in saved {
+        let Some((pid, tid, start)) = parse_tid_key(k) else {
+            continue;
+        };
+        if start_of(pid, tid) != Some(start) {
+            continue;
+        }
+        if get_slack(pid, tid) != Some(wrote) {
+            continue;
+        }
+        if set_slack(pid, tid, orig) {
+            n += 1;
+        } else {
+            rem.insert(k.clone(), (orig, wrote));
+        }
+    }
+    (n, rem)
+}
+
+fn release_timerslack_tids(saved: &OwnedSlack) -> (usize, OwnedSlack) {
+    release_timerslack_tids_with(saved, thread_start_time, read_timerslack_ns, write_timerslack_ns)
 }
 
 fn read_uclamp_max(rel: &str) -> Option<String> {
@@ -1283,7 +1953,7 @@ fn label(rel: &str, pids: &[u64]) -> String {
 }
 
 /// What the compositor says right now: window pids, their non-generic
-/// comms, the focused pid and its comm.
+/// comms, the focused pid and its comm, and MRU focusHistoryID ranks.
 struct Desktop {
     blind: bool,
     windowed: BTreeSet<u64>,
@@ -1291,6 +1961,9 @@ struct Desktop {
     /// Pids (and their non-generic comms) with a window on screen.
     visible: BTreeSet<u64>,
     visible_comms: BTreeSet<String>,
+    /// Minimum `focusHistoryID` per windowed pid (0 = focused, higher = older).
+    focus_rank: BTreeMap<u64, i64>,
+    focus_rank_comm: BTreeMap<String, i64>,
     focus_state: FocusState,
     focus: Option<u64>,
     focus_comm: Option<String>,
@@ -1300,6 +1973,21 @@ fn desktop() -> Desktop {
     let mons = monitors();
     let wins = clients(&mons);
     let windowed: BTreeSet<u64> = wins.iter().map(|w| w.pid).collect();
+    let mut focus_rank: BTreeMap<u64, i64> = BTreeMap::new();
+    let mut focus_rank_comm: BTreeMap<String, i64> = BTreeMap::new();
+    for w in &wins {
+        focus_rank
+            .entry(w.pid)
+            .and_modify(|r| *r = (*r).min(w.focus_history_id))
+            .or_insert(w.focus_history_id);
+        let c = comm(w.pid);
+        if !GENERIC_COMMS.contains(&c.as_str()) {
+            focus_rank_comm
+                .entry(c)
+                .and_modify(|r| *r = (*r).min(w.focus_history_id))
+                .or_insert(w.focus_history_id);
+        }
+    }
     let active: Vec<(i64, i64)> = mons.iter().map(|m| (m.ws, m.special_ws)).collect();
     let visible: BTreeSet<u64> = wins
         .iter()
@@ -1325,7 +2013,18 @@ fn desktop() -> Desktop {
     let focus_state = focus_state();
     let focus = focus_state.pid();
     let focus_comm = focus.map(comm).filter(|c| !GENERIC_COMMS.contains(&c.as_str()));
-    Desktop { blind, windowed, windowed_comms, visible, visible_comms, focus_state, focus, focus_comm }
+    Desktop {
+        blind,
+        windowed,
+        windowed_comms,
+        visible,
+        visible_comms,
+        focus_rank,
+        focus_rank_comm,
+        focus_state,
+        focus,
+        focus_comm,
+    }
 }
 
 impl Desktop {
@@ -1341,6 +2040,22 @@ impl Desktop {
     /// The leaf, or its app (same comm), has a window on screen.
     fn app_visible(&self, pids: &[u64], comms: &[String]) -> bool {
         pids.iter().any(|p| self.visible.contains(p)) || comms.iter().any(|c| self.visible_comms.contains(c))
+    }
+
+    /// Best MRU focus rank for this leaf (0 = focused, 1 = previous window, higher = older).
+    fn mru_rank(&self, pids: &[u64], comms: &[String]) -> i64 {
+        let mut best = i64::MAX;
+        for p in pids {
+            if let Some(&r) = self.focus_rank.get(p) {
+                best = best.min(r);
+            }
+        }
+        for c in comms {
+            if let Some(&r) = self.focus_rank_comm.get(c) {
+                best = best.min(r);
+            }
+        }
+        best
     }
 }
 
@@ -1456,9 +2171,11 @@ pub fn release_all() -> usize {
     let v = read_state();
     let saved = load_saved_u64(&v, "saved", "max");
     let saved_cpu = load_saved_u64(&v, "saved_cpu", "100");
+    let saved_cpu_idle = load_saved_u64(&v, "saved_cpu_idle", "0");
     let saved_uclamp = load_saved_str(&v, "saved_uclamp", "max");
     let saved_uclamp_min = load_saved_str(&v, "saved_uclamp_min", "0.00");
     let saved_session_tids = load_saved_session_tids(&v);
+    let saved_timerslack_tids = load_saved_timerslack_tids(&v);
     // memory.low written by an earlier version (the focused-app protection,
     // since removed): still restored so an upgrade leaves nothing behind.
     let saved_low = load_saved_u64(&v, "saved_low", "0");
@@ -1466,9 +2183,11 @@ pub fn release_all() -> usize {
     let skip: BTreeSet<String> = marker_units().into_iter().collect();
     let mut rem_saved: Owned = BTreeMap::new();
     let mut rem_cpu: Owned = BTreeMap::new();
+    let mut rem_cpu_idle: Owned = BTreeMap::new();
     let mut rem_uclamp: OwnedStr = BTreeMap::new();
     let mut rem_uclamp_min: OwnedStr = BTreeMap::new();
     let mut rem_session_tids: OwnedTids = BTreeMap::new();
+    let mut rem_timerslack_tids: OwnedSlack = BTreeMap::new();
     let mut rem_low: Owned = BTreeMap::new();
     let mut rem_ctrl: BTreeSet<String> = BTreeSet::new();
     let mut n = 0;
@@ -1492,6 +2211,16 @@ pub fn release_all() -> usize {
             n += 1;
         } else {
             rem_cpu.insert(rel.clone(), (orig.clone(), *wrote));
+        }
+    }
+    for (rel, (orig, wrote)) in &saved_cpu_idle {
+        if read_cpu_idle(rel) != Some(*wrote) {
+            continue;
+        }
+        if write_cpu_idle(rel, orig) {
+            n += 1;
+        } else {
+            rem_cpu_idle.insert(rel.clone(), (orig.clone(), *wrote));
         }
     }
     for (rel, (orig, wrote)) in &saved_uclamp {
@@ -1521,6 +2250,11 @@ pub fn release_all() -> usize {
         n += restored;
         rem_session_tids = rem;
     }
+    if !saved_timerslack_tids.is_empty() {
+        let (restored, rem) = release_timerslack_tids(&saved_timerslack_tids);
+        n += restored;
+        rem_timerslack_tids = rem;
+    }
     for (rel, (orig, wrote)) in &saved_low {
         if read_mem_low(rel) != Some(*wrote) {
             continue;
@@ -1547,12 +2281,17 @@ pub fn release_all() -> usize {
         "enabled": true,
         "saved": saved_json(&rem_saved),
         "saved_cpu": saved_json(&rem_cpu),
+        "saved_cpu_idle": saved_json(&rem_cpu_idle),
         "saved_uclamp": saved_str_json(&rem_uclamp),
         "saved_uclamp_min": saved_str_json(&rem_uclamp_min),
         "saved_session_uclamp_tids": saved_tids_json(&rem_session_tids),
+        "saved_timerslack_tids": saved_slack_json(&rem_timerslack_tids),
         "saved_ctrl": ctrl_json(&rem_ctrl),
         "limited": Vec::<Value>::new(),
         "napped": Vec::<Value>::new(),
+        "events": Vec::<Value>::new(),
+        "stall_ms_5m": json!({"some": 0, "full": 0}),
+        "nudge": Value::Null,
         "filecache_guard": false,
         "refault_mb_s": 0.0,
         "cpu_busy": false,
@@ -1569,9 +2308,14 @@ pub fn release_all() -> usize {
 
 struct Cand {
     rel: String,
+    name: String,
     cur: u64,
     psi: f64,
     idle: Duration,
+    rank: i64,
+    stat: ScopeStat,
+    focused_browser: bool,
+    eager: bool,
     pol: ReclaimPolicy,
 }
 
@@ -1580,9 +2324,11 @@ pub struct Governor {
     profile: MemProfile,
     saved: Owned,
     saved_cpu: Owned,
+    saved_cpu_idle: Owned,
     saved_uclamp: OwnedStr,
     saved_uclamp_min: OwnedStr,
     saved_session_tids: OwnedTids,
+    saved_timerslack_tids: OwnedSlack,
     /// Slices whose cpu controller we switched on to weight their children.
     saved_ctrl: BTreeSet<String>,
     last_focus: BTreeMap<String, Instant>,
@@ -1590,6 +2336,14 @@ pub struct Governor {
     idle_reclaimed: BTreeMap<String, u64>,
     /// (peak memory.current, when it was set): decays after PEAK_WINDOW.
     recent_peak: BTreeMap<String, (u64, Instant)>,
+    /// Per-scope AIMD closed-loop state (two-speed EWMA, working set, incompressibility).
+    scope_loop: BTreeMap<String, ScopeLoopState>,
+    /// Holt predictive runway + 5-minute PSI stall ring.
+    holt: HoltTracker,
+    /// 12-entry merged Explain event ring for the HUD & tooltip.
+    events: VecDeque<GovEvent>,
+    /// Optional 1-verb Smart Nudge (`zram_full` | `runway`).
+    nudge: Value,
     started: Instant,
     /// Bytes that went to swap/zram through our reclaim requests.
     reclaimed_total: u64,
@@ -1607,6 +2361,9 @@ pub struct Governor {
     /// Session thread identities (`"pid:tid:start"`) where `sched_setattr` failed
     /// (e.g. `EPERM` on setuid helpers or `EINVAL` when `want > uclamp_max`).
     session_tid_failed: BTreeSet<String>,
+    /// Thread identities (`"pid:tid:start"`) where `timerslack_ns` write failed
+    /// (e.g. `EPERM` on non-user-namespace threads — never retried).
+    timerslack_failed: BTreeSet<String>,
 }
 
 impl Governor {
@@ -1623,13 +2380,19 @@ impl Governor {
             profile,
             saved: load_saved_u64(&rem, "saved", "max"),
             saved_cpu: load_saved_u64(&rem, "saved_cpu", "100"),
+            saved_cpu_idle: load_saved_u64(&rem, "saved_cpu_idle", "0"),
             saved_uclamp: load_saved_str(&rem, "saved_uclamp", "max"),
             saved_uclamp_min: load_saved_str(&rem, "saved_uclamp_min", "0.00"),
             saved_session_tids: load_saved_session_tids(&rem),
+            saved_timerslack_tids: load_saved_timerslack_tids(&rem),
             saved_ctrl: load_saved_ctrl(&rem),
             last_focus: BTreeMap::new(),
             idle_reclaimed: BTreeMap::new(),
             recent_peak: BTreeMap::new(),
+            scope_loop: BTreeMap::new(),
+            holt: HoltTracker::default(),
+            events: VecDeque::with_capacity(EVENT_RING_MAX),
+            nudge: Value::Null,
             started: Instant::now(),
             reclaimed_total: 0,
             cpu_busy: false,
@@ -1639,11 +2402,107 @@ impl Governor {
             qos_idle_ticks: 0,
             ctrl_failed: BTreeSet::new(),
             session_tid_failed: BTreeSet::new(),
+            timerslack_failed: BTreeSet::new(),
         }
     }
 
     pub fn level(&self) -> Level {
         self.level
+    }
+
+    /// Fast 500 ms telemetry update for Holt predictive runway and lag-free PSI stall proof.
+    pub fn sample_fast(&mut self, total_mb: u64, avail_mb: u64, psi_some_us: u64, psi_full_us: u64) {
+        self.holt
+            .sample(Instant::now(), total_mb, avail_mb, psi_some_us, psi_full_us);
+    }
+
+    /// Sub-millisecond focus wakeup called immediately on Hyprland `activewindow` events.
+    /// Restores any owned throttle/nap/idle/timerslack knobs on the newly focused scope
+    /// without waiting for the 2 s control tick.
+    pub fn on_focus(&mut self, pid: u64) {
+        let Some((rel, _)) = proc_cgroup(pid) else {
+            return;
+        };
+        if !crate::cg_path_ok(&rel) {
+            return;
+        }
+        let now = Instant::now();
+        self.last_focus.insert(rel.clone(), now);
+        self.idle_reclaimed.remove(&rel);
+        let stat = read_scope_stat(&rel);
+        if stat.active_anon > 0 {
+            self.scope_loop.entry(rel.clone()).or_default().working_set_bytes = stat.active_anon;
+        }
+
+        let mut woke = false;
+        // 1. Release memory.high if we owned it.
+        if let Some((orig, wrote)) = self.saved.get(&rel).cloned() {
+            if read_high(&rel) == Some(wrote) && write_high(&rel, &orig) {
+                self.saved.remove(&rel);
+                woke = true;
+            }
+        }
+        // 2. Restore cpu.idle=0 and cpu.uclamp.max=max on the scope & its parent slice.
+        let app_slice = format!("{}/app.slice", user_root());
+        let mut nodes = vec![rel.clone()];
+        let mut anc = parent_of(&rel);
+        while !anc.is_empty() && anc != app_slice && anc.starts_with(&format!("{app_slice}/")) {
+            nodes.push(anc.to_string());
+            anc = parent_of(anc);
+        }
+        for node in &nodes {
+            if self.saved_cpu_idle.contains_key(node) && self.apply_cpu_idle(node, false) {
+                woke = true;
+            }
+            if self.saved_uclamp.contains_key(node) {
+                self.apply_uclamp_max(node, None);
+                woke = true;
+            }
+            if let Some(wrote) = self.saved_cpu.get(node).map(|(_, w)| *w) {
+                if wrote < 100 {
+                    self.apply_cpu_weight(node, None);
+                    woke = true;
+                }
+            }
+        }
+        // 3. Immediately boost focused scope if pressured or CPU contended (unless sched_ext).
+        if !sched_ext_active() && (self.level != Level::Calm || self.cpu_busy) && pref_num("govAppNap", 1.0) > 0.0 {
+            for node in &nodes {
+                if read_cpu_weight(node).is_some() {
+                    let _ = self.apply_cpu_weight(node, Some(CPU_WEIGHT_FOREGROUND));
+                }
+            }
+        }
+        // 4. Restore any coalesced timerslack_ns on threads belonging to this scope.
+        let pids: BTreeSet<u32> = procs(&rel)
+            .into_iter()
+            .filter_map(|p| u32::try_from(p).ok())
+            .collect();
+        if !pids.is_empty() && !self.saved_timerslack_tids.is_empty() {
+            let mut to_restore: OwnedSlack = BTreeMap::new();
+            for (k, &v) in &self.saved_timerslack_tids {
+                if parse_tid_key(k).is_some_and(|(p, _, _)| pids.contains(&p)) {
+                    to_restore.insert(k.clone(), v);
+                }
+            }
+            if !to_restore.is_empty() {
+                let (restored, rem) = release_timerslack_tids(&to_restore);
+                for k in to_restore.keys() {
+                    if !rem.contains_key(k) {
+                        self.saved_timerslack_tids.remove(k);
+                    }
+                }
+                if restored > 0 {
+                    woke = true;
+                }
+            }
+        }
+        if woke {
+            let _ = self.persist();
+            let app = comm(pid);
+            let label_str = if app.is_empty() { unit_of(&rel) } else { app };
+            push_event(&mut self.events, "unnap", &label_str, 0, "focused");
+        }
     }
 
     fn peak(&mut self, rel: &str, cur: u64, now: Instant) -> u64 {
@@ -1673,12 +2532,16 @@ impl Governor {
             self.level = Level::Calm;
             self.cpu_busy = false;
             self.fc_guard = false;
+            self.nudge = Value::Null;
             self.session_tid_failed.clear();
+            self.timerslack_failed.clear();
             if !self.saved.is_empty()
                 || !self.saved_cpu.is_empty()
+                || !self.saved_cpu_idle.is_empty()
                 || !self.saved_uclamp.is_empty()
                 || !self.saved_uclamp_min.is_empty()
                 || !self.saved_session_tids.is_empty()
+                || !self.saved_timerslack_tids.is_empty()
                 || !self.saved_ctrl.is_empty()
             {
                 let _ = self.persist();
@@ -1686,15 +2549,19 @@ impl Governor {
                 let rem = read_state();
                 self.saved = load_saved_u64(&rem, "saved", "max");
                 self.saved_cpu = load_saved_u64(&rem, "saved_cpu", "100");
+                self.saved_cpu_idle = load_saved_u64(&rem, "saved_cpu_idle", "0");
                 self.saved_uclamp = load_saved_str(&rem, "saved_uclamp", "max");
                 self.saved_uclamp_min = load_saved_str(&rem, "saved_uclamp_min", "0.00");
                 self.saved_session_tids = load_saved_session_tids(&rem);
+                self.saved_timerslack_tids = load_saved_timerslack_tids(&rem);
                 self.saved_ctrl = load_saved_ctrl(&rem);
                 if self.saved.is_empty()
                     && self.saved_cpu.is_empty()
+                    && self.saved_cpu_idle.is_empty()
                     && self.saved_uclamp.is_empty()
                     && self.saved_uclamp_min.is_empty()
                     && self.saved_session_tids.is_empty()
+                    && self.saved_timerslack_tids.is_empty()
                     && self.saved_ctrl.is_empty()
                 {
                     eprintln!("governor: disabled by pref, limits released");
@@ -1710,17 +2577,31 @@ impl Governor {
         let reclaim_on = pref_num("govReclaim", 1.0) > 0.0;
         let app_nap_on = pref_num("govAppNap", 1.0) > 0.0;
         let session_boost_mode = pref_str("govSessionBoost", "auto");
+        let rules = mem_rules();
+        let scx_on = sched_ext_active();
         let p = self.profile.tuned(&mode, swp, proactive_swp);
+        // Use the higher of 10 s avg10 and instantaneous PSI stall rate so
+        // sudden stalls escalate without waiting for the 10 s moving average.
+        let eff_psi_some = psi_some.max(self.holt.inst_psi_some_pct);
         // TM_GOV_LEVEL pins the level (testing), like the other TM_* knobs.
-        let lvl = match std::env::var("TM_GOV_LEVEL").as_deref() {
+        let mut lvl = match std::env::var("TM_GOV_LEVEL").as_deref() {
             Ok("calm") => Level::Calm,
             Ok("elevated") => Level::Elevated,
             Ok("critical") => Level::Critical,
-            _ => level(&p, avail_pct, psi_some, self.level),
+            _ => level(&p, avail_pct, eff_psi_some, self.level),
         };
+        if std::env::var("TM_GOV_LEVEL").is_err() {
+            if let Some(pred) = self.holt.predictive_level(&p) {
+                if (pred == Level::Critical && lvl != Level::Critical)
+                    || (pred == Level::Elevated && lvl == Level::Calm)
+                {
+                    lvl = pred;
+                }
+            }
+        }
         if lvl != self.level {
             eprintln!(
-                "governor: {} -> {} ({avail_pct:.1}% avail, psi_some {psi_some:.1})",
+                "governor: {} -> {} ({avail_pct:.1}% avail, psi_some {eff_psi_some:.1})",
                 self.level.as_str(),
                 lvl.as_str()
             );
@@ -1749,7 +2630,7 @@ impl Governor {
             self.fc_guard = fc_guard;
         }
         let cpu_psi = cpu_psi_some();
-        let cpu_busy = app_nap_on && cpu_busy_next(self.cpu_busy, cpu_psi, &mode);
+        let cpu_busy = app_nap_on && !scx_on && cpu_busy_next(self.cpu_busy, cpu_psi, &mode);
         if cpu_busy != self.cpu_busy {
             eprintln!(
                 "governor: cpu qos {} (cpu pressure {cpu_psi:.0}%)",
@@ -1775,7 +2656,10 @@ impl Governor {
         // Every live leaf's CPU target (NONE = leave alone), and the
         // demoted ones with their pids (for the status list).
         let mut targets: BTreeMap<String, QosTarget> = BTreeMap::new();
+        let mut idle_targets: BTreeSet<String> = BTreeSet::new();
+        let mut slack_targets: BTreeMap<u32, u64> = BTreeMap::new(); // pid -> target timerslack_ns
         let mut demoted: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut biggest_hog: Option<(u64, String)> = None;
 
         for rel in leaves() {
             let pids = procs(&rel);
@@ -1785,6 +2669,17 @@ impl Governor {
             live.insert(rel.clone());
             let comms: Vec<String> = pids.iter().map(|p| comm(*p)).collect();
             let (class, _, app_focused) = desk.facts(&rel, &pids, &comms);
+            let app_visible = desk.app_visible(&pids, &comms);
+            let rule = leaf_rule(&comms, &rules);
+            let browser_electron = is_browser_or_electron(&comms, &unit_of(&rel));
+            let stat = read_scope_stat(&rel);
+            {
+                let ls = self.scope_loop.entry(rel.clone()).or_default();
+                ls.observe(&stat, now);
+                if app_focused && stat.active_anon > 0 {
+                    ls.working_set_bytes = stat.active_anon;
+                }
+            }
             if app_focused {
                 self.last_focus.insert(rel.clone(), now);
                 if !(class == Class::Helper && lvl == Level::Critical) {
@@ -1795,18 +2690,25 @@ impl Governor {
                 continue;
             }
             let cur = read_u64(&rel, "memory.current");
+            let lbl = label(&rel, &pids);
+            if !app_focused && class != Class::Protected && rule != Some("pin") && cur >= p.min_leaf_bytes() {
+                if biggest_hog.as_ref().is_none_or(|(b, _)| cur > *b) {
+                    biggest_hog = Some((cur, lbl.clone()));
+                }
+            }
             let since = self.last_focus.get(&rel).copied().unwrap_or(self.started);
             let idle = now.duration_since(since);
+            let exempt_nap = rule == Some("pin") || comms.iter().any(|c| EXCLUDE_COMMS.contains(&c.as_str()));
 
             // CPU QoS target; applied after the loop, where the leaf's
             // group meets the other apps (see plan_cpu_weights).
-            let qos = if desk.blind || !app_nap_on {
+            let qos = if desk.blind || !app_nap_on || scx_on {
                 QosTarget::NONE
             } else {
                 let facts = QosFacts {
                     app_focused,
-                    app_visible: desk.app_visible(&pids, &comms),
-                    exempt_from_nap: comms.iter().any(|c| EXCLUDE_COMMS.contains(&c.as_str())),
+                    app_visible,
+                    exempt_from_nap: exempt_nap,
                     idle_s: idle.as_secs(),
                 };
                 qos_policy(class, lvl, cpu_busy, facts, &p, &mode, ecore)
@@ -1814,6 +2716,45 @@ impl Governor {
             targets.insert(rel.clone(), qos);
             if qos.cpu_weight.is_some_and(|w| w < 100) {
                 demoted.push((rel.clone(), pids.clone()));
+            }
+
+            // SCHED_IDLE (`cpu.idle=1`): batch under Critical, or long-napped
+            // hidden apps, when not pinned / visible / sched_ext.
+            if !desk.blind && app_nap_on && !scx_on && !exempt_nap && !app_focused && !app_visible {
+                let want_idle = (class == Class::Batch && lvl == Level::Critical)
+                    || (qos.cpu_weight == Some(CPU_WEIGHT_NAPPED)
+                        && idle.as_secs()
+                            >= if lvl == Level::Critical {
+                                p.idle_critical_s.saturating_mul(2)
+                            } else {
+                                p.idle_elevated_s.saturating_mul(2)
+                            });
+                if want_idle {
+                    idle_targets.insert(rel.clone());
+                }
+            }
+
+            // Rootless UserNS timerslack_ns coalescing for hidden background
+            // Browser/Electron or napped scopes (works rootlessly on Chromium/
+            // Electron sandboxed renderers & Flatpak/bwrap!).
+            if !desk.blind && app_nap_on && !exempt_nap && !app_focused && !app_visible {
+                let want_slack = if qos.cpu_weight == Some(CPU_WEIGHT_NAPPED) || (browser_electron && lvl == Level::Critical) {
+                    Some(TIMERSLACK_NAPPED_NS)
+                } else if browser_electron
+                    && lvl == Level::Elevated
+                    && idle.as_secs() >= (p.idle_elevated_s / 3).min(20)
+                {
+                    Some(TIMERSLACK_ELEVATED_NS)
+                } else {
+                    None
+                };
+                if let Some(ns) = want_slack {
+                    for &pid in &pids {
+                        if let Ok(p32) = u32::try_from(pid) {
+                            slack_targets.insert(p32, ns);
+                        }
+                    }
+                }
             }
 
             let high = read_high(&rel);
@@ -1833,35 +2774,60 @@ impl Governor {
                 continue;
             }
             let pol = if fc_guard {
-                Policy { squeeze: false, reclaim: calm_filecache_reclaim(class, app_focused, &p) }
+                if rule == Some("pin") || (app_visible && !app_focused && rule != Some("eager")) {
+                    Policy { squeeze: false, reclaim: None }
+                } else {
+                    Policy { squeeze: false, reclaim: calm_filecache_reclaim(class, app_focused, &p) }
+                }
             } else {
-                policy(class, lvl, app_focused, &p)
+                let ctx = PolicyCtx {
+                    class,
+                    level: lvl,
+                    app_focused,
+                    app_visible,
+                    browser_electron,
+                    rule,
+                    inactive_anon: stat.inactive_anon,
+                };
+                policy_v2(&ctx, &p)
             };
             // Blind: only releases are safe.
             if let (Some(r), false) = (pol.reclaim, desk.blind) {
                 if idle.as_secs() >= r.min_idle_s {
-                    cands.push(Cand { rel: rel.clone(), cur, psi, idle, pol: r });
+                    cands.push(Cand {
+                        rel: rel.clone(),
+                        name: lbl.clone(),
+                        cur,
+                        psi,
+                        idle,
+                        rank: desk.mru_rank(&pids, &comms),
+                        stat,
+                        focused_browser: app_focused && browser_electron,
+                        eager: rule == Some("eager"),
+                        pol: r,
+                    });
                 }
             }
             let squeeze = !desk.blind && pol.squeeze;
             if !squeeze && !ours {
                 continue;
             }
-            // Leaving an eligible class (e.g. the user focused it): free it
-            // at once, the user is waiting on it. Helpers are never squeezed
-            // (a throttled renderer livelocks the browser).
+            // Leaving an eligible class (e.g. the user focused or pinned it):
+            // free it at once, the user is waiting on it. Helpers are never
+            // squeezed (a throttled renderer livelocks the browser).
             let action = if ours
-                && matches!(class, Class::Foreground | Class::Interactive | Class::Helper | Class::Protected)
+                && (rule == Some("pin")
+                    || matches!(class, Class::Foreground | Class::Interactive | Class::Helper | Class::Protected))
             {
                 HighAction::Release
             } else {
                 let peak = self.peak(&rel, cur, now);
-                next_high(cur, high, lvl, squeeze, psi, peak, &p)
+                next_high_v2(cur, high, lvl, squeeze, psi, peak, &stat, &p)
             };
             match action {
                 HighAction::Keep => {
                     if let Some(h) = high {
-                        limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                        limited.push((unit_of(&rel), lbl, cur, h));
                     }
                 }
                 HighAction::Set(v) => {
@@ -1884,22 +2850,23 @@ impl Governor {
                             self.saved.remove(&rel);
                         }
                         if let Some(h) = high.filter(|_| ours) {
-                            limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                            limited.push((unit_of(&rel), lbl, cur, h));
                         }
                         continue;
                     }
                     if !ours {
                         eprintln!(
                             "governor: limiting {} ({}, {} MB) at {} MB [{}]",
-                            label(&rel, &pids),
+                            lbl,
                             unit_of(&rel),
                             cur / MIB,
                             v / MIB,
                             lvl.as_str()
                         );
+                        push_event(&mut self.events, "throttle", &lbl, v / MIB, lvl.as_str());
                     }
                     if write_high(&rel, &v.to_string()) {
-                        limited.push((unit_of(&rel), label(&rel, &pids), cur, v));
+                        limited.push((unit_of(&rel), lbl, cur, v));
                     } else {
                         if let Some(p) = prev {
                             self.saved.insert(rel.clone(), p);
@@ -1908,7 +2875,7 @@ impl Governor {
                         }
                         let _ = self.persist();
                         if let Some(h) = high.filter(|_| ours) {
-                            limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                            limited.push((unit_of(&rel), lbl, cur, h));
                         }
                     }
                 }
@@ -1921,17 +2888,19 @@ impl Governor {
                     if write_high(&rel, &orig) {
                         self.saved.remove(&rel);
                         let _ = self.persist();
-                        eprintln!("governor: released {} ({})", label(&rel, &pids), unit_of(&rel));
+                        eprintln!("governor: released {} ({})", lbl, unit_of(&rel));
                     } else if let Some(h) = high {
-                        limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                        limited.push((unit_of(&rel), lbl, cur, h));
                     }
                 }
             }
         }
         // CPU QoS: each weight goes where its group meets the other apps.
         let app_slice = format!("{}/app.slice", user_root());
-        let plan = plan_cpu_weights(&targets, &app_slice);
-        let applied = self.apply_qos_plan(&plan, &app_slice);
+        let plan = if scx_on { BTreeMap::new() } else { plan_cpu_weights(&targets, &app_slice) };
+        let applied = self.apply_qos_plan(&plan, &idle_targets, &app_slice);
+        // Rootless UserNS timerslack_ns coalescing on hidden Browser/Electron renderers.
+        self.apply_timerslack(&slack_targets);
         // Heterogeneous P+E CPUs: keep session.slice threads (compositor + shell)
         // above E-core capacity via sched_setattr(2) when permitted by pref and
         // topology (auto-skipped on <= 2 P-core SoCs such as MacBook Neo / A18 Pro).
@@ -1953,60 +2922,153 @@ impl Governor {
         // Cgroups that vanished (scope ended) take their settings with them.
         self.saved.retain(|k, _| live.contains(k));
         self.saved_cpu.retain(|k, _| still_there(k));
+        self.saved_cpu_idle.retain(|k, _| still_there(k));
         self.saved_uclamp.retain(|k, _| still_there(k));
         self.saved_uclamp_min.retain(|k, _| still_there(k));
         self.saved_ctrl.retain(|k| still_there(k));
         self.last_focus.retain(|k, _| live.contains(k));
         self.idle_reclaimed.retain(|k, _| live.contains(k));
         self.recent_peak.retain(|k, _| live.contains(k));
+        self.scope_loop.retain(|k, _| live.contains(k));
 
-        // Proactive reclaim: batch work and helpers first, then idle apps;
-        // longest idle, then biggest.
-        cands.sort_by_key(|c| (c.pol.prio, std::cmp::Reverse(c.idle.as_secs() / 60), std::cmp::Reverse(c.cur)));
+        // Proactive reclaim: batch/helper first, then MRU-oldest / longest-idle /
+        // biggest cold `inactive_anon`.
+        cands.sort_by_key(|c| {
+            (
+                c.pol.prio,
+                std::cmp::Reverse(c.idle.as_secs() / 60),
+                std::cmp::Reverse(c.rank),
+                std::cmp::Reverse(c.stat.inactive_anon.max(c.cur / 4)),
+            )
+        });
         for c in cands {
             if budget == 0 {
                 break;
+            }
+            let in_backoff = self.scope_loop.get(&c.rel).is_some_and(|s| s.in_backoff(now));
+            let in_incomp = self.scope_loop.get(&c.rel).is_some_and(|s| s.in_incomp_cooldown(now));
+            if in_backoff || (in_incomp && lvl != Level::Critical) {
+                continue;
             }
             // Calm/Elevated proactive reclaim only targets fast zram headroom
             // (never spilling to disk swapfile); Critical still allows full swap
             // so the emergency safety net can prevent OOM lockups.
             let avail_swp = if lvl == Level::Critical { free_swp } else { proactive_swp };
-            if !crate::reclaim_possible(c.pol.swappiness, avail_swp) {
+            let can_anon = crate::reclaim_possible(c.pol.swappiness, avail_swp);
+            if !can_anon {
+                // Zram-full fallback: instead of silently doing nothing while zram is full,
+                // reclaim cold inactive_file via `swappiness=0` (0 bytes to disk swap!).
+                if lvl != Level::Calm && !c.focused_browser && c.stat.inactive_file >= 64 * MIB {
+                    let fchunk = (c.stat.inactive_file / 2)
+                        .min(RECLAIM_CHUNK_ELEVATED)
+                        .min(budget);
+                    if fchunk >= 8 * MIB {
+                        let r = cg_reclaim_file_only(&c.rel, fchunk);
+                        if r.freed >= MIB {
+                            push_event(&mut self.events, "filecache", &c.name, r.freed / MIB, "zram full");
+                        }
+                        budget = budget.saturating_sub(fchunk);
+                    }
+                }
                 continue;
             }
             let done = self.idle_reclaimed.get(&c.rel).copied().unwrap_or(0);
+            let cap_base = if c.eager {
+                p.idle_cap(c.cur, lvl).saturating_mul(3) / 2
+            } else {
+                p.idle_cap(c.cur, lvl)
+            };
             let left = if c.pol.per_idle_cap {
-                p.idle_cap(c.cur, lvl).saturating_sub(done).min(budget)
+                cap_base.saturating_sub(done).min(budget)
             } else {
                 budget
             };
-            let chunk = reclaim_chunk(c.cur, c.psi, left, lvl, c.pol.gentle, &p);
+            let base_chunk = reclaim_chunk(c.cur, c.psi, left, lvl, c.pol.gentle, &p);
+            let chunk = self
+                .scope_loop
+                .get(&c.rel)
+                .map(|ls| ls.bound_chunk(base_chunk, &c.stat, lvl, c.focused_browser, left))
+                .unwrap_or(base_chunk);
             if chunk == 0 {
                 continue;
             }
+            let z_before = zram_mm_bytes();
+            let res = cg_reclaim(&c.rel, chunk, c.pol.swappiness);
+            let z_after = zram_mm_bytes();
+            let after_stat = read_scope_stat(&c.rel);
+            self.scope_loop.entry(c.rel.clone()).or_default().on_reclaim_result(
+                &c.stat,
+                &after_stat,
+                z_before,
+                z_after,
+                res.swapped,
+                now,
+            );
             // EAGAIN (could not reclaim it all) is normal; count what really
             // went to swap/zram, not dropped file cache.
-            self.reclaimed_total += cg_reclaim(&c.rel, chunk, c.pol.swappiness).swapped;
+            self.reclaimed_total += res.swapped;
+            if res.swapped >= 4 * MIB {
+                let reason = if c.focused_browser {
+                    "cold tabs".to_string()
+                } else if c.idle.as_secs() >= 60 {
+                    format!("idle {}m", c.idle.as_secs() / 60)
+                } else {
+                    lvl.as_str().to_string()
+                };
+                push_event(&mut self.events, "compress", &c.name, res.swapped / MIB, &reason);
+            }
             if c.pol.per_idle_cap {
                 *self.idle_reclaimed.entry(c.rel.clone()).or_insert(0) += chunk;
             }
             budget = budget.saturating_sub(chunk);
         }
+
+        // Compute optional 1-verb Smart Nudge (`zram_full` or `runway`).
+        let hog_name = biggest_hog.map(|(_, n)| n).unwrap_or_default();
+        let disk_swp = disk_swap_used_mb();
+        let comp = comp_stats();
+        let zram_full = comp.as_ref().is_some_and(|c| c.kind == "zram" && c.cap_mb > 0 && c.free_mb <= 64);
+        self.nudge = if zram_full && (disk_swp >= 256 || lvl != Level::Calm) {
+            json!({
+                "kind": "zram_full",
+                "mb": disk_swp,
+                "app": crate::cap_str(&hog_name)
+            })
+        } else if let Some(tte) = self.holt.tte_critical_s(&p).filter(|&t| t < 15.0 && self.holt.trend_mb_s < -64.0) {
+            json!({
+                "kind": "runway",
+                "secs": tte.round().max(1.0) as u64,
+                "app": crate::cap_str(&hog_name)
+            })
+        } else {
+            Value::Null
+        };
+
         self.write_status(&limited, &napped, true);
     }
 
     /// Apply a CPU plan (node -> target): restore what is no longer
     /// targeted, switch the cpu controller on where a node inside
-    /// `app_slice` cannot be weighted yet, write the weights and clamps.
+    /// `app_slice` cannot be weighted yet, write the weights, clamps, and `cpu.idle`.
     /// Returns node -> (weight, uclamp) actually in force.
     fn apply_qos_plan(
         &mut self,
         plan: &BTreeMap<String, QosTarget>,
+        idle_targets: &BTreeSet<String>,
         app_slice: &str,
     ) -> BTreeMap<String, (u64, Option<u32>)> {
         let stale: Vec<String> = self.saved_cpu.keys().filter(|k| !plan.contains_key(*k)).cloned().collect();
         for rel in stale {
             self.apply_cpu_weight(&rel, None);
+        }
+        let stale_idle: Vec<String> = self
+            .saved_cpu_idle
+            .keys()
+            .filter(|k| !idle_targets.contains(*k))
+            .cloned()
+            .collect();
+        for rel in stale_idle {
+            self.apply_cpu_idle(&rel, false);
         }
         let stale: Vec<String> = self
             .saved_uclamp
@@ -2033,7 +3095,19 @@ impl Governor {
             let uclamp = self.apply_uclamp_max(node, t.uclamp_max_pct);
             applied.insert(node.clone(), (weight, uclamp));
         }
-        if plan.is_empty() && self.saved_cpu.is_empty() && self.saved_uclamp.is_empty() {
+        for node in idle_targets {
+            let parent = parent_of(node);
+            if read_cpu_idle(node).is_none() && (parent == app_slice || parent.starts_with(&prefix)) {
+                self.enable_cpu_controller(parent);
+            }
+            let _ = self.apply_cpu_idle(node, true);
+        }
+        if plan.is_empty()
+            && idle_targets.is_empty()
+            && self.saved_cpu.is_empty()
+            && self.saved_cpu_idle.is_empty()
+            && self.saved_uclamp.is_empty()
+        {
             self.qos_idle_ticks = self.qos_idle_ticks.saturating_add(1);
             if self.qos_idle_ticks >= QOS_IDLE_TICKS && !self.saved_ctrl.is_empty() {
                 let mut rem = BTreeSet::new();
@@ -2056,6 +3130,169 @@ impl Governor {
             self.qos_idle_ticks = 0;
         }
         applied
+    }
+
+    fn apply_cpu_idle(&mut self, rel: &str, want_idle: bool) -> bool {
+        let Some(live) = read_cpu_idle(rel) else {
+            if self.saved_cpu_idle.remove(rel).is_some() {
+                let _ = self.persist();
+            }
+            return false;
+        };
+        let ours = match self.saved_cpu_idle.get(rel) {
+            Some((_, w)) => live == *w,
+            None => false,
+        };
+        if !ours && self.saved_cpu_idle.remove(rel).is_some() {
+            let _ = self.persist();
+        }
+        if !want_idle {
+            if ours {
+                if let Some((orig, _)) = self.saved_cpu_idle.get(rel).cloned() {
+                    if write_cpu_idle(rel, &orig) {
+                        self.saved_cpu_idle.remove(rel);
+                        let _ = self.persist();
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if ours && live == 1 {
+            return true;
+        }
+        if !ours && live != 0 {
+            return false;
+        }
+        let prev = self.saved_cpu_idle.get(rel).cloned();
+        let orig = prev.as_ref().map(|(o, _)| o.clone()).unwrap_or_else(|| live.to_string());
+        self.saved_cpu_idle.insert(rel.to_string(), (orig, 1));
+        if !self.persist() {
+            if let Some(p) = prev {
+                self.saved_cpu_idle.insert(rel.to_string(), p);
+            } else {
+                self.saved_cpu_idle.remove(rel);
+            }
+            return false;
+        }
+        if write_cpu_idle(rel, "1") {
+            true
+        } else {
+            if let Some(p) = prev {
+                self.saved_cpu_idle.insert(rel.to_string(), p);
+            } else {
+                self.saved_cpu_idle.remove(rel);
+            }
+            let _ = self.persist();
+            false
+        }
+    }
+
+    /// Rootless UserNS `timerslack_ns` coalescing for background Electron/Chromium
+    /// renderers and napped scopes. Records exact `"pid:tid:start"` ownership BEFORE
+    /// writing, caches `EPERM` failures so non-userns threads are probed once.
+    fn apply_timerslack(&mut self, targets: &BTreeMap<u32, u64>) {
+        // 1. Restore any previously owned TID whose pid is no longer targeted.
+        let mut stale: OwnedSlack = BTreeMap::new();
+        for (k, &v) in &self.saved_timerslack_tids {
+            if let Some((pid, _, _)) = parse_tid_key(k) {
+                if !targets.contains_key(&pid) {
+                    stale.insert(k.clone(), v);
+                }
+            } else {
+                stale.insert(k.clone(), v);
+            }
+        }
+        if !stale.is_empty() {
+            let (_, rem) = release_timerslack_tids(&stale);
+            for k in stale.keys() {
+                if !rem.contains_key(k) {
+                    self.saved_timerslack_tids.remove(k);
+                }
+            }
+            let _ = self.persist();
+        }
+        if targets.is_empty() {
+            self.timerslack_failed.clear();
+            return;
+        }
+        // Prune dead failed entries lazily when cache grows.
+        if self.timerslack_failed.len() > 2048 {
+            self.timerslack_failed
+                .retain(|k| parse_tid_key(k).is_some_and(|(p, t, s)| thread_start_time(p, t) == Some(s)));
+        }
+        let mut pending: Vec<(String, u32, u32, u64, u64, Option<(u64, u64)>)> = Vec::new();
+        for (&pid, &want_ns) in targets {
+            if self.saved_timerslack_tids.len() + pending.len() >= 512 {
+                break;
+            }
+            let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else {
+                continue;
+            };
+            let mut per_pid = 0usize;
+            for ent in rd.flatten() {
+                if per_pid >= 32 || self.saved_timerslack_tids.len() + pending.len() >= 512 {
+                    break;
+                }
+                let Some(tid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let Some(start) = thread_start_time(pid, tid) else {
+                    continue;
+                };
+                per_pid += 1;
+                let key = format!("{pid}:{tid}:{start}");
+                if self.timerslack_failed.contains(&key) {
+                    continue;
+                }
+                let Some(cur) = read_timerslack_ns(pid, tid) else {
+                    self.timerslack_failed.insert(key);
+                    continue;
+                };
+                let prev = self.saved_timerslack_tids.get(&key).copied();
+                let ours = prev.is_some_and(|(_, w)| cur == w);
+                if !ours && prev.is_some() {
+                    self.saved_timerslack_tids.remove(&key);
+                }
+                if (ours && cur == want_ns) || (!ours && cur >= want_ns) {
+                    continue;
+                }
+                let rollback = if ours { prev } else { None };
+                let orig = rollback.map(|(o, _)| o).unwrap_or(cur);
+                pending.push((key, pid, tid, orig, want_ns, rollback));
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        for (key, _, _, orig, want_ns, _) in &pending {
+            self.saved_timerslack_tids.insert(key.clone(), (*orig, *want_ns));
+        }
+        if !self.persist() {
+            for (key, _, _, _, _, prev) in pending {
+                if let Some(p) = prev {
+                    self.saved_timerslack_tids.insert(key, p);
+                } else {
+                    self.saved_timerslack_tids.remove(&key);
+                }
+            }
+            return;
+        }
+        let mut any_failed = false;
+        for (key, pid, tid, _, want_ns, prev) in pending {
+            if !write_timerslack_ns(pid, tid, want_ns) {
+                any_failed = true;
+                self.timerslack_failed.insert(key.clone());
+                if let Some(p) = prev {
+                    self.saved_timerslack_tids.insert(key, p);
+                } else {
+                    self.saved_timerslack_tids.remove(&key);
+                }
+            }
+        }
+        if any_failed {
+            let _ = self.persist();
+        }
     }
 
     /// Make `rel`'s children weightable: switch the cpu controller on in its
@@ -2331,9 +3568,11 @@ impl Governor {
         let mut v = read_state();
         v["saved"] = saved_json(&self.saved);
         v["saved_cpu"] = saved_json(&self.saved_cpu);
+        v["saved_cpu_idle"] = saved_json(&self.saved_cpu_idle);
         v["saved_uclamp"] = saved_str_json(&self.saved_uclamp);
         v["saved_uclamp_min"] = saved_str_json(&self.saved_uclamp_min);
         v["saved_session_uclamp_tids"] = saved_tids_json(&self.saved_session_tids);
+        v["saved_timerslack_tids"] = saved_slack_json(&self.saved_timerslack_tids);
         v["saved_ctrl"] = ctrl_json(&self.saved_ctrl);
         write_state(&v)
     }
@@ -2363,18 +3602,28 @@ impl Governor {
                 })
             })
             .collect();
+        let evs: Vec<Value> = self.events.iter().map(GovEvent::to_json).collect();
+        let (stall_some_ms, stall_full_ms) = self.holt.stall_ms_5m();
         let prev = read_state();
         let mut v = json!({
             "level": self.level.as_str(),
             "enabled": enabled,
             "saved": saved,
             "saved_cpu": saved_json(&self.saved_cpu),
+            "saved_cpu_idle": saved_json(&self.saved_cpu_idle),
             "saved_uclamp": saved_str_json(&self.saved_uclamp),
             "saved_uclamp_min": saved_str_json(&self.saved_uclamp_min),
             "saved_session_uclamp_tids": saved_tids_json(&self.saved_session_tids),
+            "saved_timerslack_tids": saved_slack_json(&self.saved_timerslack_tids),
             "saved_ctrl": ctrl_json(&self.saved_ctrl),
             "limited": lim,
             "napped": nap,
+            "events": evs,
+            "stall_ms_5m": json!({"some": stall_some_ms, "full": stall_full_ms}),
+            "nudge": self.nudge.clone(),
+            "timerslack_count": self.saved_timerslack_tids.len() as u64,
+            "cpu_idle_count": self.saved_cpu_idle.len() as u64,
+            "sched_ext": sched_ext_active(),
             "filecache_guard": self.fc_guard,
             "refault_mb_s": (self.refault_rate * 10.0).round() / 10.0,
             "cpu_busy": self.cpu_busy,
@@ -2428,6 +3677,7 @@ pub fn reclaim_sweep(aggressive: bool) -> ReclaimResult {
         Some(f) => f,
         None => return res,
     };
+    let rules = mem_rules();
     let mut cands: Vec<(String, u64)> = Vec::new();
     for rel in leaves() {
         if Instant::now() >= deadline {
@@ -2438,6 +3688,9 @@ pub fn reclaim_sweep(aggressive: bool) -> ReclaimResult {
             continue;
         }
         let comms: Vec<String> = pids.iter().map(|p| comm(*p)).collect();
+        if leaf_rule(&comms, &rules) == Some("pin") {
+            continue;
+        }
         let (class, _, _) = desk.facts(&rel, &pids, &comms);
         let cur = read_u64(&rel, "memory.current");
         if cur >= p.min_leaf_bytes() && sweep_eligible(class, aggressive) {
@@ -2690,11 +3943,52 @@ pub fn status_json() -> String {
         .as_str()
         .filter(|l| matches!(*l, "calm" | "elevated" | "critical"))
         .unwrap_or("calm");
+    let evs: Vec<Value> = v["events"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .take(EVENT_RING_MAX)
+                .map(|e| {
+                    json!({
+                        "ts": e["ts"].as_u64().unwrap_or(0),
+                        "kind": crate::cap_str(e["kind"].as_str().unwrap_or("")),
+                        "app": crate::cap_str(e["app"].as_str().unwrap_or("")),
+                        "mb": e["mb"].as_u64().unwrap_or(0),
+                        "reason": crate::cap_str(e["reason"].as_str().unwrap_or(""))
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let stall_some = v.get("stall_ms_5m").and_then(|s| s["some"].as_u64()).unwrap_or(0);
+    let stall_full = v.get("stall_ms_5m").and_then(|s| s["full"].as_u64()).unwrap_or(0);
+    let nudge = v
+        .get("nudge")
+        .and_then(|n| n.as_object())
+        .and_then(|o| {
+            let kind = o.get("kind").and_then(Value::as_str)?;
+            if !matches!(kind, "zram_full" | "runway") {
+                return None;
+            }
+            let app = crate::cap_str(o.get("app").and_then(Value::as_str).unwrap_or(""));
+            if kind == "zram_full" {
+                Some(json!({"kind": kind, "mb": o.get("mb").and_then(Value::as_u64).unwrap_or(0), "app": app}))
+            } else {
+                Some(json!({"kind": kind, "secs": o.get("secs").and_then(Value::as_u64).unwrap_or(0), "app": app}))
+            }
+        })
+        .unwrap_or(Value::Null);
     json!({
         "level": level,
         "enabled": v["enabled"].as_bool().unwrap_or(true),
         "limited": lim,
         "napped": nap,
+        "events": evs,
+        "stall_ms_5m": json!({"some": stall_some, "full": stall_full}),
+        "nudge": nudge,
+        "timerslack_count": v["timerslack_count"].as_u64().unwrap_or(0),
+        "cpu_idle_count": v["cpu_idle_count"].as_u64().unwrap_or(0),
+        "sched_ext": v["sched_ext"].as_bool().unwrap_or(false),
         "filecache_guard": v["filecache_guard"].as_bool().unwrap_or(false),
         "refault_mb_s": v["refault_mb_s"].as_f64().filter(|r| r.is_finite()).unwrap_or(0.0).clamp(0.0, 1e6),
         "cpu_busy": v["cpu_busy"].as_bool().unwrap_or(false),
@@ -3316,5 +4610,188 @@ mod tests {
         // Round-trip serialization through governor.json format.
         let j = json!({"saved_session_uclamp_tids": saved_tids_json(&rem)});
         assert_eq!(load_saved_session_tids(&j), rem);
+    }
+
+    #[test]
+    fn v05_scope_stat_and_browser_electron_policy_v2() {
+        let stat = parse_memory_stat(
+            "anon 2147483648\ninactive_anon 1073741824\nactive_anon 1073741824\n\
+             file 536870912\ninactive_file 268435456\n\
+             workingset_refault_anon 12\nworkingset_restore_anon 3\n\
+             pgscan_proactive 500\npgsteal_proactive 420\n",
+        );
+        assert_eq!(stat.anon, 2048 * MIB);
+        assert_eq!(stat.inactive_anon, 1024 * MIB);
+        assert_eq!(stat.active_anon, 1024 * MIB);
+        assert_eq!(stat.inactive_file, 256 * MIB);
+        assert_eq!((stat.refault_anon, stat.restore_anon), (12, 3));
+        assert_eq!((stat.pgscan_proactive, stat.pgsteal_proactive), (500, 420));
+
+        assert!(is_browser_or_electron(&["chrome".into()], "app-x.scope"));
+        assert!(is_browser_or_electron(&["t3code".into()], "app-x.scope"));
+        assert!(is_browser_or_electron(&[], "omarchy-browser-prewarm.service"));
+        assert!(!is_browser_or_electron(&["rustc".into()], "cargo-build.scope"));
+
+        let p = p16();
+        // Bug W3 fix: visible unfocused monitor-2 app is NOT reclaimed at Elevated.
+        let vis = policy_v2(
+            &PolicyCtx {
+                class: Class::Interactive,
+                level: Level::Elevated,
+                app_focused: false,
+                app_visible: true,
+                browser_electron: false,
+                rule: None,
+                inactive_anon: 512 * MIB,
+            },
+            &p,
+        );
+        assert!(vis.reclaim.is_none());
+
+        // Focused Browser/Electron with >= 384 MiB cold inactive_anon gets gentle cold-tab reclaim.
+        let foc_br = policy_v2(
+            &PolicyCtx {
+                class: Class::Foreground,
+                level: Level::Elevated,
+                app_focused: true,
+                app_visible: true,
+                browser_electron: true,
+                rule: None,
+                inactive_anon: 512 * MIB,
+            },
+            &p,
+        );
+        assert!(!foc_br.squeeze);
+        assert!(foc_br.reclaim.is_some_and(|r| r.gentle && r.min_idle_s == 0 && r.swappiness == SWAPPINESS_ELEVATED));
+
+        // Focused non-browser stays untouched.
+        let foc_ed = policy_v2(
+            &PolicyCtx {
+                class: Class::Foreground,
+                level: Level::Elevated,
+                app_focused: true,
+                app_visible: true,
+                browser_electron: false,
+                rule: None,
+                inactive_anon: 1024 * MIB,
+            },
+            &p,
+        );
+        assert!(foc_ed.reclaim.is_none());
+
+        // Hidden Electron app reclaims faster than generic app.
+        let hid_el = policy_v2(
+            &PolicyCtx {
+                class: Class::Interactive,
+                level: Level::Elevated,
+                app_focused: false,
+                app_visible: false,
+                browser_electron: true,
+                rule: None,
+                inactive_anon: 512 * MIB,
+            },
+            &p,
+        );
+        assert_eq!(hid_el.reclaim.map(|r| r.min_idle_s), Some(30));
+
+        // "pin" (HOT) rule vetoes reclaim & squeeze even in Critical.
+        let pinned = policy_v2(
+            &PolicyCtx {
+                class: Class::Batch,
+                level: Level::Critical,
+                app_focused: false,
+                app_visible: false,
+                browser_electron: false,
+                rule: Some("pin"),
+                inactive_anon: 2048 * MIB,
+            },
+            &p,
+        );
+        assert_eq!(pinned, Policy { squeeze: false, reclaim: None });
+
+        // "eager" rule allows reclaiming visible unfocused app with <= 15s idle delay.
+        let eager = policy_v2(
+            &PolicyCtx {
+                class: Class::Interactive,
+                level: Level::Elevated,
+                app_focused: false,
+                app_visible: true,
+                browser_electron: false,
+                rule: Some("eager"),
+                inactive_anon: 512 * MIB,
+            },
+            &p,
+        );
+        assert!(eager.reclaim.is_some_and(|r| r.min_idle_s <= 15));
+    }
+
+    #[test]
+    fn v05_aimd_compressibility_holt_and_timerslack_ownership() {
+        let now = Instant::now();
+        let mut ls = ScopeLoopState::default();
+        let s0 = ScopeStat {
+            anon: 1024 * MIB,
+            inactive_anon: 400 * MIB,
+            active_anon: 624 * MIB,
+            pgscan_proactive: 100,
+            pgsteal_proactive: 90,
+            ..Default::default()
+        };
+        ls.working_set_bytes = 600 * MIB;
+        ls.observe(&s0, now);
+        // Focused browser bounded by 0.35 * inactive_anon = 140 MiB and allowance = 64 MiB.
+        assert_eq!(ls.bound_chunk(128 * MIB, &s0, Level::Elevated, true, 512 * MIB), 64 * MIB);
+        // Clean reclaim grows AIMD allowance by +16 MiB.
+        let s1 = ScopeStat { pgscan_proactive: 300, pgsteal_proactive: 260, ..s0 };
+        ls.on_reclaim_result(&s0, &s1, Some((0, 0)), Some((64 * MIB, 20 * MIB)), 64 * MIB, now);
+        assert_eq!(ls.allowance_bytes, 64 * MIB + 16 * MIB);
+        assert!(!ls.in_incomp_cooldown(now));
+
+        // Incompressible payload (Δorig=16 MiB, Δused=15 MiB -> ratio 1.07 < 1.15) triggers 300s cooldown.
+        ls.on_reclaim_result(&s0, &s1, Some((0, 0)), Some((16 * MIB, 15 * MIB)), 16 * MIB, now);
+        assert!(ls.in_incomp_cooldown(now + Duration::from_secs(10)));
+        assert_eq!(ls.allowance_bytes, RECLAIM_ALLOWANCE_MIN);
+
+        // Holt predictive escalation: 400 MiB/s drain with < 4s TTE escalates early.
+        let p = p16();
+        let mut holt = HoltTracker::default();
+        holt.sample(now, 16384, 3400, 0, 0);
+        holt.sample(now + Duration::from_secs(1), 16384, 3000, 100_000, 20_000);
+        holt.sample(now + Duration::from_secs(2), 16384, 2600, 250_000, 50_000);
+        holt.sample(now + Duration::from_secs(3), 16384, 2200, 400_000, 80_000);
+        assert!(holt.predictive_level(&p).is_some(), "rapid drain must escalate early");
+        assert_eq!(holt.stall_ms_5m(), (400, 80));
+
+        // Event ring merges consecutive compress chunks for the same app within 60 s and caps at 12.
+        let mut ring = VecDeque::new();
+        push_event(&mut ring, "compress", "chrome", 32, "idle 2m");
+        push_event(&mut ring, "compress", "chrome", 48, "idle 2m");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring[0].mb, 80);
+
+        // timerslack_ns exact ownership rollback & round-trip.
+        let mut saved: OwnedSlack = BTreeMap::new();
+        saved.insert("200:201:1000".into(), (50_000, TIMERSLACK_NAPPED_NS));
+        saved.insert("200:202:2000".into(), (50_000, TIMERSLACK_NAPPED_NS));
+        let slacks = std::cell::RefCell::new(BTreeMap::from([
+            ((200u32, 201u32), TIMERSLACK_NAPPED_NS),
+            ((200, 202), TIMERSLACK_NAPPED_NS),
+        ]));
+        let starts = BTreeMap::from([((200u32, 201u32), 1000u64), ((200, 202), 9999)]);
+        let (restored, rem) = release_timerslack_tids_with(
+            &saved,
+            |p, t| starts.get(&(p, t)).copied(),
+            |p, t| slacks.borrow().get(&(p, t)).copied(),
+            |p, t, v| {
+                slacks.borrow_mut().insert((p, t), v);
+                true
+            },
+        );
+        assert_eq!(restored, 1);
+        assert!(rem.is_empty());
+        assert_eq!(slacks.borrow().get(&(200, 201)), Some(&50_000));
+        assert_eq!(slacks.borrow().get(&(200, 202)), Some(&TIMERSLACK_NAPPED_NS)); // recycled TID untouched!
+        let j = json!({"saved_timerslack_tids": saved_slack_json(&saved)});
+        assert_eq!(load_saved_timerslack_tids(&j), saved);
     }
 }
