@@ -1828,18 +1828,9 @@ pub fn uma_gpu_mb() -> u64 {
             continue;
         }
         let dev = format!("/sys/class/drm/{ns}/device");
-        // Apple Silicon `aurora`/`asahi`: `gpu_memory` reports resident unified RAM.
+        // Apple Silicon `aurora`/`asahi`: `gpu_memory` reports space-separated resident bytes.
         if let Some(gm) = read_trim(&format!("{dev}/gpu_memory")) {
-            for line in gm.lines() {
-                if let Some((k, v)) = line.split_once(':') {
-                    let k = k.trim();
-                    if k == "user_resident" || k == "kernel_resident" {
-                        if let Some(b) = v.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                            total_bytes = total_bytes.saturating_add(b);
-                        }
-                    }
-                }
-            }
+            total_bytes = total_bytes.saturating_add(gpu::agx_resident_bytes(&gm));
             continue;
         }
         // Integrated AMD APU: `mem_info_gtt_used` when dedicated VRAM <= 1 GiB.

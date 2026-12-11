@@ -2060,8 +2060,8 @@ def uma_gpu_mb():
         txt = read_trim(dev + "/gpu_memory")
         if txt:
             m = parse_agx_mem(txt)
-            if m and m.get("used_b"):
-                total_b += int(m["used_b"])
+            if m:
+                total_b += int(m.get("user_resident", 0)) + int(m.get("kernel_resident", 0))
                 continue
         gtt = read_trim(dev + "/mem_info_gtt_used")
         if gtt and gtt.isdigit():

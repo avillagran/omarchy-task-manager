@@ -179,6 +179,11 @@ fn parse_agx_mem(text: &str) -> AgxMem {
     m
 }
 
+pub fn agx_resident_bytes(text: &str) -> u64 {
+    let m = parse_agx_mem(text);
+    m.user_resident.saturating_add(m.kernel_resident)
+}
+
 /// Parse `/proc/PID/fdinfo/FD` for both DRM resident memory (including raw
 /// unitless bytes used by `aurora`) and `drm-engine-*` nanoseconds.
 pub fn parse_drm_fdinfo_full(text: &str) -> Option<FdinfoDrm> {
