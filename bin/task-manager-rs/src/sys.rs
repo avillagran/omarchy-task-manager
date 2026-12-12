@@ -360,6 +360,253 @@ pub fn set_task_uclamp_min(_tid: u32, _util_min: u32) -> bool {
     false
 }
 
+// ---------- root block device, its I/O scheduler, sched_ext ----------
+//
+// Read-only sysfs/procfs lookups for the I/O QoS: which physical disk backs
+// `/` (through partitions, dm-crypt/LUKS and LVM), and which blk-mq
+// scheduler it runs. Apple Silicon's ANS NVMe runs `none`, which ignores
+// I/O priorities entirely: only a bandwidth cap (cgroup `io.max`) reaches it.
+
+/// Maximum dm/md/partition hops followed from `/` down to a physical disk.
+pub const BLOCK_RESOLVE_DEPTH: u32 = 4;
+
+/// `major:minor` exactly as the kernel prints it (`259:0`).
+pub fn valid_maj_min(s: &str) -> bool {
+    let Some((a, b)) = s.split_once(':') else {
+        return false;
+    };
+    let num = |x: &str| !x.is_empty() && x.len() <= 7 && x.bytes().all(|c| c.is_ascii_digit()) && x.parse::<u32>().is_ok();
+    num(a) && num(b)
+}
+
+/// `gnu_dev_major` / `gnu_dev_minor` of a `st_rdev`.
+pub fn dev_major_minor(dev: u64) -> (u64, u64) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    (major, minor)
+}
+
+/// The `major:minor` and the mount source of `/` in a `/proc/self/mountinfo`
+/// text (the last mount on `/` wins, like the kernel).
+pub fn root_mount_from_mountinfo(text: &str) -> Option<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (pre, post) = l.split_once(" - ")?;
+            let f: Vec<&str> = pre.split_whitespace().collect();
+            if f.len() < 5 || f[4] != "/" || !valid_maj_min(f[2]) {
+                return None;
+            }
+            let source = post.split_whitespace().nth(1).unwrap_or("").to_string();
+            Some((f[2].to_string(), source))
+        })
+        .last()
+}
+
+/// The active scheduler of a `/sys/block/<disk>/queue/scheduler` text:
+/// `none [mq-deadline] kyber bfq` -> `mq-deadline`. A queue without an
+/// elevator prints a bare `none`. Anything else -> `""`.
+pub fn parse_queue_scheduler(text: &str) -> String {
+    let ok = |s: &str| {
+        !s.is_empty() && s.len() <= 32 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    };
+    for tok in text.split_whitespace() {
+        if let Some(name) = tok.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            return if ok(name) { name.to_string() } else { String::new() };
+        }
+    }
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    match toks.as_slice() {
+        [only] if ok(only) => only.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// One block device as sysfs describes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockNode {
+    /// Kernel name (`nvme0n1`, `nvme0n1p2`, `dm-0`).
+    pub name: String,
+    /// `major:minor` of the whole disk when this node is a partition.
+    pub parent: Option<String>,
+    /// `major:minor` of each device under a dm/md node (`slaves/*/dev`).
+    pub slaves: Vec<String>,
+}
+
+/// Where the resolver looks devices up; faked in tests.
+pub trait BlockSys {
+    fn node(&self, maj_min: &str) -> Option<BlockNode>;
+    fn scheduler(&self, disk: &str) -> Option<String>;
+}
+
+/// Kernel names that never are a physical disk of their own.
+fn virtual_block(name: &str) -> bool {
+    ["dm-", "md", "loop", "zram", "ram", "nbd"].iter().any(|p| name.starts_with(p))
+}
+
+fn valid_block_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'!'))
+        && name != "."
+        && name != ".."
+}
+
+fn resolve_walk<S: BlockSys>(sys: &S, mm: &str, depth: u32) -> Option<(String, String)> {
+    if depth > BLOCK_RESOLVE_DEPTH || !valid_maj_min(mm) {
+        return None;
+    }
+    let n = sys.node(mm)?;
+    if !valid_block_name(&n.name) {
+        return None;
+    }
+    if let Some(p) = n.parent.as_deref() {
+        return resolve_walk(sys, p, depth + 1);
+    }
+    if !n.slaves.is_empty() {
+        // dm-crypt / LVM / md: every leg must end on the same physical disk
+        // (a RAID across two disks has no single device to cap).
+        let mut found: Option<(String, String)> = None;
+        for s in n.slaves.iter().take(16) {
+            let r = resolve_walk(sys, s, depth + 1)?;
+            match &found {
+                Some(f) if *f != r => return None,
+                _ => found = Some(r),
+            }
+        }
+        return found;
+    }
+    if virtual_block(&n.name) {
+        return None;
+    }
+    Some((n.name, mm.to_string()))
+}
+
+/// The physical whole disk behind a block device: (kernel name, `major:minor`).
+/// None when it is virtual, ambiguous, or deeper than BLOCK_RESOLVE_DEPTH.
+pub fn resolve_physical_disk<S: BlockSys>(sys: &S, maj_min: &str) -> Option<(String, String)> {
+    resolve_walk(sys, maj_min, 0)
+}
+
+/// (physical disk `major:minor`, its active scheduler or `""`) from a
+/// mountinfo text, the `major:minor` of the root mount source when the
+/// mount itself is anonymous (btrfs reports `0:NN`), and a sysfs view.
+pub fn root_block_io_with<S: BlockSys>(
+    sys: &S,
+    mountinfo: &str,
+    source_dev: impl Fn(&str) -> Option<String>,
+) -> (Option<String>, String) {
+    let Some((mm, source)) = root_mount_from_mountinfo(mountinfo) else {
+        return (None, String::new());
+    };
+    let mm = if mm.starts_with("0:") {
+        match source_dev(&source) {
+            Some(d) if valid_maj_min(&d) && !d.starts_with("0:") => d,
+            _ => return (None, String::new()),
+        }
+    } else {
+        mm
+    };
+    match resolve_physical_disk(sys, &mm) {
+        Some((disk, disk_mm)) => {
+            let sched = sys.scheduler(&disk).map(|t| parse_queue_scheduler(&t)).unwrap_or_default();
+            (Some(disk_mm), sched)
+        }
+        None => (None, String::new()),
+    }
+}
+
+/// The live sysfs (`/sys/dev/block/<maj:min>`), read-only.
+pub struct SysfsBlock;
+
+impl BlockSys for SysfsBlock {
+    fn node(&self, maj_min: &str) -> Option<BlockNode> {
+        if !valid_maj_min(maj_min) {
+            return None;
+        }
+        let base = format!("/sys/dev/block/{maj_min}");
+        let uevent = crate::read_capped(&format!("{base}/uevent"), 4096)?;
+        let field = |k: &str| uevent.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
+        let name = field("DEVNAME=")?;
+        let parent = if field("DEVTYPE=").as_deref() == Some("partition") {
+            crate::read_capped(&format!("{base}/../dev"), 64).filter(|d| valid_maj_min(d))
+        } else {
+            None
+        };
+        let mut slaves: Vec<String> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(format!("{base}/slaves")) {
+            let mut names: Vec<String> = rd
+                .flatten()
+                .take(16)
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .filter(|n| valid_block_name(n))
+                .collect();
+            names.sort();
+            for n in names {
+                if let Some(d) = crate::read_capped(&format!("{base}/slaves/{n}/dev"), 64).filter(|d| valid_maj_min(d)) {
+                    slaves.push(d);
+                }
+            }
+        }
+        Some(BlockNode { name, parent, slaves })
+    }
+
+    fn scheduler(&self, disk: &str) -> Option<String> {
+        if !valid_block_name(disk) {
+            return None;
+        }
+        crate::read_capped(&format!("/sys/block/{disk}/queue/scheduler"), 1024)
+    }
+}
+
+/// `major:minor` of a `/dev/...` block device node (follows the
+/// `/dev/mapper/*` symlink, read-only `stat`).
+fn source_block_dev(source: &str) -> Option<String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if !source.starts_with("/dev/") || source.contains("/../") || source.len() > 255 {
+        return None;
+    }
+    let md = std::fs::metadata(source).ok()?;
+    if !md.file_type().is_block_device() {
+        return None;
+    }
+    let (ma, mi) = dev_major_minor(md.rdev());
+    Some(format!("{ma}:{mi}"))
+}
+
+/// (root filesystem's physical disk `major:minor`, its active scheduler):
+/// e.g. `(Some("259:0"), "none")` on Apple Silicon, `(None, "")` when the
+/// root sits on something virtual or unknown.
+pub fn read_root_block_io() -> (Option<String>, String) {
+    // /proc/mounts style files are symlinks; read the per-process file.
+    let Some(mi) = crate::read_capped("/proc/self/mountinfo", 512 * 1024) else {
+        return (None, String::new());
+    };
+    root_block_io_with(&SysfsBlock, &mi, source_block_dev)
+}
+
+/// The running `sched_ext` scheduler (`lavd`, `bpfland`, `rusty`...) from
+/// `/sys/kernel/sched_ext/state` and `/sys/kernel/sched_ext/root/ops`;
+/// None when sched_ext is disabled, absent, or the name is malformed.
+pub fn parse_sched_ext_ops(state: Option<&str>, ops: Option<&str>) -> Option<String> {
+    if state.map(str::trim) != Some("enabled") {
+        return None;
+    }
+    let ops = ops?.trim();
+    let ok = !ops.is_empty()
+        && ops.len() <= 64
+        && ops.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'));
+    ok.then(|| ops.to_string())
+}
+
+pub fn read_sched_ext_ops() -> Option<String> {
+    let state = crate::read_capped("/sys/kernel/sched_ext/state", 64)?;
+    if state != "enabled" {
+        return None;
+    }
+    let ops = crate::read_capped("/sys/kernel/sched_ext/root/ops", 256);
+    parse_sched_ext_ops(Some(&state), ops.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +652,162 @@ mod tests {
         // loosely, but the idle class must be gone.
         let back = ioprio_get(0).expect("ioprio_get after restore");
         assert_ne!(ioprio_class(back), IOPRIO_CLASS_IDLE);
+    }
+    /// In-memory sysfs: `major:minor` -> node, disk -> scheduler text.
+    #[derive(Default)]
+    struct FakeBlock {
+        nodes: std::collections::BTreeMap<String, BlockNode>,
+        sched: std::collections::BTreeMap<String, String>,
+    }
+
+    impl FakeBlock {
+        fn add(&mut self, mm: &str, name: &str, parent: Option<&str>, slaves: &[&str]) {
+            self.nodes.insert(
+                mm.into(),
+                BlockNode {
+                    name: name.into(),
+                    parent: parent.map(str::to_string),
+                    slaves: slaves.iter().map(|s| s.to_string()).collect(),
+                },
+            );
+        }
+    }
+
+    impl BlockSys for FakeBlock {
+        fn node(&self, mm: &str) -> Option<BlockNode> {
+            self.nodes.get(mm).cloned()
+        }
+        fn scheduler(&self, disk: &str) -> Option<String> {
+            self.sched.get(disk).cloned()
+        }
+    }
+
+    #[test]
+    fn queue_scheduler_parsing() {
+        assert_eq!(parse_queue_scheduler("[none] mq-deadline kyber bfq"), "none");
+        assert_eq!(parse_queue_scheduler("none [mq-deadline] kyber bfq"), "mq-deadline");
+        assert_eq!(parse_queue_scheduler("none mq-deadline [kyber] bfq\n"), "kyber");
+        assert_eq!(parse_queue_scheduler("mq-deadline kyber [bfq] none"), "bfq");
+        // Queues without an elevator (Apple ANS NVMe, many NVMe) print `none`.
+        assert_eq!(parse_queue_scheduler("none"), "none");
+        assert_eq!(parse_queue_scheduler(""), "");
+        assert_eq!(parse_queue_scheduler("none kyber"), "", "no active marker");
+        assert_eq!(parse_queue_scheduler("[bad/name] none"), "");
+    }
+
+    #[test]
+    fn maj_min_and_rdev_helpers() {
+        assert!(valid_maj_min("259:0"));
+        assert!(valid_maj_min("8:16"));
+        assert!(!valid_maj_min("259"));
+        assert!(!valid_maj_min("259:"));
+        assert!(!valid_maj_min(":0"));
+        assert!(!valid_maj_min("a:b"));
+        assert!(!valid_maj_min("259:0 wbps=max"));
+        // makedev(259, 2) and a large minor.
+        assert_eq!(dev_major_minor((259 << 8) | 2), (259, 2));
+        let big = ((300u64 & 0xfff) << 8) | ((300u64 & !0xfff) << 32) | (70000 & 0xff) | ((70000 & !0xff) << 12);
+        assert_eq!(dev_major_minor(big), (300, 70000));
+    }
+
+    #[test]
+    fn root_mount_parsing() {
+        let mi = "22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n\
+                  30 22 0:25 / /proc rw - proc proc rw\n";
+        assert_eq!(root_mount_from_mountinfo(mi), Some(("259:2".into(), "/dev/nvme0n1p2".into())));
+        let btrfs = "42 1 0:36 /@ / rw,noatime shared:1 - btrfs /dev/mapper/root rw,ssd\n";
+        assert_eq!(root_mount_from_mountinfo(btrfs), Some(("0:36".into(), "/dev/mapper/root".into())));
+        assert_eq!(root_mount_from_mountinfo("30 22 0:25 / /proc rw - proc proc rw\n"), None);
+        assert_eq!(root_mount_from_mountinfo(""), None);
+    }
+
+    #[test]
+    fn root_disk_resolution_through_partitions_luks_and_lvm() {
+        let mut fb = FakeBlock::default();
+        // nvme0n1 (259:0) <- nvme0n1p2 (259:2) <- dm-0 LUKS (253:0) <- dm-1 LVM (253:1)
+        fb.add("259:0", "nvme0n1", None, &[]);
+        fb.add("259:2", "nvme0n1p2", Some("259:0"), &[]);
+        fb.add("253:0", "dm-0", None, &["259:2"]);
+        fb.add("253:1", "dm-1", None, &["253:0"]);
+        fb.sched.insert("nvme0n1".into(), "[none] mq-deadline kyber".into());
+        assert_eq!(resolve_physical_disk(&fb, "259:2"), Some(("nvme0n1".into(), "259:0".into())));
+        assert_eq!(resolve_physical_disk(&fb, "253:1"), Some(("nvme0n1".into(), "259:0".into())));
+
+        // Plain ext4 on a partition.
+        let mi = "22 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n";
+        assert_eq!(root_block_io_with(&fb, mi, |_| None), (Some("259:0".into()), "none".into()));
+        // btrfs on LUKS+LVM: the anonymous 0:NN resolves through the source node.
+        let mi = "42 1 0:36 /@ / rw - btrfs /dev/mapper/root rw\n";
+        let src = |s: &str| (s == "/dev/mapper/root").then(|| "253:1".to_string());
+        assert_eq!(root_block_io_with(&fb, mi, src), (Some("259:0".into()), "none".into()));
+        // Unresolvable source on an anonymous mount: nothing.
+        assert_eq!(root_block_io_with(&fb, mi, |_| None), (None, String::new()));
+        // Scheduler unreadable: the device is still known.
+        fb.sched.clear();
+        assert_eq!(root_block_io_with(&fb, "1 1 259:2 / / rw - ext4 /dev/x rw\n", |_| None), (Some("259:0".into()), String::new()));
+    }
+
+    #[test]
+    fn root_disk_resolution_falls_back_to_none() {
+        let mut fb = FakeBlock::default();
+        // zram, loop and a dm device without slaves are virtual.
+        fb.add("252:0", "zram0", None, &[]);
+        fb.add("7:0", "loop0", None, &[]);
+        fb.add("253:9", "dm-9", None, &[]);
+        assert_eq!(resolve_physical_disk(&fb, "252:0"), None);
+        assert_eq!(resolve_physical_disk(&fb, "7:0"), None);
+        assert_eq!(resolve_physical_disk(&fb, "253:9"), None);
+        // Unknown device.
+        assert_eq!(resolve_physical_disk(&fb, "8:0"), None);
+        // RAID1 across two disks: ambiguous.
+        fb.add("8:0", "sda", None, &[]);
+        fb.add("8:16", "sdb", None, &[]);
+        fb.add("9:0", "md0", None, &["8:0", "8:16"]);
+        assert_eq!(resolve_physical_disk(&fb, "9:0"), None);
+        // LVM over two partitions of ONE disk: fine.
+        fb.add("8:1", "sda1", Some("8:0"), &[]);
+        fb.add("8:2", "sda2", Some("8:0"), &[]);
+        fb.add("253:5", "dm-5", None, &["8:1", "8:2"]);
+        assert_eq!(resolve_physical_disk(&fb, "253:5"), Some(("sda".into(), "8:0".into())));
+        // Deeper than BLOCK_RESOLVE_DEPTH (a dm chain of 6): refused.
+        fb.add("253:10", "dm-10", None, &["8:1"]);
+        for i in 11..=15 {
+            let prev = format!("253:{}", i - 1);
+            fb.add(&format!("253:{i}"), &format!("dm-{i}"), None, &[prev.as_str()]);
+        }
+        assert_eq!(resolve_physical_disk(&fb, "253:11"), Some(("sda".into(), "8:0".into())));
+        assert_eq!(resolve_physical_disk(&fb, "253:15"), None);
+        // A cycle never loops forever.
+        fb.add("253:20", "dm-20", None, &["253:21"]);
+        fb.add("253:21", "dm-21", None, &["253:20"]);
+        assert_eq!(resolve_physical_disk(&fb, "253:20"), None);
+        // A malformed kernel name is refused.
+        fb.add("8:32", "../etc", None, &[]);
+        assert_eq!(resolve_physical_disk(&fb, "8:32"), None);
+    }
+
+    #[test]
+    fn sched_ext_ops_parsing() {
+        assert_eq!(parse_sched_ext_ops(Some("enabled"), Some("lavd\n")), Some("lavd".into()));
+        assert_eq!(parse_sched_ext_ops(Some("enabled\n"), Some("  bpfland ")), Some("bpfland".into()));
+        assert_eq!(parse_sched_ext_ops(Some("disabled"), Some("lavd")), None);
+        assert_eq!(parse_sched_ext_ops(None, Some("lavd")), None);
+        assert_eq!(parse_sched_ext_ops(Some("enabled"), None), None);
+        assert_eq!(parse_sched_ext_ops(Some("enabled"), Some("")), None);
+        assert_eq!(parse_sched_ext_ops(Some("enabled"), Some("bad name")), None);
+        assert_eq!(parse_sched_ext_ops(Some("enabled"), Some(&"x".repeat(65))), None);
+    }
+
+    /// Live read on this machine: whatever it finds must be well-formed.
+    #[test]
+    fn live_root_block_io_is_well_formed() {
+        let (dev, sched) = read_root_block_io();
+        if let Some(d) = dev {
+            assert!(valid_maj_min(&d));
+        }
+        assert!(sched.len() <= 32);
+        if let Some(o) = read_sched_ext_ops() {
+            assert!(!o.is_empty() && o.len() <= 64);
+        }
     }
 }

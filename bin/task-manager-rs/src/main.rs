@@ -5081,6 +5081,23 @@ mod tests {
         assert!(d.io_qos && d.timerslack && !d.frame_guard && !d.focus_boost);
     }
 
+    /// `state` -> `governor` contract shared with the Python engine and the
+    /// QML (v0.7 Performance Lab fields, next to every v0.6 one).
+    #[test]
+    fn state_governor_contract_v07() {
+        let v = crate::json::from_str(&crate::governor::status_json()).unwrap();
+        for k in ["io_qos_count", "io_psi_some10", "frame_guard_active", "focus_boost_active", "io_delegated", "btrfs_root", "sched_ext"] {
+            assert!(v.get(k).is_some(), "v0.6 field {k} missing");
+        }
+        assert!(v["root_io_sched"].as_str().is_some(), "root_io_sched: string");
+        assert!(v["io_max_count"].as_u64().is_some(), "io_max_count: integer");
+        assert!(v["sched_ext_ops"].is_null() || v["sched_ext_ops"].as_str().is_some(), "sched_ext_ops: string|null");
+        assert!(
+            v["frame_guard_reason"].is_null() || v["frame_guard_reason"].as_str().is_some(),
+            "frame_guard_reason: string|null"
+        );
+    }
+
     #[test]
     fn run_capture_refuses_relative_programs() {
         assert!(crate::run_capture("powerprofilesctl", &["get"], 100, 64).is_none());

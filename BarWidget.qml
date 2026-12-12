@@ -116,6 +116,11 @@ BarWidget {
   property bool govFocusBoostActive: false
   property bool govIoDelegated: false
   property bool govBtrfsRoot: false
+  // v0.7 runtime stack detail (all optional in older state payloads).
+  property string govRootIoSched: ""
+  property int govIoMaxCount: 0
+  property string govSchedExtOps: ""
+  property string govFrameGuardReason: ""
   property var govLimitedByUnit: ({})
   property var govNappedByUnit: ({})
   property bool govHasEcoNap: false
@@ -151,6 +156,14 @@ BarWidget {
     Quickshell.execDetached([root.binPath, "rule", name, next])
   }
 
+  // Bounded, printable-only copy of a short engine-provided label
+  // (scheduler names, Frame-Guard reasons). Non-strings become "".
+  function govShortStr(v, maxLen) {
+    if (typeof v !== "string") return ""
+    var t = v.replace(/[^A-Za-z0-9 ._%:+\/-]/g, "").trim()
+    return t.length > maxLen ? t.slice(0, maxLen) : t
+  }
+
   function formatGovEvent(ev) {
     if (!ev || !ev.kind) return ""
     var app = ev.app || ""
@@ -162,6 +175,10 @@ BarWidget {
     else if (ev.kind === "io_idle") body = root.tr("govEvIoIdle")
     else if (ev.kind === "frame_guard") body = root.tr("govEvFrameGuard")
     else if (ev.kind === "focus_boost") body = root.tr("govEvFocusBoost")
+    else if (ev.kind === "io_max") {
+      var mbs = (typeof ev.mb === "number" && isFinite(ev.mb) && ev.mb > 0) ? Math.round(ev.mb) : 0
+      body = mbs > 0 ? root.trFmt("govEvIoMax", mbs) : root.tr("govEvIoMaxBare")
+    }
     else body = String(ev.kind)
     var r = ev.reason ? (" (" + ev.reason + ")") : ""
     return (app ? (app + " · ") : "") + body + r
@@ -235,6 +252,9 @@ BarWidget {
     if (root.govIoQosCount > 0) {
       parts.push(root.trFmt("stackIoQos", root.govIoQosCount))
     }
+    if (root.govIoMaxCount > 0) {
+      parts.push(root.trFmt("stackIoMax", root.govIoMaxCount))
+    }
     if (parts.length > 0) {
       var savedMb = root.compSavedMb()
       if (savedMb >= 64) parts.push(root.trFmt("memSaved", root.fmtMem(savedMb), root.compRatio().toFixed(1)))
@@ -281,11 +301,15 @@ BarWidget {
     if (root.govCpuIdleCount > 0) aux.push("SCHED_IDLE: " + root.govCpuIdleCount)
     if (root.govIoQosCount > 0) aux.push("I/O QoS: " + root.govIoQosCount)
     if (root.govIoPsiSome10 >= 0.5) aux.push("I/O PSI " + root.govIoPsiSome10.toFixed(1))
-    if (root.govFrameGuardActive) aux.push("Frame-Guard")
+    if (root.govIoMaxCount > 0) aux.push(root.trFmt("stackIoMax", root.govIoMaxCount))
+    if (root.govRootIoSched !== "") aux.push("io: " + root.govRootIoSched)
+    if (root.govFrameGuardActive) aux.push(root.govFrameGuardReason !== ""
+                                           ? root.trFmt("stackFrameGuardReason", root.govFrameGuardReason)
+                                           : "Frame-Guard")
     if (root.govFocusBoostActive) aux.push("Focus Boost")
     if (root.govIoDelegated) aux.push("+io")
     if (root.govBtrfsRoot) aux.push("btrfs")
-    if (root.govSchedExt) aux.push("sched_ext active")
+    if (root.govSchedExt) aux.push(root.govSchedExtOps !== "" ? ("sched_ext: " + root.govSchedExtOps) : "sched_ext active")
     lines.push(aux.join("  ·  "))
     if (root.govLimited.length > 0) {
       var lim = []
@@ -732,6 +756,9 @@ BarWidget {
       id: pillText
       textFormat: Text.PlainText
       anchors.centerIn: parent
+      width: Math.min(implicitWidth, Math.max(0, parent.width - 10))
+      elide: Text.ElideRight
+      horizontalAlignment: Text.AlignHCenter
       text: parent.label
       color: parent.tint
       font.family: Style.font.family
@@ -1558,6 +1585,11 @@ BarWidget {
       root.govFocusBoostActive = g.focus_boost_active === true
       root.govIoDelegated = g.io_delegated === true
       root.govBtrfsRoot = g.btrfs_root === true
+      root.govRootIoSched = root.govShortStr(g.root_io_sched || "", 16)
+      root.govIoMaxCount = (typeof g.io_max_count === "number" && isFinite(g.io_max_count) && g.io_max_count > 0)
+                           ? Math.round(g.io_max_count) : 0
+      root.govSchedExtOps = root.govShortStr(g.sched_ext_ops || "", 16)
+      root.govFrameGuardReason = root.govShortStr(g.frame_guard_reason || "", 20)
       var limArr = Array.isArray(g.limited) ? g.limited : []
       var napArr = Array.isArray(g.napped) ? g.napped : []
       root.govLimited = limArr
@@ -2927,7 +2959,7 @@ BarWidget {
             readonly property bool acting: root.govLimited.length > 0 || root.govNapped.length > 0
                                            || root.govFilecacheGuard || root.govCpuBusy
                                            || root.govFrameGuardActive || root.govFocusBoostActive
-                                           || root.govIoQosCount > 0
+                                           || root.govIoQosCount > 0 || root.govIoMaxCount > 0
                                            || root.governorLevel !== "calm" || root.govNudge !== null
             radius: Style.cornerRadius - 2
             color: acting
@@ -3409,22 +3441,31 @@ BarWidget {
                 }
               }
 
-              // Compact 1-line Runtime Stack status strip showing live badges.
+              // Compact Runtime Stack status strip showing live badges: a CPU /
+              // compositor row plus an I/O row that only appears when the
+              // engine reports disk-scheduler state. Fixed row heights (no Flow
+              // wrap) and width-capped pills keep it inside the popup.
               Rectangle {
                 id: runtimeStackStrip
                 width: parent.width
-                height: 24
+                height: ioStackRow.visible ? 46 : 24
                 radius: Style.cornerRadius - 4
                 clip: true
                 color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
-                readonly property bool hasAnyBadge: root.govSchedExt || root.govIoDelegated
-                                                    || root.govIoQosCount > 0 || root.govFrameGuardActive
+                readonly property bool hasIoBadge: root.govIoDelegated || root.govIoQosCount > 0
+                                                   || root.govIoMaxCount > 0 || root.govRootIoSched !== ""
+                readonly property bool hasAnyBadge: root.govSchedExt || hasIoBadge
+                                                    || root.govFrameGuardActive
                                                     || root.govFocusBoostActive || root.govBtrfsRoot
+                // Room left for one free-text pill (Frame-Guard reason, scx ops).
+                readonly property real pillCap: Math.max(48, (width - Style.space(12)) * 0.42)
 
                 RowLayout {
-                  anchors.fill: parent
-                  anchors.leftMargin: Style.space(6)
-                  anchors.rightMargin: Style.space(6)
+                  id: cpuStackRow
+                  x: Style.space(6)
+                  y: 0
+                  width: parent.width - Style.space(12)
+                  height: 24
                   spacing: Style.space(4)
 
                   Text {
@@ -3437,23 +3478,17 @@ BarWidget {
                   }
                   Pill {
                     visible: root.govSchedExt
-                    label: "sched_ext"
+                    label: root.govSchedExtOps !== "" ? ("scx: " + root.govSchedExtOps) : "sched_ext"
                     tint: Color.accent
-                  }
-                  Pill {
-                    visible: root.govIoDelegated
-                    label: "+io"
-                    tint: Color.accent
-                  }
-                  Pill {
-                    visible: root.govIoQosCount > 0
-                    label: root.trFmt("stackIoQos", root.govIoQosCount)
-                    tint: root.govIoPsiSome10 >= 10.0 ? Color.warning : Color.accent
+                    Layout.maximumWidth: runtimeStackStrip.pillCap
                   }
                   Pill {
                     visible: root.govFrameGuardActive
-                    label: root.tr("stackFrameGuard")
+                    label: root.govFrameGuardReason !== ""
+                           ? root.trFmt("stackFrameGuardReason", root.govFrameGuardReason)
+                           : root.tr("stackFrameGuard")
                     tint: Color.warning
+                    Layout.maximumWidth: runtimeStackStrip.pillCap
                   }
                   Pill {
                     visible: root.govFocusBoostActive
@@ -3487,6 +3522,50 @@ BarWidget {
                     color: root.govIoPsiSome10 >= 10.0 ? Color.warning : root.dimText(0.58)
                     font.family: root.iconFont
                     font.pixelSize: Style.font.caption - 1
+                  }
+                }
+
+                RowLayout {
+                  id: ioStackRow
+                  visible: runtimeStackStrip.hasIoBadge
+                  x: Style.space(6)
+                  y: 22
+                  width: parent.width - Style.space(12)
+                  height: 22
+                  spacing: Style.space(4)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.tr("perfLabStackIo")
+                    color: root.dimText(0.60)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption - 1
+                    font.bold: true
+                  }
+                  Pill {
+                    visible: root.govRootIoSched !== ""
+                    label: "io: " + root.govRootIoSched
+                    tint: root.dimText(0.75)
+                    Layout.maximumWidth: runtimeStackStrip.pillCap
+                  }
+                  Pill {
+                    visible: root.govIoDelegated
+                    label: "+io"
+                    tint: Color.accent
+                  }
+                  Pill {
+                    visible: root.govIoQosCount > 0
+                    label: root.trFmt("stackIoQos", root.govIoQosCount)
+                    tint: root.govIoPsiSome10 >= 10.0 ? Color.warning : Color.accent
+                  }
+                  Pill {
+                    visible: root.govIoMaxCount > 0
+                    label: root.trFmt("stackIoMax", root.govIoMaxCount)
+                    tint: Color.warning
+                  }
+                  Item {
+                    Layout.fillWidth: true
+                    height: 1
                   }
                 }
               }
