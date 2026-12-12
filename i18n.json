@@ -234,7 +234,14 @@
     "prefsSecWindows": "Windows",
     "bar_off": "Icon",
     "bar_numbers": "Numbers",
-    "bar_graph": "Graph"
+    "bar_graph": "Graph",
+    "sysPatchesTitle": "System patches",
+    "sysPatchesHint": "Optional · Reversible",
+    "sysPatchesAllActive": "All applicable system patches are active",
+    "sysPatchesReboot": "Installed — reboot once to finish activating +io / zram",
+    "sysPatchesMissing": "%1 optional patch(es) available (+cpu / OS drop-ins)",
+    "sysPatchesApply": "Install missing",
+    "sysPatchesRevert": "Revert"
   },
   "es": {
     "title": "Administrador de tareas",
@@ -471,7 +478,14 @@
     "prefsSecWindows": "Ventanas",
     "bar_off": "Icono",
     "bar_numbers": "Números",
-    "bar_graph": "Gráfico"
+    "bar_graph": "Gráfico",
+    "sysPatchesTitle": "Parches del sistema",
+    "sysPatchesHint": "Opcional · Reversible",
+    "sysPatchesAllActive": "Todos los parches aplicables están activos",
+    "sysPatchesReboot": "Instalado — reinicia una vez para activar +io / zram",
+    "sysPatchesMissing": "%1 parche(s) opcional(es) disponible(s) (+cpu / OS)",
+    "sysPatchesApply": "Instalar faltantes",
+    "sysPatchesRevert": "Revertir"
   },
   "pt": {
     "title": "Gerenciador de tarefas",
@@ -708,7 +722,14 @@
     "prefsSecWindows": "Janelas",
     "bar_off": "Ícone",
     "bar_numbers": "Números",
-    "bar_graph": "Gráfico"
+    "bar_graph": "Gráfico",
+    "sysPatchesTitle": "Patches do sistema",
+    "sysPatchesHint": "Opcional · Reversível",
+    "sysPatchesAllActive": "Todos os patches aplicáveis estão ativos",
+    "sysPatchesReboot": "Instalado — reinicie uma vez para ativar +io / zram",
+    "sysPatchesMissing": "%1 patch(es) opcional(is) disponível(is) (+cpu / OS)",
+    "sysPatchesApply": "Instalar faltantes",
+    "sysPatchesRevert": "Reverter"
   },
   "fr": {
     "title": "Gestionnaire des tâches",
@@ -945,7 +966,14 @@
     "prefsSecWindows": "Fenêtres",
     "bar_off": "Icône",
     "bar_numbers": "Chiffres",
-    "bar_graph": "Graphique"
+    "bar_graph": "Graphique",
+    "sysPatchesTitle": "Correctifs système",
+    "sysPatchesHint": "Optionnel · Réversible",
+    "sysPatchesAllActive": "Tous les correctifs applicables sont actifs",
+    "sysPatchesReboot": "Installé — redémarrez une fois pour activer +io / zram",
+    "sysPatchesMissing": "%1 correctif(s) optionnel(s) disponible(s) (+cpu / OS)",
+    "sysPatchesApply": "Installer",
+    "sysPatchesRevert": "Annuler"
   },
   "de": {
     "title": "Task-Manager",
@@ -1182,6 +1210,13 @@
     "prefsSecWindows": "Fenster",
     "bar_off": "Symbol",
     "bar_numbers": "Zahlen",
-    "bar_graph": "Graph"
+    "bar_graph": "Graph",
+    "sysPatchesTitle": "System-Patches",
+    "sysPatchesHint": "Optional · Reversibel",
+    "sysPatchesAllActive": "Alle zutreffenden System-Patches sind aktiv",
+    "sysPatchesReboot": "Installiert — einmal neu starten für +io / zram",
+    "sysPatchesMissing": "%1 optionale(r) Patch(es) verfügbar (+cpu / OS)",
+    "sysPatchesApply": "Fehlende installieren",
+    "sysPatchesRevert": "Rückgängig"
   }
 }

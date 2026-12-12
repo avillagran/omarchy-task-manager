@@ -1,0 +1,150 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "bin" / "task-manager-os-setup.sh"
+
+
+class OsSetupTests(unittest.TestCase):
+    def _run_status(self, env_extra):
+        env = dict(os.environ)
+        env.update(env_extra)
+        proc = subprocess.run(
+            ["bash", str(SCRIPT), "status"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+        return json.loads(proc.stdout.strip())
+
+    def test_bash_syntax_valid(self):
+        proc = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_fresh_16gb_host_reports_missing_patches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            sysroot = root / "sysroot"
+            home.mkdir()
+            sysroot.mkdir()
+            meminfo = root / "meminfo"
+            meminfo.write_text("MemTotal:       16384000 kB\n", encoding="utf-8")
+            cg = root / "cgroup.controllers"
+            cg.write_text("cpu memory pids\n", encoding="utf-8")
+            zram = root / "zram0"
+            zram.mkdir()
+            (zram / "recompress").write_text("", encoding="utf-8")
+            (zram / "recomp_algorithm").write_text("", encoding="utf-8")
+            thp = root / "thp"
+            thp.mkdir()
+            (thp / "enabled").write_text("[madvise]\n", encoding="utf-8")
+            mglru = root / "lru_enabled"
+            mglru.write_text("0x0000\n", encoding="utf-8")
+
+            st = self._run_status({
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "TM_OS_SYS_ROOT": str(sysroot),
+                "TM_OS_PROC_MEMINFO": str(meminfo),
+                "TM_OS_CGROUP_CTRL": str(cg),
+                "TM_OS_ZRAM_SYSFS": str(zram),
+                "TM_OS_THP_SYSFS": str(thp),
+                "TM_OS_MGLRU_FILE": str(mglru),
+            })
+            self.assertEqual(st["cpu"], "missing")
+            self.assertEqual(st["io"], "missing")
+            self.assertEqual(st["zram"], "missing")
+            self.assertEqual(st["thp"], "missing")
+            self.assertEqual(st["mglru"], "missing")
+            self.assertEqual(st["missing_count"], 5)
+            self.assertEqual(st["tm_installed_count"], 0)
+            self.assertFalse(st["needs_reboot"])
+
+    def test_low_ram_host_marks_zram_na_and_detects_pre_reboot_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            sysroot = root / "sysroot"
+            (home / ".config/systemd/user/app-.scope.d").mkdir(parents=True)
+            (home / ".config/systemd/user/app-.scope.d/10-omarchy-cpu.conf").write_text("[Scope]\nCPUWeight=100\n")
+            (sysroot / "etc/systemd/system/user@.service.d").mkdir(parents=True)
+            (sysroot / "etc/systemd/system/user@.service.d/26-omarchy-tm-io.conf").write_text("[Service]\nDelegate=io\n")
+            meminfo = root / "meminfo"
+            meminfo.write_text("MemTotal:        7680000 kB\n", encoding="utf-8")
+            cg = root / "cgroup.controllers"
+            cg.write_text("cpu memory pids\n", encoding="utf-8")
+            zram = root / "zram0"
+            zram.mkdir()
+            (zram / "recompress").write_text("", encoding="utf-8")
+            thp = root / "thp_missing"
+            mglru = root / "lru_enabled"
+            mglru.write_text("0x0007\n", encoding="utf-8")
+
+            st = self._run_status({
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "TM_OS_SYS_ROOT": str(sysroot),
+                "TM_OS_PROC_MEMINFO": str(meminfo),
+                "TM_OS_CGROUP_CTRL": str(cg),
+                "TM_OS_ZRAM_SYSFS": str(zram),
+                "TM_OS_THP_SYSFS": str(thp),
+                "TM_OS_MGLRU_FILE": str(mglru),
+            })
+            self.assertEqual(st["cpu"], "active")
+            self.assertEqual(st["io"], "installed")
+            self.assertEqual(st["zram"], "na")
+            self.assertEqual(st["thp"], "na")
+            self.assertEqual(st["mglru"], "active")
+            self.assertEqual(st["missing_count"], 0)
+            self.assertEqual(st["tm_installed_count"], 2)
+            self.assertTrue(st["needs_reboot"])
+
+    def test_upstream_patches_count_as_active_without_tm_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            sysroot = root / "sysroot"
+            home.mkdir()
+            (sysroot / "usr/lib/systemd/user/app-.scope.d").mkdir(parents=True)
+            (sysroot / "usr/lib/systemd/user/app-.scope.d/10-omarchy-cpu.conf").write_text("[Scope]\nCPUWeight=100\n")
+            (sysroot / "etc/systemd/system/user@.service.d").mkdir(parents=True)
+            (sysroot / "etc/systemd/system/user@.service.d/25-omarchy-io.conf").write_text("[Service]\nDelegate=io\n")
+            (sysroot / "etc/systemd/system/omarchy-zram-recompress.timer").write_text("[Timer]\n")
+            (sysroot / "etc/systemd/system/omarchy-thp.service").write_text("[Service]\n")
+            meminfo = root / "meminfo"
+            meminfo.write_text("MemTotal:       32768000 kB\n", encoding="utf-8")
+            cg = root / "cgroup.controllers"
+            cg.write_text("cpu io memory pids\n", encoding="utf-8")
+            zram = root / "zram0"
+            zram.mkdir()
+            (zram / "recompress").write_text("", encoding="utf-8")
+            thp = root / "thp"
+            thp.mkdir()
+            (thp / "enabled").write_text("[madvise]\n", encoding="utf-8")
+            mglru = root / "lru_enabled"
+            mglru.write_text("0x0007\n", encoding="utf-8")
+
+            st = self._run_status({
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "TM_OS_SYS_ROOT": str(sysroot),
+                "TM_OS_PROC_MEMINFO": str(meminfo),
+                "TM_OS_CGROUP_CTRL": str(cg),
+                "TM_OS_ZRAM_SYSFS": str(zram),
+                "TM_OS_THP_SYSFS": str(thp),
+                "TM_OS_MGLRU_FILE": str(mglru),
+            })
+            self.assertEqual(st["missing_count"], 0)
+            self.assertEqual(st["tm_installed_count"], 0)
+            self.assertFalse(st["needs_reboot"])
+
+
+if __name__ == "__main__":
+    unittest.main()
