@@ -6,6 +6,14 @@
 omarchy plugin add https://github.com/avillagran/omarchy-task-manager --enable --yes && omarchy bar put io.github.avillagran.omarchy-task-manager --section right
 ```
 
+![Processes tab: unified RAM bar, live memory governor HUD, apps and background groups with smooth CPU sparklines, and CPU/RAM/core activity graph](preview.png)
+
+| GPUs (`2`) | Compositor FPS (`3`) | Settings → Lab (`O`) |
+| --- | --- | --- |
+| ![GPUs tab: radial load gauge, segmented VRAM/UMA bar, KPI sparklines, liquid-scrolling GPU activity graph, hardware engines, and GPU process table](preview-gpus.png) | ![Compositor FPS tab: live Wayland FPS and frame-time graphs, p50/p95/1%-low stats, Hyprland runtime toggles, and active layer surfaces](preview-fps.png) | ![Settings Lab tab: 4-tab Settings bar, Performance Lab toggles, live Runtime Stack strip, and optional reversible System patches](preview-settings.png) |
+
+## What's included
+
 Rootless direct install for Omarchy. It places **Task Manager** on your bar and enables the **memory management fixes** out of the box:
 
 - **v0.8 low-overhead engine, 4-tab Settings & 1-click updates** — cuts closed-card `watch` daemon CPU **2.1–2.8×** and voluntary wakeups **4.3–5.1×** via explicit `Instant` deadlines, speeds up `state` **3.2–13.9×** with lockless `statm` + CoW-safe `PssCache` (zero `mmap_read_lock` stalls), replaces per-poll Python spawning with a hardened POSIX launcher, fixes `uma_gpu_mb` in `--brief`, adds opt-in calibrated **EEVDF `2.0 ms`** + hybrid UI `uclamp_min` under Focus Boost (validated across 14 bare-metal Linux/Mac systems), introduces a compact **4-tab Settings UI** (`General · Memory · Lab · Hyprland`), and checks for new releases every 4 hours with at-most-once desktop notifications and 1-click non-interactive upgrades (`omarchy plugin update --yes`).
@@ -14,12 +22,6 @@ Rootless direct install for Omarchy. It places **Task Manager** on your bar and 
 - **App Nap CPU QoS & `< 1 ms` focus wakeup** — activates `+cpu` weights in `app-graphical.slice` at runtime, puts deeply idle background scopes into `cpu.idle=1` (`SCHED_IDLE`), coalesces UserNS browser/Electron renderer timers via `/proc/<pid>/task/<tid>/timerslack_ns` (with `cubeb`/`alsoft`/PipeWire audio exemptions), defers automatically when `sched_ext` is active, and restores focused scopes in `< 1 ms` over Hyprland `socket2`.
 - **Performance Lab toggles (v0.6–v0.8)** — live A/B toggles in Settings (and via `task-manager pref`) for **Disk I/O QoS** (`govIoQos`, rootless `ioprio_set` + cgroup `io.prio.class=idle` + adaptive `io.max` when `+io` is delegated, with `< 1 ms` focus restore), **Timer coalescing** (`govTimerslack`), **Auto Frame-Guard** (`govFrameGuard`, runtime Hyprland `direct_scanout` + automatic blur/shadow relief under load), and **Focus Boost** (`govFocusBoost`, foreground `cpu.weight=500`, calibrated EEVDF `2.0 ms` slice on `>= 4 P-cores`, and hybrid UI `uclamp_min`), plus a live Runtime Stack status strip (`sched_ext`, `+io`, `I/O QoS`, `io.max`, `Frame-Guard`, `Boost`, `btrfs`).
 - **Transparent memory UX & per-app rules** — live measured zram savings ledger (`+GB saved (3.0×)`), compressed-pool overlay in the RAM bar, per-app packed memory readout, 5-minute stall proof, live Explain event feed, 1-verb Smart Nudge, and per-app `HOT` (pin) / `EAGER` memory rules (`M` key or `task-manager rule <app> <pin|eager|smart>`).
-
-![Processes tab: unified RAM bar, live memory governor HUD, apps and background groups with smooth CPU sparklines, and CPU/RAM/core activity graph](preview.png)
-
-| GPUs (`2`) | Compositor FPS (`3`) | Settings → Lab (`O`) |
-| --- | --- | --- |
-| ![GPUs tab: radial load gauge, segmented VRAM/UMA bar, KPI sparklines, liquid-scrolling GPU activity graph, hardware engines, and GPU process table](preview-gpus.png) | ![Compositor FPS tab: live Wayland FPS and frame-time graphs, p50/p95/1%-low stats, Hyprland runtime toggles, and active layer surfaces](preview-fps.png) | ![Settings Lab tab: 4-tab Settings bar, Performance Lab toggles, live Runtime Stack strip, and optional reversible System patches](preview-settings.png) |
 
 Your Omarchy bar gains a kill switch for RAM hogs, a live multi-GPU
 monitor, and a Wayland compositor FPS lab. When memory runs out, apps
