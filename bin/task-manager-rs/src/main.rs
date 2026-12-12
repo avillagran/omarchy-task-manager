@@ -537,18 +537,49 @@ fn parse_drm_fdinfo(text: &str) -> Option<(String, u64)> {
     Some((format!("{driver}:{client_id}"), resident_kb))
 }
 
-/// Resident DRM/GEM unified GPU memory in KiB across an app's process family.
-/// Pre-filters via `/proc/PID/fd/*` symlinks so non-DRM FDs are never opened;
-/// deduplicates shared DRM clients by `(driver, client-id)`.
-fn drm_family_kb(pids: &[u64]) -> u64 {
-    let mut ordered: Vec<u64> = pids.to_vec();
-    if ordered.len() > 64 {
-        // Prioritize largest RSS members so Chromium/Electron's --type=gpu-process
-        // is never dropped when a browser has > 64 renderer tabs.
-        ordered.sort_by_key(|p| std::cmp::Reverse(rss_kb(*p)));
+/// Attribute each deduplicated `(driver, client-id)` DRM resident total to a
+/// single owning pid (the first pid holding that client, so sorted pid lists
+/// assign inherited FDs to the parent). The sum of values equals the family
+/// DRM total without double-counting shared clients.
+fn drm_clients_to_per_pid(entries: &[(u64, String, u64)]) -> BTreeMap<u64, u64> {
+    let mut by_client: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for (pid, key, kb) in entries {
+        match by_client.get_mut(key) {
+            Some((_, prev_kb)) => {
+                if *kb > *prev_kb {
+                    *prev_kb = *kb;
+                }
+            }
+            None => {
+                by_client.insert(key.clone(), (*pid, *kb));
+            }
+        }
     }
-    let mut by_client: BTreeMap<String, u64> = BTreeMap::new();
-    for &pid in ordered.iter().take(64) {
+    let mut per_pid: BTreeMap<u64, u64> = BTreeMap::new();
+    for (owner, kb) in by_client.values() {
+        let e = per_pid.entry(*owner).or_insert(0);
+        *e = e.saturating_add(*kb);
+    }
+    per_pid
+}
+
+/// Resident DRM/GEM unified GPU memory in KiB per owning pid across a process
+/// family. Pre-filters via `/proc/PID/fd/*` symlinks so non-DRM FDs are never
+/// opened; deduplicates shared DRM clients by `(driver, client-id)`.
+fn drm_per_pid_kb(pids: &[u64]) -> BTreeMap<u64, u64> {
+    let mut selected: Vec<u64> = pids.to_vec();
+    selected.sort_unstable();
+    selected.dedup();
+    if selected.len() > 64 {
+        // Prioritize largest RSS members so Chromium/Electron's --type=gpu-process
+        // is never dropped when a browser has > 64 renderer tabs, then re-sort
+        // ascending so inherited FDs attribute to the lowest/parent pid.
+        selected.sort_by_key(|p| std::cmp::Reverse(rss_kb(*p)));
+        selected.truncate(64);
+        selected.sort_unstable();
+    }
+    let mut entries: Vec<(u64, String, u64)> = Vec::new();
+    for pid in selected {
         let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else {
             continue;
         };
@@ -570,14 +601,89 @@ fn drm_family_kb(pids: &[u64]) -> u64 {
                 continue;
             };
             if let Some((key, kb)) = parse_drm_fdinfo(&info) {
-                let e = by_client.entry(key).or_insert(0);
-                if kb > *e {
-                    *e = kb;
-                }
+                entries.push((pid, key, kb));
             }
         }
     }
-    by_client.values().copied().fold(0u64, u64::saturating_add)
+    drm_clients_to_per_pid(&entries)
+}
+
+/// Resident DRM/GEM unified GPU memory in KiB across an app's process family.
+fn drm_family_kb(pids: &[u64]) -> u64 {
+    drm_per_pid_kb(pids)
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Parse `Pss:` (in kB) from `/proc/PID/smaps_rollup`.
+///
+/// Using PSS deduplicates shared binaries/libraries across multi-process
+/// families (Chromium, Electron, Firefox, Steam) and skips `VM_PFNMAP`
+/// `/dev/dri/*` GEM mappings that `/proc/PID/status` `VmRSS`/`RssShmem` counts
+/// on unified-memory drivers (e.g. Apple Silicon `aurora`), preventing double
+/// counting when `gpu_mb` is added.
+fn parse_smaps_rollup_pss_kb(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("Pss:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Parse `(VmRSS, VmSwap, RssShmem)` in kB from `/proc/PID/status`.
+fn parse_status_kb(text: &str) -> (u64, u64, u64) {
+    let field = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (field("VmRSS:"), field("VmSwap:"), field("RssShmem:"))
+}
+
+/// Combine per-process `(pss_kb, vmrss_kb, rss_shmem_kb)` for a family whose
+/// resident DRM memory is `drm_kb`: prefer `smaps_rollup` PSS (already
+/// deduplicated and excluding `VM_PFNMAP` DRM mappings); for any process that
+/// fell back to `VmRSS`, strip `RssShmem` overlap capped at `drm_kb` so
+/// unified GPU memory is not counted twice.
+fn family_mem_kb_from(procs: &[(Option<u64>, u64, u64)], drm_kb: u64) -> u64 {
+    let mut total: u64 = 0;
+    let mut fallback_shmem: u64 = 0;
+    for &(pss, vmrss, shmem) in procs {
+        if let Some(p) = pss {
+            total = total.saturating_add(p);
+        } else {
+            total = total.saturating_add(vmrss);
+            fallback_shmem = fallback_shmem.saturating_add(shmem);
+        }
+    }
+    total.saturating_sub(fallback_shmem.min(drm_kb))
+}
+
+fn pss_kb(pid: u64) -> Option<u64> {
+    with_pid(pid, |e| {
+        *e.pss.get_or_insert_with(|| {
+            read_capped(&format!("/proc/{pid}/smaps_rollup"), CAP_STATUS)
+                .as_deref()
+                .and_then(parse_smaps_rollup_pss_kb)
+        })
+    })
+}
+
+fn family_mem_kb(pids: &[u64], drm_kb: u64) -> u64 {
+    let samples: Vec<(Option<u64>, u64, u64)> = pids
+        .iter()
+        .map(|&p| {
+            if let Some(pss) = pss_kb(p) {
+                (Some(pss), 0, 0)
+            } else {
+                let (rss, _, shmem) = status_kb(p);
+                (None, rss, shmem)
+            }
+        })
+        .collect();
+    family_mem_kb_from(&samples, drm_kb)
 }
 
 fn rss_kb(pid: u64) -> u64 {
@@ -592,21 +698,14 @@ fn comm(pid: u64) -> String {
     })
 }
 
-/// (VmRSS, VmSwap) in kB, from one read of /proc/PID/status.
-fn status_kb(pid: u64) -> (u64, u64) {
+/// (VmRSS, VmSwap, RssShmem) in kB, from one read of /proc/PID/status.
+fn status_kb(pid: u64) -> (u64, u64, u64) {
     with_pid(pid, |e| {
         *e.status.get_or_insert_with(|| {
             let Some(s) = read_capped(&format!("/proc/{pid}/status"), CAP_STATUS) else {
-                return (0, 0);
+                return (0, 0, 0);
             };
-            let field = |k: &str| {
-                s.lines()
-                    .find_map(|l| l.strip_prefix(k))
-                    .and_then(|v| v.split_whitespace().next())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0)
-            };
-            (field("VmRSS:"), field("VmSwap:"))
+            parse_status_kb(&s)
         })
     })
 }
@@ -619,7 +718,8 @@ const PID_TTL: std::time::Duration = std::time::Duration::from_millis(250);
 #[derive(Default)]
 struct PidMemo {
     comm: Option<String>,
-    status: Option<(u64, u64)>,
+    status: Option<(u64, u64, u64)>,
+    pss: Option<Option<u64>>,
 }
 
 thread_local! {
@@ -2268,7 +2368,7 @@ fn swap_kb(pid: u64) -> u64 {
     status_kb(pid).1
 }
 
-fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64]) -> Vec<BgRec> {
+fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64], use_pss: bool) -> Vec<BgRec> {
     use std::os::unix::fs::MetadataExt;
     let uid = current_uid();
     let self_pid = std::process::id() as u64;
@@ -2330,12 +2430,18 @@ fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64]) -> Vec<Bg
             // squeezed to near zero and the row must NOT vanish. The floor
             // weighs rss+swap TOGETHER so a fully-swapped sleeper (tiny RSS,
             // hundreds of MB in swap — the classic idle server) still lists.
+            // Pre-filtering with cheap VmRSS (always >= PSS) skips smaps_rollup
+            // for tiny background processes.
             if rkb + skb < MIN_BG_RSS_KB && !frozen {
+                return None;
+            }
+            let mem_kb = if use_pss { family_mem_kb(&pids, 0) } else { rkb };
+            if mem_kb + skb < MIN_BG_RSS_KB && !frozen {
                 return None;
             }
             Some(BgRec {
                 name,
-                rss_mb: rkb / 1024,
+                rss_mb: mem_kb / 1024,
                 swap_mb: skb / 1024,
                 procs: pids.len(),
                 pid: biggest,
@@ -2441,12 +2547,13 @@ fn cmd_state(brief: bool) {
         if EXCLUDE_COMMS.contains(&c.as_str()) {
             continue;
         }
-        // ONE row per app: RSS/procs cover the whole comm family (the
+        // ONE row per app: PSS/procs cover the whole comm family (the
         // "background" scope-mates are inside this row's tree).
         let family = comm_family(*pid);
         let scopes = family_scopes(&family);
-        let rss_total_kb: u64 = family.iter().map(|p| rss_kb(*p)).sum();
-        let gpu_mb = if brief { 0 } else { drm_family_kb(&family) / 1024 };
+        let drm_kb = if brief { 0 } else { drm_family_kb(&family) };
+        let rss_total_kb = family_mem_kb(&family, drm_kb);
+        let gpu_mb = drm_kb / 1024;
         let swap_mb: u64 = if brief {
             0
         } else {
@@ -2510,7 +2617,7 @@ fn cmd_state(brief: bool) {
     }
     out.push(']');
 
-    let background = if brief { Vec::new() } else { collect_background(&by_pid, &our_marks) };
+    let background = if brief { Vec::new() } else { collect_background(&by_pid, &our_marks, true) };
     let mut bg_json = String::from("\"background\":[");
     let mut first = true;
     for b in &background {
@@ -3486,11 +3593,12 @@ fn cmd_procs(t: Target) {
     let _ = verify(t);
     let pid = t.pid;
     let members = comm_family(pid);
+    let drm_by_pid = drm_per_pid_kb(&members);
     // Hierarchy beats raw size: the browser main process first, then
-    // renderers by RSS (the actual tab cost), then service roles, with
+    // renderers by PSS+GPU (the actual tab cost), then service roles, with
     // zygote/crashpad anchors last. Processes with no role (every non-Chromium
-    // app) share rank 1 and stay purely RSS-ordered, as before.
-    let mut rows: Vec<(u64, String, u64, String, String)> = members
+    // app) share rank 1 and stay purely memory-ordered, as before.
+    let mut rows: Vec<(u64, String, u64, u64, String, String)> = members
         .iter()
         .map(|p| {
             let state = read_capped(&format!("/proc/{p}/stat"), CAP_STATUS)
@@ -3499,10 +3607,13 @@ fn cmd_procs(t: Target) {
                 .filter(|c| c.is_ascii_alphabetic())
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "?".into());
+            let pid_drm_kb = drm_by_pid.get(p).copied().unwrap_or(0);
+            let mem_kb = family_mem_kb(&[*p], pid_drm_kb);
             (
                 *p,
                 comm(*p),
-                rss_kb(*p) / 1024,
+                mem_kb / 1024,
+                pid_drm_kb / 1024,
                 state,
                 if *p == pid {
                     "browser".to_string()
@@ -3525,13 +3636,13 @@ fn cmd_procs(t: Target) {
             _ => 1, // unknown roles sort with renderers, sized
         }
     }
-    rows.sort_by(|a, b| role_rank(&a.4).cmp(&role_rank(&b.4)).then(b.2.cmp(&a.2)));
+    rows.sort_by(|a, b| role_rank(&a.5).cmp(&role_rank(&b.5)).then((b.2 + b.3).cmp(&(a.2 + a.3))));
     rows.truncate(40);
     let json: Vec<String> = rows
         .iter()
-        .map(|(p, c, r, s, role)| {
+        .map(|(p, c, r, g, s, role)| {
             format!(
-                "{{\"pid\":{p},\"start\":{},\"comm\":\"{}\",\"role\":\"{}\",\"rss_mb\":{r},\"state\":\"{s}\"}}",
+                "{{\"pid\":{p},\"start\":{},\"comm\":\"{}\",\"role\":\"{}\",\"rss_mb\":{r},\"gpu_mb\":{g},\"state\":\"{s}\"}}",
                 start_time(*p).unwrap_or(0),
                 json_escape(c),
                 json_escape(role)
@@ -4019,9 +4130,8 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
         {
             return;
         }
-        let rss_total: u64 = family.iter().map(|p| rss_kb(*p)).sum();
-        let gpu_kb = drm_family_kb(&family);
-        let kb = rss_total.saturating_add(gpu_kb);
+        let drm_kb = drm_family_kb(&family);
+        let kb = family_mem_kb(&family, drm_kb).saturating_add(drm_kb);
         if kb < MIN_FREEZE_MB * 1024 || family.iter().any(|p| pid_stopped(*p)) {
             return;
         }
@@ -4058,7 +4168,7 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
         }
         consider(c, comm_family(*pid), false);
     }
-    for bg in collect_background(&by_pid, &marks) {
+    for bg in collect_background(&by_pid, &marks, false) {
         // Auto-freeze only via scope (atomic, reversible) — no signal stops.
         if bg.mechanism == "scope" {
             consider(bg.name.clone(), comm_family(bg.pid), true);
@@ -4204,7 +4314,7 @@ fn sample_history(
     // share a windowed app's scope (a browser's "Isolated Web Co") also
     // count toward that app's row, so the row shows the whole app.
     let marks = marker_pids();
-    for bg in collect_background(&by_pid, &marks) {
+    for bg in collect_background(&by_pid, &marks, false) {
         let family = comm_family(bg.pid);
         if !bg.unit.is_empty() && groups.iter().any(|g| g.0 == bg.unit) {
             add(&mut groups, bg.unit.clone(), 0.0, family.clone());
@@ -5845,6 +5955,60 @@ mod tests {
         // Close to it with a severe stall: yes; with a mild one: no.
         assert!(freeze_critical(8.0, 6.0, 35.0, 30.0));
         assert!(!freeze_critical(8.0, 6.0, 15.0, 30.0));
+    }
+
+    #[test]
+    fn smaps_rollup_pss_and_gpu_dedup() {
+        // Real Apple Silicon (aurora) Chrome GPU process shape: smaps_rollup
+        // skips VM_PFNMAP /dev/dri/* GEM mappings, while /proc/PID/status
+        // counts them in RssShmem and VmRSS.
+        let rollup = "\
+00010000-fffff6734000 ---p 00000000 00:00 0                              [rollup]
+Rss:              104400 kB
+Pss:               59894 kB
+Pss_Dirty:         41912 kB
+Pss_Anon:          42672 kB
+Pss_File:          16846 kB
+Pss_Shmem:           376 kB
+";
+        assert_eq!(super::parse_smaps_rollup_pss_kb(rollup), Some(59894));
+        assert_eq!(super::parse_smaps_rollup_pss_kb(""), None);
+        assert_eq!(super::parse_smaps_rollup_pss_kb("Pss_Dirty:\t41912 kB\n"), None);
+
+        let status = "Name:\tchrome\nVmRSS:\t487968 kB\nRssAnon:\t42736 kB\nRssFile:\t61152 kB\nRssShmem:\t384080 kB\nVmSwap:\t71504 kB\n";
+        assert_eq!(super::parse_status_kb(status), (487968, 71504, 384080));
+        assert_eq!(super::parse_status_kb("VmRSS:\t1200 kB\nVmSwap:\t0 kB\n"), (1200, 0, 0));
+
+        // When smaps_rollup is readable, family_mem_kb_from sums PSS directly:
+        // shared binaries are deduplicated and DRM VM_PFNMAP buffers are not in
+        // PSS, so adding drm_kb afterwards does not double-count GPU memory.
+        let drm_kb = 446 * 1024;
+        let procs = vec![
+            (Some(132 * 1024), 191 * 1024, 1024),
+            (Some(497 * 1024), 559 * 1024, 8 * 1024),
+            (Some(58 * 1024), 476 * 1024, 375 * 1024),
+        ];
+        assert_eq!(super::family_mem_kb_from(&procs, drm_kb), (132 + 497 + 58) * 1024);
+
+        // Fallback when smaps_rollup is unreadable: subtract RssShmem overlap
+        // capped at drm_kb so unified GPU buffers are still not double-counted.
+        let fallback = vec![(None, 476 * 1024, 375 * 1024)];
+        assert_eq!(super::family_mem_kb_from(&fallback, drm_kb), (476 - 375) * 1024);
+        // Non-GPU shmem beyond drm_kb is preserved.
+        let extra_shmem = vec![(None, 500 * 1024, 300 * 1024)];
+        assert_eq!(super::family_mem_kb_from(&extra_shmem, 100 * 1024), 400 * 1024);
+
+        // Shared DRM clients across pids are attributed to a single owner pid
+        // so per-pid sums match the family total.
+        let entries = vec![
+            (100, "aurora:266".to_string(), 400 * 1024),
+            (101, "aurora:266".to_string(), 420 * 1024),
+            (102, "aurora:267".to_string(), 50 * 1024),
+        ];
+        let per_pid = super::drm_clients_to_per_pid(&entries);
+        assert_eq!(per_pid.get(&100), Some(&(420 * 1024)));
+        assert_eq!(per_pid.get(&101), None);
+        assert_eq!(per_pid.get(&102), Some(&(50 * 1024)));
     }
 
     #[test]
