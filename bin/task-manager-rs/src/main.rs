@@ -574,7 +574,7 @@ fn drm_per_pid_kb(pids: &[u64]) -> BTreeMap<u64, u64> {
         // Prioritize largest RSS members so Chromium/Electron's --type=gpu-process
         // is never dropped when a browser has > 64 renderer tabs, then re-sort
         // ascending so inherited FDs attribute to the lowest/parent pid.
-        selected.sort_by_key(|p| std::cmp::Reverse(rss_kb(*p)));
+        selected.sort_by_cached_key(|p| std::cmp::Reverse(rss_kb(*p)));
         selected.truncate(64);
         selected.sort_unstable();
     }
@@ -2552,7 +2552,11 @@ fn cmd_state(brief: bool) {
         let family = comm_family(*pid);
         let scopes = family_scopes(&family);
         let drm_kb = if brief { 0 } else { drm_family_kb(&family) };
-        let rss_total_kb = family_mem_kb(&family, drm_kb);
+        let rss_total_kb: u64 = if brief {
+            family.iter().map(|p| rss_kb(*p)).sum()
+        } else {
+            family_mem_kb(&family, drm_kb)
+        };
         let gpu_mb = drm_kb / 1024;
         let swap_mb: u64 = if brief {
             0

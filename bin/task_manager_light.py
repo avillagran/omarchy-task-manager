@@ -2577,7 +2577,7 @@ def app_rows(by_pid, brief=False):
         family = [pid] if brief else comm_family(pid)
         scopes = family_scopes(family)
         drm_kb = 0 if brief else drm_family_kb(family)
-        rss = family_mem_kb(family, drm_kb)
+        rss = sum(rss_kb(p) for p in family) if brief else family_mem_kb(family, drm_kb)
         swp_kb = 0 if brief else sum(swap_kb(p) for p in family)
         gpu_mb = drm_kb // 1024
         if scopes:
