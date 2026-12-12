@@ -5432,17 +5432,46 @@ def power_profile_set(profile):
     return _run_cmd_capture([bin_p, "set", profile], secs=2.0, cap=256) is not None
 
 
+POWER_ORIG_FILE = "focus-boost-orig"
+
+
+def _read_persistent_power_orig():
+    d = state_dir()
+    if not d:
+        return None
+    val = (d.read_string(POWER_ORIG_FILE) or "").strip()
+    return val if val in ("balanced", "power-saver") else None
+
+
+def _write_persistent_power_orig(orig):
+    if orig not in ("balanced", "power-saver"):
+        return
+    d = state_dir()
+    if d:
+        d.write_atomic(POWER_ORIG_FILE, orig.encode("ascii"))
+
+
+def _clear_persistent_power_orig():
+    d = state_dir()
+    if d:
+        d.remove(POWER_ORIG_FILE)
+
+
 def _load_saved_power_profile(v):
     rec = v.get("saved_power_profile")
-    if isinstance(rec, str) and rec in VALID_POWER_PROFILES:
+    if isinstance(rec, str) and rec in ("balanced", "power-saver"):
         # Cross-engine compatibility with Rust's compact `"balanced"` format.
         return (rec, "performance")
-    if not isinstance(rec, dict):
+    if isinstance(rec, dict):
+        orig = rec.get("orig")
+        wrote = rec.get("wrote")
+        if orig in ("balanced", "power-saver") and wrote in VALID_POWER_PROFILES:
+            return (orig, wrote)
         return None
-    orig = rec.get("orig")
-    wrote = rec.get("wrote")
-    if orig in VALID_POWER_PROFILES and wrote in VALID_POWER_PROFILES:
-        return (orig, wrote)
+    if rec is None:
+        persisted = _read_persistent_power_orig()
+        if persisted:
+            return (persisted, "performance")
     return None
 
 
@@ -5461,7 +5490,10 @@ def _release_power_profile_with(saved, get_fn, set_fn):
 
 
 def _release_power_profile(saved):
-    return _release_power_profile_with(saved, power_profile_get, power_profile_set)
+    n, rem = _release_power_profile_with(saved, power_profile_get, power_profile_set)
+    if rem is None:
+        _clear_persistent_power_orig()
+    return n, rem
 
 
 def parse_refault_file(vmstat):
@@ -5642,18 +5674,17 @@ def parse_io_max_wbps(text, dev):
 
 def io_max_want(root_io_sched, io_psi_some10, level, writes_hot):
     """Whether a background writer (already an I/O QoS target) gets the
-    `io.max` wbps cap. Only `kyber` and `bfq` honour `IOPRIO_CLASS_IDLE`;
-    `none` and `mq-deadline` (including Apple Silicon ANS NVMe) ignore idle
-    write priority, so there a sustained writer is capped once the disk is
-    contended (io psi >= 5, or memory pressure with io psi >= 2); on
-    `kyber`/`bfq` only in a severe storm (io psi >= 15). Every trigger needs
-    io psi >= IO_MAX_RELEASE_PSI, the line under which the caps are lifted,
-    so capping and lifting never fight."""
+    `io.max` wbps cap. `none` and `kyber` have no `IOPRIO_CLASS_IDLE` support,
+    and `mq-deadline` (Apple Silicon ANS NVMe) does not isolate buffered
+    writeback from `kworker` flush threads; only `bfq` enforces idle-class
+    write throttling reliably. So on `none`/`kyber`/`mq-deadline` a sustained
+    writer is capped once contended (io psi >= 5, or memory pressure with
+    io psi >= 2); on `bfq` only in a severe storm (io psi >= 15)."""
     if not writes_hot:
         return False
     if io_psi_some10 >= IO_MAX_SEVERE_PSI:
         return True
-    return root_io_sched in ("none", "mq-deadline") and (
+    return root_io_sched in ("none", "kyber", "mq-deadline") and (
         io_psi_some10 >= IO_MAX_TRIGGER_PSI
         or (level in ("elevated", "critical") and io_psi_some10 >= IO_MAX_RELEASE_PSI))
 
@@ -6085,8 +6116,10 @@ def governor_release():
     dn, rem_io_ctrl = _release_io_ctrl(_load_saved_io_ctrl(v))
     n += dn
     saved_hypr = _load_saved_hypr_opts(v)
+    saved_hypr_sig = v.get("saved_hypr_sig")
+    cur_hypr_sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
     rem_hypr = {}
-    if saved_hypr:
+    if saved_hypr and not (cur_hypr_sig and isinstance(saved_hypr_sig, str) and saved_hypr_sig != cur_hypr_sig):
         dn, rem_hypr = _release_hypr_opts(saved_hypr)
         n += dn
     saved_pp = _load_saved_power_profile(v)
@@ -6369,6 +6402,7 @@ class Governor:
             "saved_ioprio_pids": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_ioprio_pids.items()},
             "saved_io_max": dict(self.saved_io_max),
             "saved_hypr_opts": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_hypr_opts.items()},
+            "saved_hypr_sig": os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") if self.saved_hypr_opts else None,
             "saved_power_profile": ({"orig": self.saved_power_profile[0], "wrote": self.saved_power_profile[1]}
                                     if self.saved_power_profile is not None else None),
             "saved_ctrl": sorted(self.saved_ctrl),
@@ -7131,6 +7165,15 @@ class Governor:
         on the root disk at IO_MAX_WBPS; lift every cap we own that left `keep`
         (the I/O QoS targets), or once I/O pressure has calmed down."""
         calm = self.io_calm_ticks >= IO_MAX_CALM_TICKS
+        if self.saved_io_max:
+            self.io_hold_ticks = getattr(self, "io_hold_ticks", 0) + 1
+            if self.io_hold_ticks >= 15 and self.io_psi_some10 < IO_MAX_SEVERE_PSI:
+                calm = True
+                self.io_hold_ticks = 0
+        else:
+            self.io_hold_ticks = 0
+        if calm:
+            self.io_hold_ticks = 0
         changed = False
         for rel, dev in list(self.saved_io_max.items()):
             if not calm and rel in keep:
@@ -7290,17 +7333,20 @@ class Governor:
                 elif cur is not None:
                     self.saved_power_profile = None
                     self.focus_boost_active = False
+                    _clear_persistent_power_orig()
                     self.persist()
             else:
                 cur = power_profile_get()
                 if cur == "balanced":
                     self.saved_power_profile = ("balanced", "performance")
                     if self.persist():
+                        _write_persistent_power_orig("balanced")
                         if power_profile_set("performance"):
                             self.focus_boost_active = True
                             push_gov_event(self.events, "focus_boost", "system", 0, "AC + cpu busy")
                         else:
                             self.saved_power_profile = None
+                            _clear_persistent_power_orig()
                             self.persist()
                     else:
                         self.saved_power_profile = None
@@ -8020,7 +8066,11 @@ def freeze_biggest(skip):
             return
         seen.add(name)
         drm_kb = drm_family_kb(family)
-        kb = family_mem_kb(family, drm_kb) + drm_kb
+        # Emergency OOM freeze path: fast status VmRSS (avoid ~350ms smaps_rollup)
+        # with RssShmem overlap capped at drm_kb stripped so UMA isn't doubled.
+        rss_sum = sum(rss_kb(p) for p in family)
+        shmem_sum = sum(shmem_kb(p) for p in family)
+        kb = max(0, rss_sum - min(shmem_sum, drm_kb)) + drm_kb
         if kb < MIN_FREEZE_MB * 1024 or any(pid_stopped(p) for p in family):
             return
         scopes = family_scopes(family)

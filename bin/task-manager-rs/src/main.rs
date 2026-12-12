@@ -2703,7 +2703,7 @@ fn cmd_state(brief: bool) {
         .map(|c| c.to_json().to_string())
         .unwrap_or_else(|| "null".to_string());
     let swap_disk_used = disk_swap_used_mb();
-    let uma_gpu = uma_gpu_mb();
+    let uma_gpu = if brief { 0 } else { uma_gpu_mb() };
     let (avail_pct, critical) = pressure(total, avail, psi, psi_full);
     let eff_avail_pct = effective_avail_pct_with_ratio(total, avail, zram_free_mb(), zram_backed, psi, comp_ratio);
     let now_json = match now_from_history() {
@@ -4135,7 +4135,17 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
             return;
         }
         let drm_kb = drm_family_kb(&family);
-        let kb = family_mem_kb(&family, drm_kb).saturating_add(drm_kb);
+        // Emergency OOM freeze path: use fast /proc/PID/status VmRSS (3-4 ms)
+        // rather than smaps_rollup (~350 ms), stripping RssShmem overlap capped
+        // at drm_kb so UMA GPU memory is not double-counted.
+        let mut rss_sum: u64 = 0;
+        let mut shmem_sum: u64 = 0;
+        for &p in &family {
+            let (r, _, sh) = status_kb(p);
+            rss_sum = rss_sum.saturating_add(r);
+            shmem_sum = shmem_sum.saturating_add(sh);
+        }
+        let kb = rss_sum.saturating_sub(shmem_sum.min(drm_kb)).saturating_add(drm_kb);
         if kb < MIN_FREEZE_MB * 1024 || family.iter().any(|p| pid_stopped(*p)) {
             return;
         }

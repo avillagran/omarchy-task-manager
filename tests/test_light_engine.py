@@ -1321,19 +1321,21 @@ class LightEngine(unittest.TestCase):
         want = tm.io_max_want
         # Only a sustained writer is ever capped.
         self.assertFalse(want("none", 50.0, "critical", False))
-        # `none` and `mq-deadline` ignore IOPRIO_CLASS_IDLE: cap once contended.
+        # `none`, `kyber`, and `mq-deadline` do not isolate buffered idle
+        # writeback: cap once contended.
         self.assertTrue(want("none", 5.0, "calm", True))
         self.assertFalse(want("none", 4.9, "calm", True))
+        self.assertTrue(want("kyber", 5.0, "calm", True))
+        self.assertFalse(want("kyber", 4.9, "calm", True))
         self.assertTrue(want("mq-deadline", 5.0, "calm", True))
         self.assertFalse(want("mq-deadline", 4.9, "calm", True))
         # ...and memory pressure with io psi >= 2.
         self.assertTrue(want("none", 2.0, "elevated", True))
+        self.assertTrue(want("kyber", 2.0, "elevated", True))
         self.assertTrue(want("mq-deadline", 2.0, "elevated", True))
         self.assertTrue(want("none", 3.0, "critical", True))
         self.assertFalse(want("none", 1.9, "critical", True))
-        # kyber / bfq honour IOPRIO_CLASS_IDLE until the storm is severe (>= 15).
-        self.assertFalse(want("kyber", 14.9, "critical", True))
-        self.assertTrue(want("kyber", 15.0, "calm", True))
+        # Only bfq enforces idle writeback throttling until severe (>= 15).
         self.assertFalse(want("bfq", 14.9, "critical", True))
         self.assertTrue(want("bfq", 15.0, "calm", True))
         self.assertTrue(want("", 17.0, "calm", True))
@@ -1343,11 +1345,12 @@ class LightEngine(unittest.TestCase):
 
         cap = tm.io_max_should_cap
         self.assertEqual(cap("batch", "calm", False, False, 6.2, True, "none"), "none io psi 6%")
+        self.assertEqual(cap("batch", "calm", False, False, 9.0, True, "kyber"), "kyber io psi 9%")
         self.assertEqual(cap("batch", "calm", False, False, 9.0, True, "mq-deadline"), "mq-deadline io psi 9%")
         self.assertEqual(cap("helper", "elevated", False, False, 2.5, True, "none"), "none io psi 2%")
         self.assertEqual(cap("interactive", "calm", False, False, 17.0, True, "bfq"), "bfq io psi 17%")
         self.assertIsNone(cap("batch", "calm", False, False, 6.2, False, "none"))
-        self.assertIsNone(cap("batch", "calm", False, False, 9.0, True, "kyber"))
+        self.assertIsNone(cap("batch", "calm", False, False, 9.0, True, "bfq"))
         # Never the focused app, the compositor / shell, or protected / foreground leaves.
         self.assertIsNone(cap("batch", "critical", True, False, 50.0, True, "none"))
         self.assertIsNone(cap("batch", "critical", False, True, 50.0, True, "none"))

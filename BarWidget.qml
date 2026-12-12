@@ -1457,7 +1457,26 @@ BarWidget {
     try {
       var data = JSON.parse(text)
       root.engineKind = data.engine === "python" ? "python" : "rust"
-      root.allApps = data.apps || []
+      var nextApps = data.apps || []
+      // A brief scan (card closed) uses cheap VmRSS and skips drm/smaps_rollup
+      // and background/system rows: preserve the last full memory/proc figures
+      // for matching pids so opening the card never flashes VmRSS-then-PSS.
+      if (root.scanBrief && root.allApps && root.allApps.length > 0) {
+        var prevByPid = {}
+        for (var pi = 0; pi < root.allApps.length; pi++) {
+          prevByPid[root.allApps[pi].pid] = root.allApps[pi]
+        }
+        for (var ni = 0; ni < nextApps.length; ni++) {
+          var prev = prevByPid[nextApps[ni].pid]
+          if (prev) {
+            nextApps[ni].rss_mb = prev.rss_mb
+            nextApps[ni].gpu_mb = prev.gpu_mb
+            nextApps[ni].swap_mb = prev.swap_mb
+            nextApps[ni].procs = prev.procs
+          }
+        }
+      }
+      root.allApps = nextApps
       // A brief scan (card closed) carries no background/system rows: keep
       // the last full lists so the card never opens on empty sections.
       if (!root.scanBrief) {
@@ -1547,7 +1566,9 @@ BarWidget {
         root.psiSome10 = data.mem.psi_some10 || 0.0
         root.swapUsedMb = data.mem.swap_used_mb || 0
         root.swapDiskUsedMb = data.mem.swap_disk_used_mb || 0
-        root.umaGpuMb = data.mem.uma_gpu_mb || 0
+        if (!root.scanBrief) {
+          root.umaGpuMb = data.mem.uma_gpu_mb || 0
+        }
         root.compStats = (data.mem.comp && typeof data.mem.comp === "object") ? data.mem.comp : null
       }
       if (data.zswap) {
@@ -2864,8 +2885,10 @@ BarWidget {
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               font.bold: true
+              elide: Text.ElideRight
+              Layout.fillWidth: true
             }
-            Item { Layout.fillWidth: true; height: 1 }
+            Item { visible: root.swapDiskUsedMb < 64; Layout.fillWidth: true; height: 1 }
             Pill {
               visible: root.frozenCount > 0
               label: root.frozenCount + " " + root.tr("paused")

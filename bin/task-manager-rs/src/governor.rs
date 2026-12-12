@@ -2566,13 +2566,15 @@ pub fn io_max_release_line(dev: &str) -> String {
 }
 
 /// Whether a background disk writer (already an I/O QoS target) gets the
-/// `io.max` write cap this tick. Only `kyber` and `bfq` honour
-/// `IOPRIO_CLASS_IDLE`; `none` and `mq-deadline` (including Apple Silicon
-/// ANS NVMe) ignore idle write priority, so there a sustained writer is capped
-/// once the disk is contended (I/O pressure >= 5%, or memory pressure with
-/// some I/O pressure); on `kyber`/`bfq` only under severe I/O pressure
-/// (>= 15%). Both triggers need I/O pressure >= IO_PSI_QOS, the level under
-/// which `io_max_calm_tick` lifts the caps, so the two never fight.
+/// `io.max` write cap this tick. `none` and `kyber` do not implement
+/// `IOPRIO_CLASS_IDLE` at all, and `mq-deadline` (Apple Silicon ANS NVMe) does
+/// not isolate buffered writeback from `kworker` flush threads; only `bfq`
+/// enforces idle-class write throttling reliably. So on `none`/`kyber`/
+/// `mq-deadline` a sustained writer is capped once the disk is contended
+/// (I/O pressure >= 5%, or memory pressure with I/O pressure >= 2%); on `bfq`
+/// only under severe I/O pressure (>= 15%). Both triggers need I/O pressure >=
+/// IO_PSI_QOS, the level under which `io_max_calm_tick` lifts the caps, so the
+/// two never fight.
 pub fn io_max_want(sched: &str, io_psi: f64, level: Level, writes_hot: bool) -> bool {
     if !writes_hot {
         return false;
@@ -2580,7 +2582,7 @@ pub fn io_max_want(sched: &str, io_psi: f64, level: Level, writes_hot: bool) -> 
     if io_psi >= IO_PSI_IO_MAX_SEVERE {
         return true;
     }
-    matches!(sched, "none" | "mq-deadline")
+    matches!(sched, "none" | "kyber" | "mq-deadline")
         && (io_psi >= IO_PSI_IO_MAX || (level != Level::Calm && io_psi >= IO_PSI_QOS))
 }
 
@@ -2919,6 +2921,8 @@ pub trait LabBackend {
     fn hypr_sig(&mut self) -> Option<String>;
     fn power_get(&mut self) -> Option<String>;
     fn power_set(&mut self, profile: &str) -> bool;
+    /// Persist/clear the pre-boost power profile across reboots (disk state).
+    fn power_persist_orig(&mut self, _orig: Option<&str>) {}
     fn on_ac(&mut self) -> bool;
     /// `name` is listed in `rel`'s `file` (`cgroup.controllers` or
     /// `cgroup.subtree_control`); `rel` may be `user@<uid>.service` itself.
@@ -2999,6 +3003,12 @@ impl LabBackend for LiveLab {
         matches!(profile, "balanced" | "performance" | "power-saver")
             && crate::run_capture(POWERPROFILESCTL, &["set", profile], 5000, 256).is_some()
     }
+    fn power_persist_orig(&mut self, orig: Option<&str>) {
+        match orig {
+            Some(p) => write_persistent_power_orig(p),
+            None => clear_persistent_power_orig(),
+        }
+    }
     fn on_ac(&mut self) -> bool {
         on_ac_from(&power_supplies())
     }
@@ -3024,6 +3034,30 @@ impl LabBackend for LiveLab {
     }
 }
 
+const POWER_ORIG_FILE: &str = "focus-boost-orig";
+
+fn read_persistent_power_orig() -> Option<String> {
+    let dir = crate::safefs::state().ok()?;
+    let s = dir.read_string(POWER_ORIG_FILE)?;
+    let t = s.trim();
+    matches!(t, "balanced" | "power-saver").then(|| t.to_string())
+}
+
+fn write_persistent_power_orig(orig: &str) {
+    if !matches!(orig, "balanced" | "power-saver") {
+        return;
+    }
+    if let Ok(dir) = crate::safefs::state() {
+        let _ = dir.write_atomic(POWER_ORIG_FILE, orig.as_bytes());
+    }
+}
+
+fn clear_persistent_power_orig() {
+    if let Ok(dir) = crate::safefs::state() {
+        let _ = dir.remove(POWER_ORIG_FILE);
+    }
+}
+
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
 const EBUSY: i32 = 16;
@@ -3041,11 +3075,11 @@ fn io_ctrl_path_ok(rel: &str) -> bool {
 /// Empty for anything not under `app.slice`.
 pub fn io_ctrl_chain(root: &str, scope: &str) -> Vec<String> {
     let app = format!("{root}/app.slice");
-    let rest = &scope[root.len().min(scope.len())..];
-    if !scope.starts_with(&format!("{app}/"))
-        || rest.split('/').skip(1).any(|c| c.is_empty() || c == "." || c == "..")
-        || scope.contains('\0')
-    {
+    if !scope.starts_with(&format!("{app}/")) || scope.contains('\0') {
+        return Vec::new();
+    }
+    let rest = &scope[root.len()..];
+    if rest.split('/').skip(1).any(|c| c.is_empty() || c == "." || c == "..") {
         return Vec::new();
     }
     let parent = parent_of(scope);
@@ -3115,6 +3149,9 @@ pub struct PerfLab {
     io_max_failed: BTreeSet<String>,
     /// Consecutive ticks under IO_PSI_QOS while some io.max cap is held.
     io_calm_ticks: u32,
+    /// Consecutive ticks any io.max cap has been held (periodic probe prevents
+    /// a solitary throttled writer's own dirty-page iowait from self-sustaining).
+    io_hold_ticks: u32,
     fg_calm_since: Option<Instant>,
     fb_idle_since: Option<Instant>,
     power_checked: Option<Instant>,
@@ -3154,7 +3191,13 @@ impl PerfLab {
         }
         if let Some(m) = v.get("saved_hypr_opts").and_then(Value::as_object) {
             for (k, e) in m {
-                if let Some(o) = e.as_i64().filter(|o| hypr_orig_ok(k, *o)) {
+                let raw = e.as_i64().or_else(|| {
+                    e.get("orig").and_then(|o| {
+                        o.as_i64()
+                            .or_else(|| o.as_str().and_then(|s| s.parse::<i64>().ok()))
+                    })
+                });
+                if let Some(o) = raw.filter(|o| hypr_orig_ok(k, *o)) {
                     lab.saved_hypr_opts.insert(k.clone(), o);
                 }
             }
@@ -3174,9 +3217,16 @@ impl PerfLab {
             .map(str::to_string);
         lab.saved_power_profile = v
             .get("saved_power_profile")
-            .and_then(Value::as_str)
+            .and_then(|p| p.as_str().or_else(|| p.get("orig").and_then(Value::as_str)))
             .filter(|p| matches!(*p, "balanced" | "power-saver"))
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| {
+                if v.get("saved_power_profile").is_none_or(Value::is_null) {
+                    read_persistent_power_orig()
+                } else {
+                    None
+                }
+            });
         lab.frame_guard_active = false;
         lab.focus_boost_active = lab.saved_power_profile.is_some();
         lab
@@ -3639,8 +3689,9 @@ impl PerfLab {
         true
     }
 
-    /// Still our cap? A value changed since is someone else's: forgotten,
-    /// and not taken again for this scope.
+    /// Still our cap? A value changed since is someone else's (or systemd
+    /// reset the io controller): drop ownership without permanently
+    /// blacklisting the scope.
     fn io_max_verify<B: LabBackend>(&mut self, b: &mut B, rel: &str) -> bool {
         let Some(dev) = self.saved_io_max.get(rel).cloned() else {
             return false;
@@ -3649,7 +3700,6 @@ impl PerfLab {
             Some(t) if io_max_wbps(&t, &dev).as_deref() == Some(IO_MAX_WBPS.to_string().as_str()) => true,
             Some(_) => {
                 self.saved_io_max.remove(rel);
-                self.io_max_failed.insert(rel.to_string());
                 let _ = b.persist(self);
                 false
             }
@@ -3680,21 +3730,28 @@ impl PerfLab {
     }
 
     /// Lift every cap once I/O pressure stays under IO_PSI_QOS for
-    /// IO_MAX_CALM_TICKS ticks. Returns how many were lifted.
+    /// IO_MAX_CALM_TICKS ticks, or after a periodic probe window (15 ticks ~30s)
+    /// while pressure is below IO_PSI_IO_MAX_SEVERE so a solitary capped
+    /// writer's own dirty-page iowait cannot trap the cap permanently.
     pub fn io_max_calm_tick<B: LabBackend>(&mut self, b: &mut B, io_psi: f64) -> usize {
         if self.saved_io_max.is_empty() {
             self.io_calm_ticks = 0;
+            self.io_hold_ticks = 0;
             return 0;
         }
-        if io_psi >= IO_PSI_QOS {
+        self.io_hold_ticks = self.io_hold_ticks.saturating_add(1);
+        let probe_due = self.io_hold_ticks >= 15 && io_psi < IO_PSI_IO_MAX_SEVERE;
+        if io_psi < IO_PSI_QOS {
+            self.io_calm_ticks = self.io_calm_ticks.saturating_add(1);
+        } else {
             self.io_calm_ticks = 0;
+        }
+        if self.io_calm_ticks < IO_MAX_CALM_TICKS && !probe_due {
             return 0;
         }
-        self.io_calm_ticks = self.io_calm_ticks.saturating_add(1);
-        if self.io_calm_ticks < IO_MAX_CALM_TICKS {
-            return 0;
-        }
+        let was_probe = probe_due && self.io_calm_ticks < IO_MAX_CALM_TICKS;
         self.io_calm_ticks = 0;
+        self.io_hold_ticks = 0;
         let rels: Vec<String> = self.saved_io_max.keys().cloned().collect();
         let mut n = 0;
         for r in &rels {
@@ -3707,7 +3764,11 @@ impl PerfLab {
             .retain(|k| prio.contains_key(k) || keys.contains_key(k) || capped.contains_key(k));
         let _ = b.persist(self);
         if n > 0 {
-            eprintln!("governor: io pressure calm, lifted {n} io.max cap(s)");
+            if was_probe {
+                eprintln!("governor: io.max probe window, lifted {n} cap(s) to re-check contention");
+            } else {
+                eprintln!("governor: io pressure calm, lifted {n} io.max cap(s)");
+            }
         }
         n
     }
@@ -3884,10 +3945,14 @@ impl PerfLab {
             Some(cur) if cur == "performance" => {
                 if b.power_set(&orig) {
                     self.saved_power_profile = None;
+                    b.power_persist_orig(None);
                     restored = true;
                 }
             }
-            Some(_) => self.saved_power_profile = None,
+            Some(_) => {
+                self.saved_power_profile = None;
+                b.power_persist_orig(None);
+            }
             None => {} // daemon unreachable: kept for a retry
         }
         self.fb_idle_since = None;
@@ -3926,12 +3991,16 @@ impl PerfLab {
                     self.saved_power_profile = Some("balanced".to_string());
                     if !b.persist(self) {
                         self.saved_power_profile = None;
-                    } else if b.power_set("performance") {
-                        eprintln!("governor: focus boost: power profile balanced -> performance");
-                        push_event(events, "focus_boost", app, 0, "ac + cpu busy");
                     } else {
-                        self.saved_power_profile = None;
-                        let _ = b.persist(self);
+                        b.power_persist_orig(Some("balanced"));
+                        if b.power_set("performance") {
+                            eprintln!("governor: focus boost: power profile balanced -> performance");
+                            push_event(events, "focus_boost", app, 0, "ac + cpu busy");
+                        } else {
+                            self.saved_power_profile = None;
+                            b.power_persist_orig(None);
+                            let _ = b.persist(self);
+                        }
                     }
                 }
             }
@@ -7138,6 +7207,57 @@ mod lab_tests {
         let b = PerfLab::load(&bad);
         assert!(b.is_empty(), "{b:?}");
         assert!(b.hypr_sig.is_none() && !b.focus_boost_active);
+        // Cross-engine compatibility: Python's {orig, wrote} object shapes.
+        let py_fmt = crate::json::from_str(
+            r#"{"saved_hypr_opts": {"decoration:blur:enabled": {"orig": "1", "wrote": "0"},
+                                    "render:direct_scanout": {"orig": "0", "wrote": "1"}},
+                "saved_hypr_sig": "abc_1234",
+                "saved_power_profile": {"orig": "balanced", "wrote": "performance"}}"#,
+        )
+        .unwrap();
+        let py = PerfLab::load(&py_fmt);
+        assert_eq!(py.saved_hypr_opts.get(HYPR_BLUR), Some(&1));
+        assert_eq!(py.saved_hypr_opts.get(HYPR_DIRECT_SCANOUT), Some(&0));
+        assert_eq!(py.hypr_sig.as_deref(), Some("abc_1234"));
+        assert_eq!(py.saved_power_profile.as_deref(), Some("balanced"));
+        assert!(py.focus_boost_active);
+    }
+
+    #[test]
+    fn focus_boost_persistent_marker_survives_reboot() {
+        clear_persistent_power_orig();
+        write_persistent_power_orig("balanced");
+        let rec = PerfLab::load(&json!({}));
+        assert_eq!(rec.saved_power_profile.as_deref(), Some("balanced"));
+        assert!(rec.focus_boost_active);
+        clear_persistent_power_orig();
+        let after = PerfLab::load(&json!({}));
+        assert!(after.saved_power_profile.is_none());
+        assert!(!after.focus_boost_active);
+    }
+
+    #[test]
+    fn io_max_periodic_probe_breaks_self_sustaining_cap() {
+        let mut f = Fake::new();
+        let r = rel("app-writer-99.scope");
+        f.io_max.insert(r.clone(), String::new());
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let mut t = target(&[]);
+        t.io_max = Some("259:0".into());
+        t.io_max_reason = "kyber io psi 6%".into();
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), t)]), &mut ev);
+        assert_eq!(lab.io_max_count(), 1);
+        // Under severe pressure (15%), the cap holds even past 15 ticks.
+        for _ in 0..16 {
+            assert_eq!(lab.io_max_calm_tick(&mut f, 15.0), 0);
+        }
+        assert_eq!(lab.io_max_count(), 1);
+        // Once below severe (6%), the next tick triggers the probe release.
+        assert_eq!(lab.io_max_calm_tick(&mut f, 6.0), 1);
+        assert_eq!(lab.io_max_count(), 0);
+        assert_eq!(f.io_max[&r], "");
+        assert_eq!(f.writes.last().map(String::as_str), Some(format!("io.max {r}=259:0 wbps=max").as_str()));
     }
 
     #[test]
@@ -7586,18 +7706,20 @@ mod lab_tests {
         assert_eq!(IO_MAX_WBPS, 33_554_432);
         assert_eq!(io_max_cap_line(DEV), "259:0 wbps=33554432");
         assert_eq!(io_max_release_line(DEV), "259:0 wbps=max");
-        // `none` and `mq-deadline` ignore IOPRIO_CLASS_IDLE: cap once contended.
+        // `none`, `kyber`, and `mq-deadline` do not reliably isolate idle
+        // background writeback: cap once contended. Only `bfq` waits for 15%.
         assert!(!io_max_want("none", 50.0, Level::Critical, false), "not writing: nothing to cap");
         assert!(io_max_want("none", 5.0, Level::Calm, true));
         assert!(!io_max_want("none", 4.9, Level::Calm, true));
         assert!(io_max_want("none", 2.0, Level::Elevated, true));
         assert!(!io_max_want("none", 1.9, Level::Critical, true), "under IO_PSI_QOS the calm tick lifts caps");
+        assert!(io_max_want("kyber", 5.0, Level::Calm, true));
+        assert!(!io_max_want("kyber", 4.9, Level::Calm, true));
+        assert!(io_max_want("kyber", 2.0, Level::Elevated, true));
         assert!(io_max_want("mq-deadline", 5.0, Level::Calm, true));
         assert!(!io_max_want("mq-deadline", 4.9, Level::Calm, true));
         assert!(io_max_want("mq-deadline", 2.0, Level::Elevated, true));
-        // kyber / bfq honour ioprio: only severe pressure caps.
-        assert!(!io_max_want("kyber", 14.9, Level::Critical, true));
-        assert!(io_max_want("kyber", 15.0, Level::Calm, true));
+        // bfq honours idle write priority: only severe pressure caps.
         assert!(!io_max_want("bfq", 14.9, Level::Critical, true));
         assert!(io_max_want("bfq", 15.0, Level::Calm, true));
         assert!(io_max_want("", 15.0, Level::Calm, true));
