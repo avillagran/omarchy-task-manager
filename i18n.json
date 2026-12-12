@@ -212,7 +212,17 @@
     "govEvIoMax": "I/O cap %1 MB/s",
     "govEvIoMaxBare": "I/O cap",
     "govFrameGuardActive": "Frame-Guard",
-    "govFocusBoostActive": "Focus Boost"
+    "govFocusBoostActive": "Focus Boost",
+    "updateBanner": "Task Manager v%1 is available (installed v%2)",
+    "updateBtn": "Update",
+    "updateManualHint": "Run: omarchy plugin update io.github.avillagran.omarchy-task-manager",
+    "updateNotifyTitle": "Task Manager v%1 available",
+    "updateNotifyBody": "Installed v%2 — open Task Manager or run omarchy plugin update to upgrade.",
+    "prefsCheckUpdates": "Check for updates (every 4h)",
+    "prefsCheckNow": "Check now",
+    "prefsChecking": "Checking...",
+    "prefsUpToDate": "Up to date (v%1)",
+    "prefsUpdateReady": "v%1 available"
   },
   "es": {
     "title": "Administrador de tareas",
@@ -427,7 +437,17 @@
     "govEvIoMax": "Límite I/O %1 MB/s",
     "govEvIoMaxBare": "Límite I/O",
     "govFrameGuardActive": "Frame-Guard",
-    "govFocusBoostActive": "Focus Boost"
+    "govFocusBoostActive": "Focus Boost",
+    "updateBanner": "Task Manager v%1 disponible (instalado v%2)",
+    "updateBtn": "Actualizar",
+    "updateManualHint": "Ejecuta: omarchy plugin update io.github.avillagran.omarchy-task-manager",
+    "updateNotifyTitle": "Task Manager v%1 disponible",
+    "updateNotifyBody": "Instalado v%2 — abre Task Manager o ejecuta omarchy plugin update para actualizar.",
+    "prefsCheckUpdates": "Buscar actualizaciones (cada 4h)",
+    "prefsCheckNow": "Comprobar",
+    "prefsChecking": "Buscando...",
+    "prefsUpToDate": "Al día (v%1)",
+    "prefsUpdateReady": "v%1 disponible"
   },
   "pt": {
     "title": "Gerenciador de tarefas",
@@ -642,7 +662,17 @@
     "govEvIoMax": "Limite de E/S %1 MB/s",
     "govEvIoMaxBare": "Limite de E/S",
     "govFrameGuardActive": "Frame-Guard",
-    "govFocusBoostActive": "Focus Boost"
+    "govFocusBoostActive": "Focus Boost",
+    "updateBanner": "Task Manager v%1 disponível (instalado v%2)",
+    "updateBtn": "Atualizar",
+    "updateManualHint": "Execute: omarchy plugin update io.github.avillagran.omarchy-task-manager",
+    "updateNotifyTitle": "Task Manager v%1 disponível",
+    "updateNotifyBody": "Instalado v%2 — abra o Task Manager ou execute omarchy plugin update para atualizar.",
+    "prefsCheckUpdates": "Verificar atualizações (a cada 4h)",
+    "prefsCheckNow": "Verificar",
+    "prefsChecking": "Verificando...",
+    "prefsUpToDate": "Atualizado (v%1)",
+    "prefsUpdateReady": "v%1 disponível"
   },
   "fr": {
     "title": "Gestionnaire des tâches",
@@ -857,7 +887,17 @@
     "govEvIoMax": "Plafond E/S %1 Mo/s",
     "govEvIoMaxBare": "Plafond E/S",
     "govFrameGuardActive": "Frame-Guard",
-    "govFocusBoostActive": "Focus Boost"
+    "govFocusBoostActive": "Focus Boost",
+    "updateBanner": "Task Manager v%1 disponible (installé v%2)",
+    "updateBtn": "Mettre à jour",
+    "updateManualHint": "Lancez : omarchy plugin update io.github.avillagran.omarchy-task-manager",
+    "updateNotifyTitle": "Task Manager v%1 disponible",
+    "updateNotifyBody": "Installé v%2 — ouvrez Task Manager ou lancez omarchy plugin update pour mettre à jour.",
+    "prefsCheckUpdates": "Vérifier les mises à jour (toutes les 4h)",
+    "prefsCheckNow": "Vérifier",
+    "prefsChecking": "Vérification...",
+    "prefsUpToDate": "À jour (v%1)",
+    "prefsUpdateReady": "v%1 disponible"
   },
   "de": {
     "title": "Task-Manager",
@@ -1072,6 +1112,16 @@
     "govEvIoMax": "I/O-Limit %1 MB/s",
     "govEvIoMaxBare": "I/O-Limit",
     "govFrameGuardActive": "Frame-Guard",
-    "govFocusBoostActive": "Focus Boost"
+    "govFocusBoostActive": "Focus Boost",
+    "updateBanner": "Task Manager v%1 verfügbar (installiert v%2)",
+    "updateBtn": "Aktualisieren",
+    "updateManualHint": "Befehl: omarchy plugin update io.github.avillagran.omarchy-task-manager",
+    "updateNotifyTitle": "Task Manager v%1 verfügbar",
+    "updateNotifyBody": "Installiert v%2 — öffne Task Manager oder starte omarchy plugin update.",
+    "prefsCheckUpdates": "Nach Updates suchen (alle 4h)",
+    "prefsCheckNow": "Prüfen",
+    "prefsChecking": "Prüfe...",
+    "prefsUpToDate": "Aktuell (v%1)",
+    "prefsUpdateReady": "v%1 verfügbar"
   }
 }

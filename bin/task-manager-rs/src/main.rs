@@ -3553,6 +3553,7 @@ const PREF_KEYS: &[(&str, &str)] = &[
     ("anrMode", "anr_mode"),
     ("monitorSurface", "surface"),
     ("monitorLabels", "bool"),
+    ("checkUpdates", "bool"),
     ("memRules", "rules_map"),
 ];
 

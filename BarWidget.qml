@@ -392,6 +392,7 @@ BarWidget {
   readonly property string rustPath: root.binDir + "/task-manager-launch.sh"
   readonly property string lightPath: root.binDir + "/task-manager-light.sh"
   readonly property string buildPath: root.binDir + "/task-manager-build.sh"
+  readonly property string updateCheckPath: root.binDir + "/task-manager-update-check.py"
 
   // --- engines --------------------------------------------------------------
   // Light: bin/task-manager.py on the stock Python, nothing to build; it runs
@@ -548,6 +549,79 @@ BarWidget {
     setPref("monitorSurface", order[(order.indexOf(root.monitorSurface) + 1) % order.length])
   }
   readonly property bool monitorLabels: root.pref("monitorLabels", true) === true
+  readonly property bool checkUpdates: root.pref("checkUpdates", true) !== false
+
+  // --- 4-hour release update checker (opt-out in Settings) -----------------
+  // Queries raw.githubusercontent.com manifest.json with ETag/304 every 4h,
+  // caches under ~/.cache/omarchy-task-manager/update-check.json, notifies
+  // once per new version, and delegates upgrades to `omarchy plugin update`.
+  property bool updateAvailable: false
+  property string updateCurrent: ""
+  property string updateLatest: ""
+  property bool canOmarchyUpdate: false
+  property bool updateChecking: false
+  property bool updateCheckedOnce: false
+  property bool updateCheckForce: false
+  function safeSemver(s) {
+    return (typeof s === "string" && /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(s)) ? s : ""
+  }
+  function runUpdateCheck(force) {
+    if (updateCheckProc.running) return
+    if (!force && !root.checkUpdates) return
+    root.updateCheckForce = !!force
+    root.updateChecking = true
+    var argv = ["/usr/bin/python3", "-I", "-S", root.updateCheckPath]
+    if (force) argv.push("--force")
+    if (root.checkUpdates && root.i18n && root.i18n["en"]) {
+      argv.push("--notify-title", root.tr("updateNotifyTitle"))
+      argv.push("--notify-body", root.tr("updateNotifyBody"))
+    }
+    updateCheckProc.command = root.capped(8192, 10, argv)
+    updateCheckProc.running = true
+  }
+  function runPluginUpdate() {
+    if (!root.canOmarchyUpdate) return
+    root.closePopup()
+    Quickshell.execDetached([
+      "omarchy-launch-floating-terminal-with-presentation",
+      "omarchy plugin update io.github.avillagran.omarchy-task-manager"
+    ])
+  }
+  Process {
+    id: updateCheckProc
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var u = JSON.parse(root.clip(text, 8192) || "{}")
+          var cur = root.safeSemver(u.current)
+          var lat = root.safeSemver(u.latest)
+          if (cur !== "") root.updateCurrent = cur
+          if (lat !== "") root.updateLatest = lat
+          root.canOmarchyUpdate = u.can_update === true
+          root.updateAvailable = u.update_available === true && cur !== "" && lat !== ""
+          root.updateCheckedOnce = true
+        } catch (e) {}
+      }
+    }
+    onExited: root.updateChecking = false
+  }
+  // Wait 30 s after shell start so startup pays zero network cost; then poll every 4h.
+  Timer {
+    id: updateInitTimer
+    interval: 30000
+    repeat: false
+    running: root.checkUpdates
+    onTriggered: root.runUpdateCheck(false)
+  }
+  Timer {
+    id: updatePollTimer
+    interval: 14400000
+    repeat: true
+    running: root.checkUpdates
+    onTriggered: root.runUpdateCheck(false)
+  }
 
   // Card geometry, persisted across sessions.
   property int cardW: parseInt(root.prefs["cardW"] || "560") || 560
@@ -2838,6 +2912,90 @@ BarWidget {
           }
         }
 
+        // Persistent update banner: visible across all tabs whenever a newer
+        // semver release is available on main (no dismiss button until updated).
+        Rectangle {
+          id: updateBanner
+          visible: root.updateAvailable && root.checkUpdates && !root.prefsOpen
+          Layout.fillWidth: true
+          implicitHeight: updateRow.implicitHeight + Style.space(14)
+          color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
+          border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.6)
+          border.width: 1
+          radius: Style.cornerRadius - 2
+
+          RowLayout {
+            id: updateRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(10)
+            spacing: Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              text: "\uF019"
+              color: Color.accent
+              font.family: root.iconFont
+              font.pixelSize: Style.font.subtitle
+            }
+
+            Column {
+              Layout.fillWidth: true
+              spacing: 2
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: root.trFmt("updateBanner", root.updateLatest, root.updateCurrent)
+                color: Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                wrapMode: Text.WordWrap
+              }
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: !root.canOmarchyUpdate
+                text: root.tr("updateManualHint")
+                color: root.dimText(0.75)
+                font.family: root.iconFont
+                font.pixelSize: Style.font.caption - 1
+                wrapMode: Text.WordWrap
+              }
+            }
+
+            Rectangle {
+              id: updateActionBtn
+              visible: root.canOmarchyUpdate
+              implicitWidth: updateActionLbl.implicitWidth + Style.space(16)
+              implicitHeight: 26
+              radius: 6
+              color: updateActionMa.containsMouse
+                     ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.92)
+                     : Color.accent
+              Text {
+                id: updateActionLbl
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: root.tr("updateBtn")
+                color: Color.popups.background
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              MouseArea {
+                id: updateActionMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.runPluginUpdate()
+              }
+            }
+          }
+        }
+
         // Unified Memory + Live Governor HUD: fixed height (no layout jumps
         // under the cursor on 2s polls), stacked apps | cache | free bar,
         // and one scannable status line with full telemetry on hover.
@@ -3724,6 +3882,61 @@ BarWidget {
               iconText: root.pref("autoOpenOnPressure", false) === true ? root.tr("prefsOn") : root.tr("prefsOff")
               bordered: true
               onClicked: root.setPref("autoOpenOnPressure", root.pref("autoOpenOnPressure", false) !== true)
+            }
+          }
+
+          // Release update check every 4 hours (on by default; delegates to `omarchy plugin update`).
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+            Column {
+              Layout.fillWidth: true
+              spacing: 2
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: root.tr("prefsCheckUpdates")
+                color: Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: root.updateChecking || root.updateCheckedOnce
+                text: root.updateChecking
+                      ? root.tr("prefsChecking")
+                      : (root.updateAvailable
+                         ? root.trFmt("prefsUpdateReady", root.updateLatest)
+                         : (root.updateCurrent !== "" ? root.trFmt("prefsUpToDate", root.updateCurrent) : ""))
+                color: root.updateAvailable ? Color.accent : root.dimText(0.6)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption - 1
+                elide: Text.ElideRight
+              }
+            }
+            Button {
+              visible: root.updateAvailable && root.canOmarchyUpdate
+              iconText: root.tr("updateBtn")
+              bordered: true
+              onClicked: root.runPluginUpdate()
+            }
+            Button {
+              visible: !root.updateAvailable || !root.canOmarchyUpdate
+              iconText: root.tr("prefsCheckNow")
+              bordered: true
+              enabled: !root.updateChecking
+              onClicked: root.runUpdateCheck(true)
+            }
+            Button {
+              iconText: root.checkUpdates ? root.tr("prefsOn") : root.tr("prefsOff")
+              bordered: true
+              onClicked: {
+                var next = !root.checkUpdates
+                root.setPref("checkUpdates", next)
+                if (next) root.runUpdateCheck(false)
+              }
             }
           }
 

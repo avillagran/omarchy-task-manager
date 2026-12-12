@@ -83,6 +83,7 @@ PREF_KEYS = {
     "govFrameGuard": "bool", "govFocusBoost": "bool",
     "smoothGraphs": "bool", "anrMode": "anr_mode",
     "monitorSurface": "surface", "monitorLabels": "bool",
+    "checkUpdates": "bool",
     "memRules": "rules_map",
 }
 
