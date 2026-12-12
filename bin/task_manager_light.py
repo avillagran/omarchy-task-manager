@@ -4050,6 +4050,7 @@ IOPRIO_CLASS_IDLE = 3 << 13
 IO_HAMMER_MB_S = 4.0
 IO_PSI_THRESHOLD = 2.0
 IOPRIO_MAX_PIDS_PER_SCOPE = 32
+IOPRIO_MAX_SAVED = 1024
 VALID_IO_PRIO_CLASSES = ("no-change", "promote-to-rt", "restrict-to-be", "idle", "none-to-rt")
 FRAME_GUARD_SCANOUT_OPT = "render:direct_scanout"
 FRAME_GUARD_LOAD_OPTS = ("decoration:blur:enabled", "decoration:shadow:enabled")
@@ -4057,15 +4058,18 @@ FRAME_GUARD_ALLOWED_OPTS = (FRAME_GUARD_SCANOUT_OPT,) + FRAME_GUARD_LOAD_OPTS
 FRAME_GUARD_IO_PSI_THRESHOLD = 5.0
 FRAME_GUARD_CALM_RESTORE_S = 10.0
 FOCUS_BOOST_CALM_RESTORE_S = 15.0
+POWER_RECHECK_S = 30.0
 # v0.7 Performance Lab: adaptive cgroup v2 `io.max` write caps on the root
-# disk (Apple Silicon ANS NVMe runs the `none` scheduler, so idle I/O priority
-# alone cannot hold back a writeback storm there).
+# disk (`none`, `kyber`, and `mq-deadline` do not isolate buffered writeback
+# via idle I/O priority; only `bfq` does).
 IO_MAX_WBPS = 32 * MIB
 IO_MAX_WBPS_MB = IO_MAX_WBPS // MIB
-IO_MAX_TRIGGER_PSI = 5.0        # io psi some avg10 that marks a disk storm
-IO_MAX_SEVERE_PSI = 15.0        # caps even with a real scheduler (kyber/bfq/mq-deadline)
+IO_MAX_TRIGGER_PSI = 5.0        # victim io psi some avg10 that marks contention
+IO_MAX_SEVERE_PSI = 15.0        # caps even on bfq
 IO_MAX_RELEASE_PSI = 2.0        # below this for IO_MAX_CALM_TICKS ticks: lift every cap
 IO_MAX_CALM_TICKS = 2
+IO_MAX_PROBE_TICKS = 15         # ticks held below severe before a probe lift
+IO_MAX_PROBE_COOLDOWN_TICKS = 6 # cooldown ticks (~12s > avg10 10s window) after probe lift
 IO_WRITE_HOT_TICKS = 2          # ticks writing >= IO_HAMMER_MB_S before a scope can be capped
 ROOT_BLOCK_MAX_DEPTH = 4        # dm-crypt / LVM slave levels walked down to the disk
 # v0.7 Frame-Guard: sustained GPU / CPU saturation triggers.
@@ -5383,30 +5387,37 @@ def _release_hypr_opts(saved):
 
 
 def is_ac_power_from(entries):
-    """Pure battery-safety guard: True ONLY when a non-Battery power supply
-    reports `online == "1"`."""
-    for kind, online in entries:
-        if kind == "Battery":
-            continue
-        if online == "1":
+    """On AC power: a system (non-`Device`) Mains/USB supply is online, or the
+    machine has no system Battery at all (a desktop). Accepts `(kind, online)`
+    or `(kind, scope, online)` tuples for parity with Rust `on_ac_from`."""
+    norm = []
+    for e in entries:
+        if len(e) == 3:
+            norm.append(e)
+        else:
+            norm.append((e[0], None, e[1]))
+    system = [e for e in norm if e[1] != "Device"]
+    for kind, _, online in system:
+        if kind and (kind == "Mains" or kind.startswith("USB")) and online == "1":
             return True
-    return False
+    return not any(kind == "Battery" for kind, _, _ in system)
 
 
 def is_ac_power(base="/sys/class/power_supply"):
-    """True ONLY when `/sys/class/power_supply/*/online` == `1`."""
+    """Read `/sys/class/power_supply/*` and decide AC state via `is_ac_power_from`."""
     try:
         names = os.listdir(base)
     except OSError:
-        return False
+        return True
     entries = []
-    for name in names:
+    for name in names[:32]:
         if name in ("", ".", "..") or "/" in name:
             continue
         p = base + "/" + name
         kind = read_trim(p + "/type", 64)
+        scope = read_trim(p + "/scope", 64)
         online = read_trim(p + "/online", 16)
-        entries.append((kind, online))
+        entries.append((kind, scope, online))
     return is_ac_power_from(entries)
 
 
@@ -5670,6 +5681,31 @@ def parse_io_max_wbps(text, dev):
                 return int(v) if v.isascii() and v.isdigit() else None
         return None
     return None
+
+
+def cg_io_psi(rel):
+    """Read `io.pressure` (`some avg10`, %) for a cgroup, or None if unavailable."""
+    if not rel or not rel.startswith("/") or ".." in rel or "\x00" in rel:
+        return None
+    txt = read_trim(CGROOT + rel + "/io.pressure")
+    if not txt:
+        return None
+    for line in txt.splitlines():
+        if line.startswith("some "):
+            for tok in line.split()[1:]:
+                if tok.startswith("avg10="):
+                    try:
+                        return float(tok[6:])
+                    except ValueError:
+                        return None
+    return None
+
+
+def victim_io_psi(session_psi, focus_psi, sys_psi):
+    """Desktop victim I/O contention (`session.slice` + focused app), excluding
+    a solitary background writer's own dirty-page iowait."""
+    vals = [x for x in (session_psi, focus_psi) if x is not None]
+    return max(vals) if vals else sys_psi
 
 
 def io_max_want(root_io_sched, io_psi_some10, level, writes_hot):
@@ -6154,6 +6190,7 @@ def governor_release():
            "saved_io_max": rem_io_max,
            "saved_io_ctrl": sorted(rem_io_ctrl),
            "saved_hypr_opts": {k: {"orig": o, "wrote": w} for k, (o, w) in rem_hypr.items()},
+           "saved_hypr_sig": (cur_hypr_sig if rem_hypr else None),
            "saved_power_profile": ({"orig": rem_pp[0], "wrote": rem_pp[1]} if rem_pp is not None else None),
            "saved_ctrl": rem_ctrl,
            "limited": [], "napped": [], "events": [],
@@ -6279,10 +6316,14 @@ class Governor:
         self.cpu_hot_ticks = 0
         self.cpu_prev = None
         self.root_blk_dev, self.root_io_sched = read_root_block_io()
-        self.io_calm_ticks = 0      # consecutive ticks with io psi < IO_MAX_RELEASE_PSI
+        self.io_calm_ticks = 0      # consecutive ticks with victim io psi < IO_MAX_RELEASE_PSI
+        self.io_hold_ticks = 0      # consecutive ticks any io.max cap has been held
+        self.io_probe_cooldown = 0  # post-probe cooldown ticks before non-severe re-cap
+        self.cap_io_psi = 0.0       # desktop victim io psi used for io.max decisions
         self.sched_ext_ops = read_sched_ext_ops()
         self.focus_boost_active = False
         self.focus_boost_calm_since = None
+        self.power_checked = None   # last monotonic timestamp of powerprofilesctl get
         self.holt = HoltTracker()
         self.events = []
         self.nudge = None
@@ -6588,7 +6629,16 @@ class Governor:
                              % ("on" if fc_guard else "off", self.refault_rate))
             self.fc_guard = fc_guard
         self.io_psi_some10 = io_psi_some()
-        self.io_calm_ticks = self.io_calm_ticks + 1 if self.io_psi_some10 < IO_MAX_RELEASE_PSI else 0
+        sess_io_psi = cg_io_psi(user_root() + "/session.slice")
+        fpid = focused_pid()
+        fcg = proc_cgroup(fpid) if fpid else None
+        foc_io_psi = cg_io_psi(fcg[0]) if fcg else None
+        self.cap_io_psi = victim_io_psi(sess_io_psi, foc_io_psi, self.io_psi_some10)
+        self.io_calm_ticks = self.io_calm_ticks + 1 if self.cap_io_psi < IO_MAX_RELEASE_PSI else 0
+        if not self.saved_io_max:
+            self.io_hold_ticks = 0
+            if self.io_probe_cooldown > 0:
+                self.io_probe_cooldown -= 1
         cpu_psi = cpu_psi_some()
         cpu_busy_needed = (app_nap_on and not scx_on) or frame_guard_on or focus_boost_on
         cpu_busy = cpu_busy_needed and cpu_busy_next(self.cpu_busy, cpu_psi, m)
@@ -7108,7 +7158,7 @@ class Governor:
             # B. Rootless `ioprio_set(pid, IOPRIO_CLASS_IDLE)` on up to 32 own-UID PIDs.
             pending = []
             for pid in scope_own_pids.get(rel, ()):
-                if len(self.saved_ioprio_pids) + len(pending) >= 512:
+                if len(self.saved_ioprio_pids) + len(pending) >= IOPRIO_MAX_SAVED:
                     break
                 st = start_time(pid)
                 if st is None:
@@ -7127,7 +7177,9 @@ class Governor:
                 if ours and cur == IOPRIO_CLASS_IDLE:
                     applied_any = True
                     continue
-                if not ours and (cur >> 13) == 3:
+                # Never touch already-idle (class 3) or RT-class (class 1;
+                # unprivileged restore would EPERM) tasks.
+                if not ours and (cur >> 13) in (1, 3):
                     continue
                 rollback = prev if ours else None
                 orig = rollback[0] if rollback is not None else cur
@@ -7163,15 +7215,19 @@ class Governor:
     def _apply_io_max(self, keep, cap_targets):
         """Cap `wbps` of disk-storm scopes (`cap_targets`: rel -> (label, reason))
         on the root disk at IO_MAX_WBPS; lift every cap we own that left `keep`
-        (the I/O QoS targets), or once I/O pressure has calmed down."""
+        (the I/O QoS targets), once victim I/O pressure has calmed down, or on a
+        periodic probe window with post-probe cooldown."""
         calm = self.io_calm_ticks >= IO_MAX_CALM_TICKS
         if self.saved_io_max:
-            self.io_hold_ticks = getattr(self, "io_hold_ticks", 0) + 1
-            if self.io_hold_ticks >= 15 and self.io_psi_some10 < IO_MAX_SEVERE_PSI:
-                calm = True
-                self.io_hold_ticks = 0
+            self.io_hold_ticks += 1
         else:
             self.io_hold_ticks = 0
+        probe_due = (bool(self.saved_io_max)
+                     and self.io_hold_ticks >= IO_MAX_PROBE_TICKS
+                     and self.cap_io_psi < IO_MAX_SEVERE_PSI)
+        if probe_due and not calm:
+            calm = True
+            self.io_probe_cooldown = IO_MAX_PROBE_COOLDOWN_TICKS
         if calm:
             self.io_hold_ticks = 0
         changed = False
@@ -7311,6 +7367,7 @@ class Governor:
             self.saved_power_profile = None
             self.focus_boost_active = False
             self.focus_boost_calm_since = None
+            self.power_checked = None
             self.persist()
             return True
         return False
@@ -7327,15 +7384,9 @@ class Governor:
         if cpu_busy:
             self.focus_boost_calm_since = None
             if self.saved_power_profile is not None:
-                cur = power_profile_get()
-                if cur == self.saved_power_profile[1]:
-                    self.focus_boost_active = True
-                elif cur is not None:
-                    self.saved_power_profile = None
-                    self.focus_boost_active = False
-                    _clear_persistent_power_orig()
-                    self.persist()
-            else:
+                self.focus_boost_active = True
+            elif self.power_checked is None or (now - self.power_checked) >= POWER_RECHECK_S:
+                self.power_checked = now
                 cur = power_profile_get()
                 if cur == "balanced":
                     self.saved_power_profile = ("balanced", "performance")
@@ -7370,6 +7421,10 @@ class Governor:
         rules = mem_rules()
         focus, fcomm = self.note_focus(now)
         desk = desktop(focus, fcomm, True)
+        sess_io_psi = cg_io_psi(user_root() + "/session.slice")
+        fcg = proc_cgroup(focus) if focus else None
+        foc_io_psi = cg_io_psi(fcg[0]) if fcg else None
+        self.cap_io_psi = victim_io_psi(sess_io_psi, foc_io_psi, self.io_psi_some10)
         ecore = ecore_uclamp_pct()
         ours_frozen = set(marker_units())
         limited, cands, live = [], [], set()
@@ -7425,8 +7480,12 @@ class Governor:
                     if io_reason is not None:
                         io_targets[rel] = (lbl, pids, io_mb_s, io_reason)
                         shell = any(c in PROTECT_COMMS or is_shell_name(c) for c in comms if c)
-                        max_reason = io_max_should_cap(cls, lvl, app_focused, shell, self.io_psi_some10,
-                                                       whot >= IO_WRITE_HOT_TICKS, self.root_io_sched)
+                        cap_ok = self.io_probe_cooldown == 0 or self.cap_io_psi >= IO_MAX_SEVERE_PSI
+                        max_reason = (
+                            io_max_should_cap(cls, lvl, app_focused, shell, self.cap_io_psi,
+                                              whot >= IO_WRITE_HOT_TICKS, self.root_io_sched)
+                            if cap_ok else None
+                        )
                         if max_reason is not None:
                             io_max_targets[rel] = (lbl, max_reason)
 

@@ -1101,12 +1101,19 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(tm.gov_qos_policy("foreground", "calm", True, focused, p, "auto", 46, True), (500, None))
         self.assertEqual(tm.gov_qos_policy("foreground", "calm", False, focused, p, "auto", 46, True), tm.QOS_NONE)
 
-        # 2. Pure battery-safety guard + temp sysfs directory check.
-        self.assertTrue(tm.is_ac_power_from([("Mains", "1"), ("Battery", None)]))
-        self.assertFalse(tm.is_ac_power_from([("Mains", "0"), ("Battery", None)]))
-        self.assertFalse(tm.is_ac_power_from([("Battery", "1")]))
-        self.assertFalse(tm.is_ac_power_from([]))
+        # 2. Pure battery-safety guard (parity with Rust on_ac_from) + sysfs check.
+        self.assertTrue(tm.is_ac_power_from([("Mains", "System", "1"), ("Battery", "System", None)]))
+        self.assertFalse(tm.is_ac_power_from([("Mains", "System", "0"), ("Battery", "System", None)]))
+        self.assertFalse(tm.is_ac_power_from([("Battery", "System", "1")]))
+        # Peripheral USB/HID battery or Device-scoped supply must not fake AC on a laptop.
+        self.assertFalse(tm.is_ac_power_from([("USB", "Device", "1"), ("Battery", "System", None)]))
+        # Desktop with no system Battery counts as AC.
+        self.assertTrue(tm.is_ac_power_from([]))
+        self.assertTrue(tm.is_ac_power_from([("Battery", "Device", None)]))
         with tempfile.TemporaryDirectory() as psu:
+            os.mkdir(os.path.join(psu, "BAT0"))
+            with open(os.path.join(psu, "BAT0", "type"), "w") as f:
+                f.write("Battery\n")
             os.mkdir(os.path.join(psu, "AC"))
             with open(os.path.join(psu, "AC", "type"), "w") as f:
                 f.write("Mains\n")
@@ -1117,10 +1124,15 @@ class LightEngine(unittest.TestCase):
                 f.write("1\n")
             self.assertTrue(tm.is_ac_power(psu))
 
-        # 3. Power profile transitions: battery safety, AC+cpu_busy, power-saver respect, 15s restore, release.
+        # 3. Power profile transitions: battery safety, AC+cpu_busy, power-saver respect, 30s recheck, 15s restore, release.
         disk = {}
         pp = ["balanced"]
         on_ac = [False]
+        get_calls = [0]
+
+        def fake_pp_get():
+            get_calls[0] += 1
+            return pp[0]
 
         def fake_pp_set(val):
             pp[0] = val
@@ -1130,7 +1142,7 @@ class LightEngine(unittest.TestCase):
             stack.enter_context(patch.object(tm, "gov_state", side_effect=lambda: dict(disk)))
             stack.enter_context(patch.object(tm, "gov_write_state", side_effect=lambda v: disk.clear() or disk.update(v) or True))
             stack.enter_context(patch.object(tm, "is_ac_power", side_effect=lambda: on_ac[0]))
-            stack.enter_context(patch.object(tm, "power_profile_get", side_effect=lambda: pp[0]))
+            stack.enter_context(patch.object(tm, "power_profile_get", side_effect=fake_pp_get))
             stack.enter_context(patch.object(tm, "power_profile_set", side_effect=fake_pp_set))
             stack.enter_context(patch.object(tm, "marker_units", return_value=[]))
             stack.enter_context(patch.object(tm.sys, "stderr", unittest.mock.Mock()))
@@ -1147,39 +1159,48 @@ class LightEngine(unittest.TestCase):
             gov._update_focus_boost(True, True, 102.0)
             self.assertEqual(pp[0], "power-saver")
             self.assertFalse(gov.focus_boost_active)
+            calls_after_check = get_calls[0]
 
-            # On AC + cpu_busy + balanced: switches to performance & emits focus_boost event.
+            # Recheck rate-limited (30s): 2s later MUST NOT spawn powerprofilesctl get.
             pp[0] = "balanced"
             gov._update_focus_boost(True, True, 104.0)
+            self.assertEqual(get_calls[0], calls_after_check)
+            self.assertFalse(gov.focus_boost_active)
+
+            # After POWER_RECHECK_S (30s): queries again, switches to performance, and does not re-query while held.
+            gov._update_focus_boost(True, True, 132.0)
             self.assertEqual(pp[0], "performance")
             self.assertTrue(gov.focus_boost_active)
             self.assertTrue(any(e["kind"] == "focus_boost" for e in gov.events))
+            calls_while_boosted = get_calls[0]
+            gov._update_focus_boost(True, True, 134.0)
+            self.assertEqual(get_calls[0], calls_while_boosted)
 
             # Calm for 14s on AC: stays in performance.
-            gov._update_focus_boost(True, False, 110.0)
-            gov._update_focus_boost(True, False, 124.0)
+            gov._update_focus_boost(True, False, 140.0)
+            gov._update_focus_boost(True, False, 154.0)
             self.assertEqual(pp[0], "performance")
             self.assertTrue(gov.focus_boost_active)
 
             # Calm for 15s on AC: restores balanced.
-            gov._update_focus_boost(True, False, 125.0)
+            gov._update_focus_boost(True, False, 155.0)
             self.assertEqual(pp[0], "balanced")
             self.assertFalse(gov.focus_boost_active)
             self.assertIsNone(gov.saved_power_profile)
 
             # Boost again, then unplug AC (battery): restores balanced IMMEDIATELY.
-            gov._update_focus_boost(True, True, 130.0)
+            gov._update_focus_boost(True, True, 160.0)
             self.assertEqual(pp[0], "performance")
             on_ac[0] = False
-            gov._update_focus_boost(True, True, 131.0)
+            gov._update_focus_boost(True, True, 161.0)
             self.assertEqual(pp[0], "balanced")
             self.assertFalse(gov.focus_boost_active)
 
             # Boost again, then toggle OFF: restores balanced immediately.
             on_ac[0] = True
-            gov._update_focus_boost(True, True, 140.0)
+            gov._update_focus_boost(True, True, 170.0)
             self.assertEqual(pp[0], "performance")
-            gov._update_focus_boost(False, True, 141.0)
+            gov._update_focus_boost(False, True, 171.0)
             self.assertEqual(pp[0], "balanced")
             self.assertFalse(gov.focus_boost_active)
 
@@ -1753,6 +1774,7 @@ class LightEngine(unittest.TestCase):
             stack.enter_context(patch.object(tm, "refault_file_pages", return_value=None))
             stack.enter_context(patch.object(tm, "cpu_psi_some", return_value=0.0))
             stack.enter_context(patch.object(tm, "io_psi_some", side_effect=lambda: psi[0]))
+            stack.enter_context(patch.object(tm, "cg_io_psi", return_value=None))
             stack.enter_context(patch.object(tm, "cpu_topology", return_value=None))
             stack.enter_context(patch.object(tm, "sched_ext_active", return_value=False))
             stack.enter_context(patch.object(tm, "focused_pid", return_value=None))
@@ -2032,6 +2054,75 @@ class LightEngine(unittest.TestCase):
             self.assertLessEqual(len(st["frame_guard_reason"]), 64)
             disk["io_max_count"] = -3
             self.assertEqual(tm.governor_status()["io_max_count"], 0)
+
+    def test_v07_victim_io_psi_probe_cooldown_and_persistent_power_orig(self):
+        # 1. Lone writer pushing system PSI to 25% while desktop victims are 0.0% MUST NOT cap.
+        v = tm.victim_io_psi(0.0, 0.0, 25.0)
+        self.assertEqual(v, 0.0)
+        self.assertFalse(tm.io_max_want("kyber", v, "calm", True))
+        self.assertFalse(tm.io_max_want("none", v, "critical", True))
+        # Focused app stalling at 6% triggers kyber cap.
+        self.assertEqual(tm.victim_io_psi(0.0, 6.0, 25.0), 6.0)
+        self.assertTrue(tm.io_max_want("kyber", 6.0, "calm", True))
+        # Fallback when neither cgroup io.pressure is readable.
+        self.assertEqual(tm.victim_io_psi(None, None, 18.0), 18.0)
+
+        # 2. 15-tick probe lift arms 6-tick cooldown in _apply_io_max.
+        rel = tm.user_root() + "/app.slice/app-writer.scope"
+        disk = {}
+        live_io_max = {rel: ""}
+
+        def fake_read(path, *a):
+            if path == tm.CGROOT + rel + "/io.max":
+                return live_io_max[rel]
+            return None
+
+        def fake_write(r, name, val):
+            if r == rel and name == "io.max":
+                if "wbps=max" in val:
+                    live_io_max[rel] = ""
+                else:
+                    live_io_max[rel] = "259:0 rbps=max wbps=%d riops=max wiops=max" % tm.IO_MAX_WBPS
+                return True
+            return False
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(tm, "gov_state", side_effect=lambda: dict(disk)))
+            stack.enter_context(patch.object(tm, "gov_write_state", side_effect=lambda d: disk.clear() or disk.update(d) or True))
+            stack.enter_context(patch.object(tm, "read_trim", side_effect=fake_read))
+            stack.enter_context(patch.object(tm, "cg_write", side_effect=fake_write))
+            stack.enter_context(patch.object(tm, "marker_units", return_value=[]))
+            stack.enter_context(patch.object(tm.sys, "stderr", unittest.mock.Mock()))
+            gov = tm.Governor()
+            gov.io_delegated = True
+            gov.root_blk_dev = "259:0"
+            gov.cap_io_psi = 6.0
+            gov._apply_io_max({rel}, {rel: ("writer", "kyber io psi 6%")})
+            self.assertIn(rel, gov.saved_io_max)
+            # Hold for 14 ticks: still capped.
+            for _ in range(tm.IO_MAX_PROBE_TICKS - 1):
+                gov._apply_io_max({rel}, {rel: ("writer", "kyber io psi 6%")})
+            self.assertIn(rel, gov.saved_io_max)
+            # 15th tick: probe lifts cap and arms cooldown.
+            gov._apply_io_max({rel}, {rel: ("writer", "kyber io psi 6%")})
+            self.assertNotIn(rel, gov.saved_io_max)
+            self.assertEqual(gov.io_probe_cooldown, tm.IO_MAX_PROBE_COOLDOWN_TICKS)
+
+        # 3. Persistent focus-boost-orig survives empty runtime governor.json (reboot).
+        with tempfile.TemporaryDirectory() as tmp:
+            old_st = tm._dirs.pop("st", None)
+            try:
+                with patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+                    tm._write_persistent_power_orig("balanced")
+                    self.assertEqual(tm._load_saved_power_profile({}), ("balanced", "performance"))
+                    tm._clear_persistent_power_orig()
+                    self.assertIsNone(tm._load_saved_power_profile({}))
+            finally:
+                st_dir = tm._dirs.pop("st", None)
+                if st_dir is not None:
+                    os.close(st_dir.fd)
+                if old_st is not None:
+                    tm._dirs["st"] = old_st
 
 
 if __name__ == "__main__":

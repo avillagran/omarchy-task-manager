@@ -2375,8 +2375,9 @@ pub const IO_ACTIVE_BPS: f64 = 512.0 * 1024.0;
 pub const IO_PSI_QOS: f64 = 2.0;
 /// System I/O pressure that arms the frame guard.
 pub const IO_PSI_FRAME_GUARD: f64 = 5.0;
-/// System I/O pressure at which a background disk writer earns an `io.max`
-/// write cap (only on a `none` queue, where ioprio is ignored).
+/// Desktop/victim I/O pressure at which a background disk writer earns an
+/// `io.max` write cap on schedulers without idle-class write isolation
+/// (`none`, `kyber`, `mq-deadline`).
 pub const IO_PSI_IO_MAX: f64 = 5.0;
 /// Severe I/O pressure: cap background writers whatever the scheduler.
 pub const IO_PSI_IO_MAX_SEVERE: f64 = 15.0;
@@ -2384,6 +2385,12 @@ pub const IO_PSI_IO_MAX_SEVERE: f64 = 15.0;
 pub const IO_MAX_WBPS: u64 = 32 * MIB;
 /// Consecutive ticks under IO_PSI_QOS before every `io.max` cap is lifted.
 pub const IO_MAX_CALM_TICKS: u32 = 2;
+/// Ticks a cap can be held below severe pressure before a probe lift re-checks
+/// real contention.
+pub const IO_MAX_PROBE_TICKS: u32 = 15;
+/// Cooldown ticks after a probe lift (~12 s > PSI avg10's 10 s window) so
+/// stale avg10 does not immediately re-cap the writer.
+pub const IO_MAX_PROBE_COOLDOWN_TICKS: u32 = 6;
 /// Root disk / scheduler are re-read every this many ticks (udev may switch
 /// the elevator at runtime).
 const BLOCK_REFRESH_TICKS: u32 = 15;
@@ -2690,6 +2697,26 @@ pub fn parse_io_psi_some10(text: &str) -> f64 {
 
 fn io_psi_some10() -> f64 {
     read_trim("/proc/pressure/io").map(|s| parse_io_psi_some10(&s)).unwrap_or(0.0)
+}
+
+/// Read `io.pressure` (`some avg10`, %) for a cgroup, or None if unavailable.
+fn read_cg_io_psi(rel: &str) -> Option<f64> {
+    if !rel.starts_with('/') || rel.contains("..") || rel.contains('\0') {
+        return None;
+    }
+    read_trim(&format!("{CGROOT}{rel}/io.pressure")).and_then(|s| psi_some_avg10(&s))
+}
+
+/// Contention experienced by desktop victims (`session.slice` + focused app),
+/// excluding a solitary background writer's own dirty-page iowait. Falls back
+/// to system-wide `sys_psi` only if neither cgroup `io.pressure` is readable.
+pub fn victim_io_psi(session_psi: Option<f64>, focus_psi: Option<f64>, sys_psi: f64) -> f64 {
+    match (session_psi, focus_psi) {
+        (Some(s), Some(f)) => s.max(f),
+        (Some(s), None) => s,
+        (None, Some(f)) => f,
+        (None, None) => sys_psi,
+    }
 }
 
 /// The filesystem type mounted at `/` (the last mount wins, like the kernel).
@@ -3150,8 +3177,10 @@ pub struct PerfLab {
     /// Consecutive ticks under IO_PSI_QOS while some io.max cap is held.
     io_calm_ticks: u32,
     /// Consecutive ticks any io.max cap has been held (periodic probe prevents
-    /// a solitary throttled writer's own dirty-page iowait from self-sustaining).
+    /// moderate lingering PSI from holding a cap indefinitely).
     io_hold_ticks: u32,
+    /// Post-probe cooldown ticks (> PSI avg10 window) before non-severe re-cap.
+    io_probe_cooldown: u32,
     fg_calm_since: Option<Instant>,
     fb_idle_since: Option<Instant>,
     power_checked: Option<Instant>,
@@ -3729,18 +3758,23 @@ impl PerfLab {
         }
     }
 
-    /// Lift every cap once I/O pressure stays under IO_PSI_QOS for
-    /// IO_MAX_CALM_TICKS ticks, or after a periodic probe window (15 ticks ~30s)
-    /// while pressure is below IO_PSI_IO_MAX_SEVERE so a solitary capped
-    /// writer's own dirty-page iowait cannot trap the cap permanently.
+    pub fn io_max_in_cooldown(&self) -> bool {
+        self.io_probe_cooldown > 0
+    }
+
+    /// Lift every cap once victim I/O pressure stays under IO_PSI_QOS for
+    /// IO_MAX_CALM_TICKS ticks, or after a periodic probe window
+    /// (IO_MAX_PROBE_TICKS ~30s) while pressure is below IO_PSI_IO_MAX_SEVERE
+    /// (followed by IO_MAX_PROBE_COOLDOWN_TICKS so avg10 can settle).
     pub fn io_max_calm_tick<B: LabBackend>(&mut self, b: &mut B, io_psi: f64) -> usize {
         if self.saved_io_max.is_empty() {
             self.io_calm_ticks = 0;
             self.io_hold_ticks = 0;
+            self.io_probe_cooldown = self.io_probe_cooldown.saturating_sub(1);
             return 0;
         }
         self.io_hold_ticks = self.io_hold_ticks.saturating_add(1);
-        let probe_due = self.io_hold_ticks >= 15 && io_psi < IO_PSI_IO_MAX_SEVERE;
+        let probe_due = self.io_hold_ticks >= IO_MAX_PROBE_TICKS && io_psi < IO_PSI_IO_MAX_SEVERE;
         if io_psi < IO_PSI_QOS {
             self.io_calm_ticks = self.io_calm_ticks.saturating_add(1);
         } else {
@@ -3752,6 +3786,9 @@ impl PerfLab {
         let was_probe = probe_due && self.io_calm_ticks < IO_MAX_CALM_TICKS;
         self.io_calm_ticks = 0;
         self.io_hold_ticks = 0;
+        if was_probe {
+            self.io_probe_cooldown = IO_MAX_PROBE_COOLDOWN_TICKS;
+        }
         let rels: Vec<String> = self.saved_io_max.keys().cloned().collect();
         let mut n = 0;
         for r in &rels {
@@ -3763,12 +3800,8 @@ impl PerfLab {
         self.io_scopes
             .retain(|k| prio.contains_key(k) || keys.contains_key(k) || capped.contains_key(k));
         let _ = b.persist(self);
-        if n > 0 {
-            if was_probe {
-                eprintln!("governor: io.max probe window, lifted {n} cap(s) to re-check contention");
-            } else {
-                eprintln!("governor: io pressure calm, lifted {n} io.max cap(s)");
-            }
+        if n > 0 && !was_probe {
+            eprintln!("governor: io pressure calm, lifted {n} io.max cap(s)");
         }
         n
     }
@@ -4469,6 +4502,12 @@ impl Governor {
         let topo = cpu_topology();
         let ecore = topo.map(|(pct, _)| pct);
         let desk = desktop();
+        let session_io_psi = read_cg_io_psi(&format!("{}/session.slice", user_root()));
+        let focus_io_psi = desk
+            .focus
+            .and_then(proc_cgroup)
+            .and_then(|(frel, _)| read_cg_io_psi(&frel));
+        let cap_io_psi = victim_io_psi(session_io_psi, focus_io_psi, self.io_psi);
         let ours_frozen: BTreeSet<String> = marker_units().into_iter().collect();
 
         let mut limited: Vec<(String, String, u64, u64)> = Vec::new(); // (unit, label, cur, high)
@@ -4613,19 +4652,22 @@ impl Governor {
                     } else {
                         lvl.as_str().to_string()
                     };
-                    // io.max write cap: only with the io controller delegated
-                    // and a known physical root disk.
+                    // io.max write cap: only with the io controller delegated,
+                    // a known physical root disk, and real desktop victim
+                    // I/O contention (not the writer's own dirty-page iowait).
+                    let cap_allowed = !self.lab.io_max_in_cooldown() || cap_io_psi >= IO_PSI_IO_MAX_SEVERE;
                     let io_max = match self.root_blk_dev.as_deref() {
                         Some(dev)
                             if self.io_delegated
-                                && io_max_want(&self.root_io_sched, io_psi, lvl, tr.writes_hammering()) =>
+                                && cap_allowed
+                                && io_max_want(&self.root_io_sched, cap_io_psi, lvl, tr.writes_hammering()) =>
                         {
                             Some(dev.to_string())
                         }
                         _ => None,
                     };
                     let io_max_reason =
-                        format!("{} io psi {:.0}%", self.root_io_sched, io_psi).trim_start().to_string();
+                        format!("{} desktop io psi {:.0}%", self.root_io_sched, cap_io_psi).trim_start().to_string();
                     let own = own.unwrap_or_else(|| own_pids(&pids, IOPRIO_PIDS_PER_SCOPE));
                     io_targets.insert(
                         rel.clone(),
@@ -4782,7 +4824,7 @@ impl Governor {
         let mut live_lab = LiveLab { persist: true };
         if lab.io_qos {
             self.lab.io_sync(&mut live_lab, &io_targets, &mut self.events);
-            self.lab.io_max_calm_tick(&mut live_lab, io_psi);
+            self.lab.io_max_calm_tick(&mut live_lab, cap_io_psi);
         } else if !self.lab.saved_io_prio.is_empty()
             || !self.lab.saved_ioprio_pids.is_empty()
             || !self.lab.saved_io_max.is_empty()
@@ -7253,11 +7295,35 @@ mod lab_tests {
             assert_eq!(lab.io_max_calm_tick(&mut f, 15.0), 0);
         }
         assert_eq!(lab.io_max_count(), 1);
-        // Once below severe (6%), the next tick triggers the probe release.
+        // Once below severe (6%), the next tick triggers the probe release
+        // and arms the post-probe cooldown (> avg10 10s window).
         assert_eq!(lab.io_max_calm_tick(&mut f, 6.0), 1);
         assert_eq!(lab.io_max_count(), 0);
+        assert!(lab.io_max_in_cooldown());
         assert_eq!(f.io_max[&r], "");
         assert_eq!(f.writes.last().map(String::as_str), Some(format!("io.max {r}=259:0 wbps=max").as_str()));
+        for _ in 0..(IO_MAX_PROBE_COOLDOWN_TICKS - 1) {
+            assert_eq!(lab.io_max_calm_tick(&mut f, 6.0), 0);
+            assert!(lab.io_max_in_cooldown());
+        }
+        assert_eq!(lab.io_max_calm_tick(&mut f, 6.0), 0);
+        assert!(!lab.io_max_in_cooldown());
+    }
+
+    #[test]
+    fn lone_writer_with_calm_desktop_victims_never_caps() {
+        // Lone writer pushes system-wide /proc/pressure/io to 25%, while
+        // session.slice and focused app io.pressure stay at 0.0%: must NOT cap.
+        let v = victim_io_psi(Some(0.0), Some(0.0), 25.0);
+        assert_eq!(v, 0.0);
+        assert!(!io_max_want("kyber", v, Level::Calm, true));
+        assert!(!io_max_want("none", v, Level::Critical, true));
+        // Focused app stalls at 6% while session is calm: caps on kyber.
+        let v2 = victim_io_psi(Some(0.0), Some(6.0), 25.0);
+        assert_eq!(v2, 6.0);
+        assert!(io_max_want("kyber", v2, Level::Calm, true));
+        // Non-cgroupv2 fallback when neither cgroup io.pressure is readable.
+        assert_eq!(victim_io_psi(None, None, 18.0), 18.0);
     }
 
     #[test]
