@@ -2130,7 +2130,12 @@ BarWidget {
   // Gear panel: shortcut, watchdog thresholds, display toggles.
   property bool prefsOpen: false
   property string prefsTab: "general"
-  onPrefsOpenChanged: if (prefsOpen && typeof prefsFlick !== "undefined") prefsFlick.contentY = 0
+  onPrefsOpenChanged: {
+    if (prefsOpen) {
+      if (typeof prefsFlick !== "undefined") prefsFlick.contentY = 0
+      root.readSysPatches()
+    }
+  }
   onPrefsTabChanged: if (typeof prefsFlick !== "undefined") prefsFlick.contentY = 0
 
   // Cursor in popup-window coordinates, for the mascot's subtle look-at.
@@ -2272,6 +2277,72 @@ BarWidget {
       root.activeTab = (name === "gpus" || name === "fps") ? name : "processes"
       root.prefsOpen = false
       root.writePopupState(true)
+    }
+  }
+
+  // --- optional system patches (+cpu, +io, zram, mTHP, MGLRU) --------------
+  // Read-only status runs without sudo when Settings opens; apply/revert open
+  // an interactive terminal via bin/task-manager-os-setup.sh (zero curl|sh).
+  readonly property string osSetupPath: root.binDir + "/task-manager-os-setup.sh"
+  property string sysCpuState: ""
+  property string sysIoState: ""
+  property string sysZramState: ""
+  property string sysThpState: ""
+  property string sysMglruState: ""
+  property int sysMissingCount: 0
+  property int sysInstalledCount: 0
+  property bool sysNeedsReboot: false
+  property bool sysPatchesLoaded: false
+  function sysPatchPrefix(st) {
+    return st === "active" ? "✓ " : (st === "installed" ? "↻ " : "○ ")
+  }
+  function sysPatchTint(st) {
+    return st === "active" ? Color.accent : (st === "installed" ? Color.warning : root.dimText(0.55))
+  }
+  function readSysPatches() {
+    if (sysPatchesProc.running) return
+    if (!/^\/[A-Za-z0-9._\/+@-]+$/.test(root.osSetupPath)) return
+    sysPatchesProc.running = true
+  }
+  function runOsSetup(action) {
+    if (!/^\/[A-Za-z0-9._\/+@-]+$/.test(root.osSetupPath)) return
+    if (action !== "apply" && action !== "revert") return
+    root.closePopup()
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
+                             root.osSetupPath + " " + action])
+    sysPatchesRecheck.count = 0
+    sysPatchesRecheck.restart()
+  }
+  Process {
+    id: sysPatchesProc
+    command: root.capped(4096, 5, [root.osSetupPath, "status"])
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var s = JSON.parse(root.clip(text, 4096) || "{}")
+          root.sysCpuState = typeof s.cpu === "string" ? s.cpu : ""
+          root.sysIoState = typeof s.io === "string" ? s.io : ""
+          root.sysZramState = typeof s.zram === "string" ? s.zram : ""
+          root.sysThpState = typeof s.thp === "string" ? s.thp : ""
+          root.sysMglruState = typeof s.mglru === "string" ? s.mglru : ""
+          root.sysMissingCount = s.missing_count > 0 ? Math.floor(s.missing_count) : 0
+          root.sysInstalledCount = s.tm_installed_count > 0 ? Math.floor(s.tm_installed_count) : 0
+          root.sysNeedsReboot = s.needs_reboot === true
+          root.sysPatchesLoaded = true
+        } catch (e) {}
+      }
+    }
+  }
+  Timer {
+    id: sysPatchesRecheck
+    property int count: 0
+    interval: 2000
+    repeat: true
+    onTriggered: {
+      root.readSysPatches()
+      if (++count >= 45) stop()
     }
   }
 
@@ -4065,6 +4136,64 @@ BarWidget {
                       Layout.fillWidth: true
                       height: 1
                     }
+                  }
+                }
+              }
+
+              // Optional OS/user patches (+cpu, +io, two-tier zram, mTHP, MGLRU)
+              // installable and reversible directly from the plugin (no curl|sh).
+              PrefCard {
+                visible: root.sysPatchesLoaded && root.launcherPathSafe
+                title: root.tr("sysPatchesTitle")
+                hint: root.tr("sysPatchesHint")
+
+                RowLayout {
+                  width: parent.width
+                  spacing: Style.space(4)
+                  Pill {
+                    visible: root.sysCpuState !== "" && root.sysCpuState !== "na"
+                    label: root.sysPatchPrefix(root.sysCpuState) + "+cpu"
+                    tint: root.sysPatchTint(root.sysCpuState)
+                  }
+                  Pill {
+                    visible: root.sysIoState !== "" && root.sysIoState !== "na"
+                    label: root.sysPatchPrefix(root.sysIoState) + "+io"
+                    tint: root.sysPatchTint(root.sysIoState)
+                  }
+                  Pill {
+                    visible: root.sysZramState !== "" && root.sysZramState !== "na"
+                    label: root.sysPatchPrefix(root.sysZramState) + "zram"
+                    tint: root.sysPatchTint(root.sysZramState)
+                  }
+                  Pill {
+                    visible: root.sysThpState !== "" && root.sysThpState !== "na"
+                    label: root.sysPatchPrefix(root.sysThpState) + "mTHP"
+                    tint: root.sysPatchTint(root.sysThpState)
+                  }
+                  Pill {
+                    visible: root.sysMglruState !== "" && root.sysMglruState !== "na"
+                    label: root.sysPatchPrefix(root.sysMglruState) + "MGLRU"
+                    tint: root.sysPatchTint(root.sysMglruState)
+                  }
+                  Item { Layout.fillWidth: true; height: 1 }
+                }
+
+                PrefRow {
+                  title: root.sysMissingCount > 0
+                         ? root.trFmt("sysPatchesMissing", root.sysMissingCount)
+                         : (root.sysNeedsReboot
+                            ? root.tr("sysPatchesReboot")
+                            : root.tr("sysPatchesAllActive"))
+                  Chip {
+                    visible: root.sysInstalledCount > 0
+                    label: root.tr("sysPatchesRevert")
+                    onClicked: root.runOsSetup("revert")
+                  }
+                  Chip {
+                    visible: root.sysMissingCount > 0
+                    label: root.tr("sysPatchesApply")
+                    active: true
+                    onClicked: root.runOsSetup("apply")
                   }
                 }
               }
