@@ -397,8 +397,8 @@ BarWidget {
   // Light: bin/task-manager.py on the stock Python, nothing to build; it runs
   // every command from the first second. Full: the Rust engine built locally
   // from bin/task-manager-rs (offline, locked; a no-op when the binary already
-  // matches the source), which adds the memory governor and keeps per-app
-  // history while the card is closed. Both speak the same commands and JSON.
+  // matches the source), which adds the low-overhead memory governor and keeps
+  // global CPU/memory history while the card is closed. Both speak the same commands and JSON.
   // engineState: "checking" → "ready" (Rust built) | "nocargo" | "failed" |
   // "skipped" (the user keeps the light engine).
   property string engineState: "checking"

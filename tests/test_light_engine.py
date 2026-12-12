@@ -339,6 +339,8 @@ class LightEngine(unittest.TestCase):
         self.assertAlmostEqual(tm.refault_smooth(4.0, 0.0), 2.4)
         self.assertEqual(tm.parse_refault_file(
             "nr_free_pages 12\nworkingset_refault_anon 7\nworkingset_refault_file 108358180\n"), 108358180)
+        self.assertEqual(tm.parse_refault_file(
+            "workingset_refault_file 100\nworkingset_restore_file 42\n"), 100)
         self.assertIsNone(tm.parse_refault_file("nr_free_pages 12\n"))
         self.assertIsNone(tm.parse_refault_file(None))
 
@@ -351,15 +353,18 @@ class LightEngine(unittest.TestCase):
         # Proactive reacts earlier.
         self.assertTrue(G(False, 2.0, "proactive", 1, 4096))
         self.assertFalse(G(False, 2.0, "auto", 1, 4096))
-        # Conservative and off never run it; nor does a kernel already
-        # balancing by itself (swappiness 100), an unreadable swappiness,
-        # or less than 1 GiB of swap to compress into.
+        # Conservative, off, swappiness > 10, unreadable swappiness, or < 1 GiB swap never run it.
         self.assertFalse(G(False, 50.0, "conservative", 1, 4096))
         self.assertFalse(G(False, 50.0, "off", 1, 4096))
         self.assertFalse(G(False, 50.0, "auto", 100, 4096))
         self.assertFalse(G(True, 50.0, "auto", -1, 4096))
         self.assertFalse(G(True, 50.0, "auto", None, 4096))
         self.assertFalse(G(True, 50.0, "auto", 1, 512))
+        self.assertTrue(tm._is_audio_thread_comm("AudioThread"))
+        self.assertTrue(tm._is_audio_thread_comm("pw-data-loop"))
+        self.assertTrue(tm._is_audio_thread_comm("WebRTC_Worker"))
+        self.assertTrue(tm._is_audio_thread_comm("CubebUtils"))
+        self.assertFalse(tm._is_audio_thread_comm("Chrome_IOThread"))
 
         p = tm.MemProfile.for_total_mb(16 * 1024)
         self.assertIsNone(tm.calm_filecache_reclaim("foreground", True, p))

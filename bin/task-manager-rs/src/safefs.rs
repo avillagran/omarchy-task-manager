@@ -190,8 +190,40 @@ impl Dir {
             .and_then(|b| String::from_utf8(b).ok())
     }
 
+    /// `(ino, mtime_sec, mtime_nsec, len)` for a regular file owned by our UID
+    /// in this safe directory without following symlinks, for cheap memoization.
+    pub fn meta_key(&self, name: &str) -> Option<(u64, i64, i64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        if !valid_name(name) {
+            return None;
+        }
+        let fd = sys::open_at(
+            self.fd.as_raw_fd(),
+            name,
+            sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+            0,
+        )
+        .ok()?;
+        let md = File::from(fd).metadata().ok()?;
+        if !md.is_file() || md.uid() != sys::uid() {
+            return None;
+        }
+        Some((md.ino(), md.mtime(), md.mtime_nsec(), md.len()))
+    }
+
     /// Atomic replace: O_EXCL temp (0600) + fsync + renameat.
     pub fn write_atomic(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.write_atomic_inner(name, data, true)
+    }
+
+    /// Atomic replace without `fsync`, for ephemeral runtime files on tmpfs
+    /// (`history.json`, `governor.json`, `pss_cache.json`). Keeps the exact
+    /// same O_EXCL + 0600 + O_NOFOLLOW + atomic renameat guarantees.
+    pub fn write_atomic_fast(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.write_atomic_inner(name, data, false)
+    }
+
+    fn write_atomic_inner(&self, name: &str, data: &[u8], sync: bool) -> io::Result<()> {
         if !valid_name(name) {
             return Err(err("bad file name"));
         }
@@ -205,7 +237,7 @@ impl Dir {
         let mut f = File::from(fd);
         let res = f
             .write_all(data)
-            .and_then(|_| f.sync_all())
+            .and_then(|_| if sync { f.sync_all() } else { Ok(()) })
             .and_then(|_| sys::rename_at(self.fd.as_raw_fd(), &tmp, name));
         if res.is_err() {
             let _ = sys::unlink_at(self.fd.as_raw_fd(), &tmp);

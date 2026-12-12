@@ -661,6 +661,224 @@ fn family_mem_kb_from(procs: &[(Option<u64>, u64, u64)], drm_kb: u64) -> u64 {
     total.saturating_sub(fallback_shmem.min(drm_kb))
 }
 
+/// Cached OS page size in KiB (4 on x86_64, 16 on Apple Silicon).
+fn page_size_kb() -> u64 {
+    static PAGE_KB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAGE_KB.get_or_init(|| (sys::page_size() / 1024).max(4))
+}
+
+/// Lockless `/proc/PID/statm`: returns `(vsize_pages, rss_kb, shared_kb)` or `None` if gone.
+/// Kernel threads always report `vsize_pages == 0`, distinguishing them from
+/// fully-swapped userspace processes (`vsize_pages > 0`, `rss_kb == 0`).
+fn statm_raw(pid: u64) -> Option<(u64, u64, u64)> {
+    let text = read_capped(&format!("/proc/{pid}/statm"), 256)?;
+    let mut it = text.split_whitespace();
+    let size: u64 = it.next()?.parse().ok()?;
+    if size == 0 {
+        return Some((0, 0, 0));
+    }
+    let res: u64 = it.next()?.parse().ok()?;
+    let shr: u64 = it.next()?.parse().ok()?;
+    let pkb = page_size_kb();
+    Some((size, res.saturating_mul(pkb), shr.saturating_mul(pkb)))
+}
+
+/// Lockless `/proc/PID/statm`: returns `(rss_kb, shared_kb)` or `None` if gone.
+fn statm_kb(pid: u64) -> Option<(u64, u64)> {
+    let (_, rss, shr) = statm_raw(pid)?;
+    Some((rss, shr))
+}
+
+#[cfg(test)]
+fn is_kthread_statm(pid: u64) -> bool {
+    matches!(statm_raw(pid), Some((0, _, _)))
+}
+
+/// Runtime-dir cache for per-PID PSS offsets (`pid:start -> (rss_at_sample_kb, exact_pss_kb, ts_s)`).
+/// Eliminates the ~280 ms `/proc/PID/smaps_rollup` walk (and its `mmap_read_lock`
+/// stalls on Hyprland and browsers) without CoW anonymous oscillation (`exact < anon`).
+struct PssCache {
+    entries: BTreeMap<String, (u64, u64, u64)>,
+    refreshes_left: usize,
+    dirty: bool,
+    now_s: u64,
+}
+
+const PSS_CACHE_TTL_S: u64 = 30;
+const PSS_RSS_DELTA_KB: u64 = 16 * 1024;
+const PSS_SMALL_SHARED_KB: u64 = 4 * 1024;
+const PSS_REFRESH_BUDGET: usize = 16;
+
+impl PssCache {
+    fn load() -> Self {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut entries = BTreeMap::new();
+        if let Some(raw) = runtime().and_then(|d| d.read_string(PSS_CACHE)) {
+            if let Ok(Value::Object(map)) = json::from_str(&raw) {
+                for (k, v) in map.into_iter().take(2048) {
+                    if let Value::Array(arr) = v {
+                        if arr.len() == 3 {
+                            if let (Some(crss), Some(cpss), Some(ts)) =
+                                (arr[0].as_u64(), arr[1].as_u64(), arr[2].as_u64())
+                            {
+                                // Reject future timestamps (backward clock step) and expired entries.
+                                if ts <= now_s && now_s - ts <= PSS_CACHE_TTL_S * 4 {
+                                    entries.insert(k, (crss, cpss, ts));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            entries,
+            refreshes_left: PSS_REFRESH_BUDGET,
+            dirty: false,
+            now_s,
+        }
+    }
+
+    fn save(&self) {
+        if !self.dirty {
+            return;
+        }
+        use std::fmt::Write as _;
+        // Evict oldest timestamps first (never truncate live PIDs lexicographically).
+        let mut items: Vec<(&String, &(u64, u64, u64))> = self.entries.iter().collect();
+        if items.len() > 1024 {
+            items.sort_unstable_by(|a, b| b.1 .2.cmp(&a.1 .2));
+            items.truncate(1024);
+        }
+        let mut buf = String::with_capacity(items.len() * 32 + 2);
+        buf.push('{');
+        for (i, (k, (crss, cpss, ts))) in items.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            let _ = write!(buf, "\"{}\":[{crss},{cpss},{ts}]", json_escape(k));
+        }
+        buf.push('}');
+        if let Some(d) = runtime() {
+            let _ = d.write_atomic_fast(PSS_CACHE, buf.as_bytes());
+        }
+    }
+
+    /// Estimate PSS from a cached `(rss_at_sample, exact_pss)` anchor:
+    /// `exact_pss + (rss - rss_at_sample)` clamped to `0..=rss`, avoiding CoW
+    /// anonymous oscillation when `exact_pss < rss - shr`.
+    fn project_pss(rss: u64, c_rss: u64, c_pss: u64) -> u64 {
+        let delta = rss as i128 - c_rss as i128;
+        let est = (c_pss as i128 + delta).clamp(0, rss as i128);
+        est as u64
+    }
+
+    fn entry_fresh(&self, ts: u64, rss: u64, c_rss: u64) -> bool {
+        ts <= self.now_s
+            && (self.now_s - ts) <= PSS_CACHE_TTL_S
+            && rss.abs_diff(c_rss) <= PSS_RSS_DELTA_KB
+    }
+
+    /// Sample or estimate one PID. Returns `Some(pss_kb)` when exact or anchored
+    /// by a prior `smaps_rollup` sample, or `None` when completely uncached and
+    /// budget is exhausted (so caller preserves `family_mem_kb_from` DRM shmem dedup).
+    fn estimate_pss_kb(&mut self, pid: u64, allow_refresh: bool) -> Option<u64> {
+        let (rss, shr) = statm_kb(pid)?;
+        if rss == 0 {
+            return Some(0);
+        }
+        if shr <= PSS_SMALL_SHARED_KB {
+            return Some(rss);
+        }
+        let st = start_time(pid).unwrap_or(0);
+        let key = format!("{pid}:{st}");
+        if let Some(&(c_rss, c_pss, ts)) = self.entries.get(&key) {
+            if self.entry_fresh(ts, rss, c_rss) {
+                return Some(Self::project_pss(rss, c_rss, c_pss));
+            }
+        }
+        if allow_refresh && self.refreshes_left > 0 {
+            self.refreshes_left -= 1;
+            if let Some(exact) = pss_kb(pid) {
+                self.entries.insert(key, (rss, exact, self.now_s));
+                self.dirty = true;
+                return Some(exact);
+            }
+        }
+        if let Some(&(c_rss, c_pss, _)) = self.entries.get(&key) {
+            return Some(Self::project_pss(rss, c_rss, c_pss));
+        }
+        None
+    }
+}
+
+fn family_mem_kb_cached(pids: &[u64], drm_kb: u64, cache: &mut PssCache) -> u64 {
+    // Two-pass priority: never-sampled PIDs get `smaps_rollup` budget BEFORE
+    // merely-stale cached PIDs so cold multi-process apps never starve behind
+    // noisy browser main/GPU processes.
+    let mut results: Vec<Option<u64>> = vec![None; pids.len()];
+    let mut stale_idxs: Vec<usize> = Vec::new();
+    for (i, &p) in pids.iter().enumerate() {
+        let Some((rss, shr)) = statm_kb(p) else {
+            continue;
+        };
+        if rss == 0 {
+            results[i] = Some(0);
+            continue;
+        }
+        if shr <= PSS_SMALL_SHARED_KB {
+            results[i] = Some(rss);
+            continue;
+        }
+        let st = start_time(p).unwrap_or(0);
+        let key = format!("{p}:{st}");
+        if let Some(&(c_rss, c_pss, ts)) = cache.entries.get(&key) {
+            if cache.entry_fresh(ts, rss, c_rss) {
+                results[i] = Some(PssCache::project_pss(rss, c_rss, c_pss));
+            } else {
+                stale_idxs.push(i);
+            }
+        } else if cache.refreshes_left > 0 {
+            results[i] = cache.estimate_pss_kb(p, true);
+        }
+    }
+    // Spend any remaining budget on stale entries (at most 2 per family).
+    let mut stale_budget = 2usize;
+    for i in stale_idxs {
+        let allow = stale_budget > 0 && cache.refreshes_left > 0;
+        if allow {
+            stale_budget -= 1;
+        }
+        results[i] = cache.estimate_pss_kb(pids[i], allow);
+    }
+    let samples: Vec<(Option<u64>, u64, u64)> = pids
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            if let Some(pss) = results[i] {
+                (Some(pss), 0, 0)
+            } else {
+                // Cold fallback when global budget is exhausted: use VmRSS minus
+                // excess shared pages divided across family size while keeping
+                // status RssShmem intact for DRM unified-memory dedup.
+                let (rss, _, shmem) = status_kb(p);
+                if pids.len() > 1 {
+                    let (_, shr) = statm_kb(p).unwrap_or((rss, 0));
+                    let anon = rss.saturating_sub(shr);
+                    let est = anon.saturating_add(shr / pids.len() as u64);
+                    (None, est, shmem.min(est))
+                } else {
+                    (None, rss, shmem)
+                }
+            }
+        })
+        .collect();
+    family_mem_kb_from(&samples, drm_kb)
+}
+
 fn pss_kb(pid: u64) -> Option<u64> {
     with_pid(pid, |e| {
         *e.pss.get_or_insert_with(|| {
@@ -1324,6 +1542,10 @@ fn reconcile_pure(m: &Marker, scope: impl Fn(&str) -> Seen, pid: impl Fn(u64, u6
 /// Reconcile frozen.json with the kernel (under the state lock), so a
 /// stale entry can never keep the ANR dialog off forever.
 fn reconcile_markers() {
+    // Fast path: skip flock when frozen.json does not exist or is empty.
+    if matches!(marker_load(), Some(m) if m.scopes.is_empty() && m.pids.is_empty()) {
+        return;
+    }
     let Some(_g) = state_lock() else { return };
     let Some(m) = marker_load() else { return };
     if m.scopes.is_empty() && m.pids.is_empty() {
@@ -1988,27 +2210,6 @@ pub fn uma_gpu_mb() -> u64 {
     total_bytes / (1024 * 1024)
 }
 
-/// Cumulative PSI `(some_total_us, full_total_us)` from `/proc/pressure/memory`.
-pub fn mem_psi_totals() -> (u64, u64) {
-    let mut some = 0u64;
-    let mut full = 0u64;
-    if let Some(p) = read_trim("/proc/pressure/memory") {
-        for line in p.lines() {
-            for tok in line.split_whitespace() {
-                if let Some(v) = tok.strip_prefix("total=") {
-                    let n = v.parse::<u64>().unwrap_or(0);
-                    if line.starts_with("some") {
-                        some = n;
-                    } else if line.starts_with("full") {
-                        full = n;
-                    }
-                }
-            }
-        }
-    }
-    (some, full)
-}
-
 fn zswap_status() -> (bool, bool, bool) {
     // (kernel supports it, currently enabled, swap already zram-backed)
     // Omarchy stock ships swap-on-zram with zswap deliberately OFF: zram
@@ -2173,8 +2374,8 @@ fn effective_avail_pct(total_mb: u64, avail_mb: u64, swap_free_mb: u64, zram_bac
     effective_avail_pct_with_ratio(total_mb, avail_mb, swap_free_mb, zram_backed, psi_some, 2.0)
 }
 
-/// (mem_total_mb, mem_avail_mb, psi_some_avg10, psi_full_avg10, swap_total_mb, swap_used_mb)
-fn mem_info() -> (u64, u64, f64, f64, u64, u64) {
+/// (mem_total_mb, mem_avail_mb, psi_some_avg10, psi_full_avg10, swap_total_mb, swap_used_mb, psi_some_total_us, psi_full_total_us)
+fn mem_info_full() -> (u64, u64, f64, f64, u64, u64, u64, u64) {
     let mut total = 0;
     let mut avail = 0;
     let mut swap_total = 0;
@@ -2201,15 +2402,26 @@ fn mem_info() -> (u64, u64, f64, f64, u64, u64) {
     }
     let mut psi_some = 0.0;
     let mut psi_full = 0.0;
+    let mut some_us = 0u64;
+    let mut full_us = 0u64;
     if let Some(p) = read_trim("/proc/pressure/memory") {
         for line in p.lines() {
+            let is_some = line.starts_with("some");
+            let is_full = line.starts_with("full");
             for tok in line.split_whitespace() {
                 if let Some(v) = tok.strip_prefix("avg10=") {
                     let n: f64 = v.parse().unwrap_or(0.0);
-                    if line.starts_with("some") {
+                    if is_some {
                         psi_some = n;
-                    } else if line.starts_with("full") {
+                    } else if is_full {
                         psi_full = n;
+                    }
+                } else if let Some(v) = tok.strip_prefix("total=") {
+                    let n: u64 = v.parse().unwrap_or(0);
+                    if is_some {
+                        some_us = n;
+                    } else if is_full {
+                        full_us = n;
                     }
                 }
             }
@@ -2222,7 +2434,15 @@ fn mem_info() -> (u64, u64, f64, f64, u64, u64) {
         psi_full,
         swap_total,
         swap_total.saturating_sub(swap_free),
+        some_us,
+        full_us,
     )
+}
+
+/// (mem_total_mb, mem_avail_mb, psi_some_avg10, psi_full_avg10, swap_total_mb, swap_used_mb)
+fn mem_info() -> (u64, u64, f64, f64, u64, u64) {
+    let (t, a, ps, pf, st, su, _, _) = mem_info_full();
+    (t, a, ps, pf, st, su)
 }
 
 /// Escaped JSON string CONTENT (no quotes), truncated to FIELD_CAP chars,
@@ -2368,7 +2588,11 @@ fn swap_kb(pid: u64) -> u64 {
     status_kb(pid).1
 }
 
-fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64], use_pss: bool) -> Vec<BgRec> {
+fn collect_background_with_cache(
+    by_pid: &BTreeMap<u64, Vec<Win>>,
+    marks: &[u64],
+    mut pss_cache: Option<&mut PssCache>,
+) -> Vec<BgRec> {
     use std::os::unix::fs::MetadataExt;
     let uid = current_uid();
     let self_pid = std::process::id() as u64;
@@ -2426,16 +2650,13 @@ fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64], use_pss: 
                     marks.contains(&biggest) && pid_stopped(biggest),
                 ),
             };
-            // Floor applies only to running rows: a frozen app's RSS can be
-            // squeezed to near zero and the row must NOT vanish. The floor
-            // weighs rss+swap TOGETHER so a fully-swapped sleeper (tiny RSS,
-            // hundreds of MB in swap — the classic idle server) still lists.
-            // Pre-filtering with cheap VmRSS (always >= PSS) skips smaps_rollup
-            // for tiny background processes.
             if rkb + skb < MIN_BG_RSS_KB && !frozen {
                 return None;
             }
-            let mem_kb = if use_pss { family_mem_kb(&pids, 0) } else { rkb };
+            let mem_kb = match pss_cache.as_deref_mut() {
+                Some(cache) => family_mem_kb_cached(&pids, 0, cache),
+                None => rkb,
+            };
             if mem_kb + skb < MIN_BG_RSS_KB && !frozen {
                 return None;
             }
@@ -2454,6 +2675,17 @@ fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64], use_pss: 
     out.sort_by(|a, b| (b.rss_mb + b.swap_mb).cmp(&(a.rss_mb + a.swap_mb)));
     out.truncate(40);
     out
+}
+
+fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64], use_pss: bool) -> Vec<BgRec> {
+    if use_pss {
+        let mut cache = PssCache::load();
+        let out = collect_background_with_cache(by_pid, marks, Some(&mut cache));
+        cache.save();
+        out
+    } else {
+        collect_background_with_cache(by_pid, marks, None)
+    }
 }
 
 fn windowed_set_contains(by_pid: &BTreeMap<u64, Vec<Win>>, pid: u64) -> bool {
@@ -2495,13 +2727,17 @@ fn system_groups(by_pid: &BTreeMap<u64, Vec<Win>>) -> Vec<(BgRec, Vec<u64>)> {
         if md.uid() == uid {
             continue; // ours: already listed under Apps/Background
         }
+        // Fast lockless kthread skip: kernel threads carry VmSize=0 in statm,
+        // avoiding ~420 wasted /proc/PID/comm + /proc/PID/status opens per tick.
+        let Some((r, _)) = statm_kb(pid) else {
+            continue;
+        };
+        if r == 0 {
+            continue;
+        }
         let c = comm(pid);
         if EXCLUDE_COMMS.contains(&c.as_str()) || windowed_comms.contains(&c) {
             continue;
-        }
-        let r = rss_kb(pid);
-        if r == 0 {
-            continue; // kernel threads carry no RSS
         }
         let g = groups.entry(c).or_insert((0, Vec::new()));
         g.0 += r;
@@ -2541,6 +2777,7 @@ fn cmd_state(brief: bool) {
 
     let our_marks = marker_pids();
     let our_units = marker_units();
+    let mut pss_cache = if brief { None } else { Some(PssCache::load()) };
     let mut apps = Vec::new();
     for (pid, wins) in &by_pid {
         let c = comm(*pid);
@@ -2554,6 +2791,8 @@ fn cmd_state(brief: bool) {
         let drm_kb = if brief { 0 } else { drm_family_kb(&family) };
         let rss_total_kb: u64 = if brief {
             family.iter().map(|p| rss_kb(*p)).sum()
+        } else if let Some(cache) = pss_cache.as_mut() {
+            family_mem_kb_cached(&family, drm_kb, cache)
         } else {
             family_mem_kb(&family, drm_kb)
         };
@@ -2621,7 +2860,14 @@ fn cmd_state(brief: bool) {
     }
     out.push(']');
 
-    let background = if brief { Vec::new() } else { collect_background(&by_pid, &our_marks, true) };
+    let background = if brief {
+        Vec::new()
+    } else {
+        collect_background_with_cache(&by_pid, &our_marks, pss_cache.as_mut())
+    };
+    if let Some(cache) = pss_cache.as_ref() {
+        cache.save();
+    }
     let mut bg_json = String::from("\"background\":[");
     let mut first = true;
     for b in &background {
@@ -2703,7 +2949,7 @@ fn cmd_state(brief: bool) {
         .map(|c| c.to_json().to_string())
         .unwrap_or_else(|| "null".to_string());
     let swap_disk_used = disk_swap_used_mb();
-    let uma_gpu = if brief { 0 } else { uma_gpu_mb() };
+    let uma_gpu = uma_gpu_mb();
     let (avail_pct, critical) = pressure(total, avail, psi, psi_full);
     let eff_avail_pct = effective_avail_pct_with_ratio(total, avail, zram_free_mb(), zram_backed, psi, comp_ratio);
     let now_json = match now_from_history() {
@@ -3271,6 +3517,7 @@ fn cmd_kill_pid(t: Target) {
 
 // ---------- live history (written by `watch`, read by state/history) ----------
 const HISTORY: &str = "history.json";
+const PSS_CACHE: &str = "pss_cache.json";
 const PREFS: &str = "prefs.json";
 const EMPTY_HISTORY: &str = "{\"ts\":[],\"cpu\":[],\"mem\":[],\"gpu\":null,\"cores\":[],\"apps\":{}}";
 
@@ -3379,7 +3626,22 @@ fn pref_value(kind: &str, value: &str) -> Option<Value> {
 /// Prefs as stored, keeping only known keys with values of the right shape
 /// (the file is re-validated on every read, never echoed raw).
 fn read_prefs() -> Value {
-    let raw = state_dir().and_then(|d| d.read_string(PREFS)).unwrap_or_default();
+    thread_local! {
+        static PREFS_MEMO: std::cell::RefCell<Option<(Option<(u64, i64, i64, u64)>, Value)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let dir = state_dir();
+    let meta_key = dir.as_ref().and_then(|d| d.meta_key(PREFS));
+    let hit = PREFS_MEMO.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(k, _)| *k == meta_key)
+            .map(|(_, v)| v.clone())
+    });
+    if let Some(v) = hit {
+        return v;
+    }
+    let raw = dir.and_then(|d| d.read_string(PREFS)).unwrap_or_default();
     let v = json::from_str(&raw).unwrap_or(Value::Null);
     let mut out = json!({});
     for (k, kind) in PREF_KEYS {
@@ -3408,6 +3670,7 @@ fn read_prefs() -> Value {
             out[*k] = x.clone();
         }
     }
+    PREFS_MEMO.with(|c| *c.borrow_mut() = Some((meta_key, out.clone())));
     out
 }
 
@@ -3530,46 +3793,56 @@ impl Hist {
     }
 
     fn to_json(&self) -> String {
-        let f32s = |v: &[f32]| {
-            v.iter()
-                .map(|x| format!("{x:.1}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        let cores: Vec<String> = self
-            .cores
-            .iter()
-            .map(|c| format!("[{}]", f32s(c)))
-            .collect();
-        let apps: Vec<String> = self
-            .apps
-            .iter()
-            .map(|(k, (rss, cpu))| {
-                format!(
-                    "\"{}\":{{\"rss\":[{}],\"cpu\":[{}]}}",
-                    json_escape(k),
-                    f32s(rss),
-                    f32s(cpu)
-                )
-            })
-            .collect();
-        format!(
-            "{{\"ts\":[{}],\"cpu\":[{}],\"mem\":[{}],\"gpu\":null,\"cores\":[{}],\"apps\":{{{}}}}}",
-            self.ts
-                .iter()
-                .map(|t| t.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-            f32s(&self.cpu),
-            f32s(&self.mem),
-            cores.join(","),
-            apps.join(",")
-        )
+        use std::fmt::Write as _;
+        fn push_f32s(out: &mut String, v: &[f32]) {
+            for (i, &x) in v.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{x:.1}");
+            }
+        }
+        let mut out = String::with_capacity(4096 + self.apps.len() * 512);
+        out.push_str("{\"ts\":[");
+        for (i, &t) in self.ts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{t}");
+        }
+        out.push_str("],\"cpu\":[");
+        push_f32s(&mut out, &self.cpu);
+        out.push_str("],\"mem\":[");
+        push_f32s(&mut out, &self.mem);
+        out.push_str("],\"gpu\":null,\"cores\":[");
+        for (i, c) in self.cores.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('[');
+            push_f32s(&mut out, c);
+            out.push(']');
+        }
+        out.push_str("],\"apps\":{");
+        for (i, (k, (rss, cpu))) in self.apps.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&json_escape(k));
+            out.push_str("\":{\"rss\":[");
+            push_f32s(&mut out, rss);
+            out.push_str("],\"cpu\":[");
+            push_f32s(&mut out, cpu);
+            out.push_str("]}");
+        }
+        out.push_str("}}");
+        out
     }
 
     fn write(&self) {
         if let Some(d) = runtime() {
-            let _ = d.write_atomic(HISTORY, self.to_json().as_bytes());
+            let _ = d.write_atomic_fast(HISTORY, self.to_json().as_bytes());
         }
     }
 }
@@ -4266,10 +4539,17 @@ fn notify_autopause_text(name: &str, mb: u64) -> (String, String) {
 }
 
 /// One full history sample: system cpu/mem, per-core, top-8 apps by RSS.
+fn popup_open() -> bool {
+    runtime()
+        .and_then(|d| d.read_capped("popup", 16).ok())
+        .is_some_and(|b| b.starts_with(b"1"))
+}
+
 fn sample_history(
     hist: &mut Hist,
     prev: &mut (u64, u64, Vec<(u64, u64)>),
     prev_apps: &mut BTreeMap<u64, u64>,
+    with_apps: bool,
 ) {
     let st = cpu_times();
     let dt = st.1.saturating_sub(prev.1).max(1);
@@ -4289,6 +4569,16 @@ fn sample_history(
     } else {
         0.0
     };
+
+    if !with_apps {
+        // Card closed: keep global CPU/RAM/per-core sparklines (< 0.1 ms) and
+        // clear prev_apps so reopening never divides a multi-minute jiffy delta
+        // by a 2 s tick into a false CPU spike.
+        prev_apps.clear();
+        hist.push(cpu, mem_pct, core_pcts, Vec::new());
+        hist.write();
+        return;
+    }
 
     let mons = monitors();
     let mut by_pid: BTreeMap<u64, Vec<Win>> = BTreeMap::new();
@@ -4572,7 +4862,11 @@ fn cmd_watch(lifeline: bool) {
     let mut reaper = anr::DialogReaper::default();
     let mut last_sweep: Option<std::time::Instant> = None;
     let mut anr_mode = pref_str("anrMode", "auto");
-    let mut tick = 0u32;
+    let boot_now = std::time::Instant::now();
+    let mut next_gov = boot_now;
+    let mut next_hist = boot_now + std::time::Duration::from_secs(2);
+    let mut next_anr_log = boot_now;
+    let mut was_popup_open = popup_open();
 
     // Event-driven focus wakeup via Hyprland socket2: un-naps focused apps in
     // < 1 ms instead of waiting for the 2 s governor tick, and immediately
@@ -4609,23 +4903,29 @@ fn cmd_watch(lifeline: bool) {
         });
 
     let handle_focus_wakeup = |gov: &mut governor::Governor, auto_paused: &mut Vec<AutoPause>, last_frozen: &mut BTreeMap<String, std::time::Instant>| {
-        if let FocusState::Window(pid) = focus_state() {
-            gov.on_focus(pid);
-            if !auto_paused.is_empty() {
-                let cg = proc_cgroup(pid).map(|(c, _)| c);
-                let cname = comm(pid);
-                if let Some(idx) = auto_paused.iter().position(|ap| {
-                    ap.name == cname
-                        || ap.owned.pids.iter().any(|(p, _)| *p == pid)
-                        || cg.as_ref().is_some_and(|c| ap.owned.scopes.iter().any(|s| s == c))
-                }) {
-                    last_frozen.remove(&auto_paused[idx].name);
-                    if auto_paused[idx].resume() {
-                        let paused = auto_paused.remove(idx);
-                        eprintln!("watch: user focused {} — resumed immediately", paused.name);
+        match focus_state() {
+            FocusState::Window(pid) => {
+                gov.on_focus(pid);
+                if !auto_paused.is_empty() {
+                    let cg = proc_cgroup(pid).map(|(c, _)| c);
+                    let cname = comm(pid);
+                    if let Some(idx) = auto_paused.iter().position(|ap| {
+                        ap.name == cname
+                            || ap.owned.pids.iter().any(|(p, _)| *p == pid)
+                            || cg.as_ref().is_some_and(|c| ap.owned.scopes.iter().any(|s| s == c))
+                    }) {
+                        last_frozen.remove(&auto_paused[idx].name);
+                        if auto_paused[idx].resume() {
+                            let paused = auto_paused.remove(idx);
+                            eprintln!("watch: user focused {} — resumed immediately", paused.name);
+                        }
                     }
                 }
             }
+            FocusState::Empty => {
+                gov.on_unfocus();
+            }
+            FocusState::Unknown => {}
         }
     };
 
@@ -4634,14 +4934,22 @@ fn cmd_watch(lifeline: bool) {
             release_everything();
             std::process::exit(0);
         }
-        let (total, avail, psi_some, psi_full, _, _) = mem_info();
-        let (psi_some_us, psi_full_us) = mem_psi_totals();
+        let loop_now = std::time::Instant::now();
+        let gov_due = loop_now >= next_gov;
+        if gov_due {
+            next_gov = loop_now + std::time::Duration::from_secs(2);
+        }
+        let anr_log_due = loop_now >= next_anr_log;
+        if anr_log_due {
+            next_anr_log = loop_now + std::time::Duration::from_secs(10);
+        }
+        let (total, avail, psi_some, psi_full, _, _, psi_some_us, psi_full_us) = mem_info_full();
         gov.sample_fast(total, avail, psi_some_us, psi_full_us);
         let (pct, mut crit) = pressure(total, avail, psi_some, psi_full);
         let mem_crit = crit;
-        // Governor every 2s: squeeze background work early so the freeze
-        // below stays a last resort.
-        if tick % 4 == 0 {
+        // Governor every 2s (explicit Instant deadline — immune to calm sleep cadence):
+        // squeeze background work early so the freeze below stays a last resort.
+        if gov_due {
             anr_mode = pref_str("anrMode", "auto");
             gov.tick(pct, psi_some);
         }
@@ -4687,33 +4995,33 @@ fn cmd_watch(lifeline: bool) {
         let policy_want = anr_policy.want(anr::busy(gov.level(), crit, frozen_any), std::time::Instant::now());
         let want_anr_off = anr::want_suppress(&anr_mode, policy_want);
         if want_anr_off {
-            if !anr_guard.suppressed() || tick % 4 == 0 {
+            if !anr_guard.suppressed() || gov_due {
                 let was = anr_guard.suppressed();
                 let ok = anr_guard.suppress();
                 if ok && !was {
                     eprintln!("watch: ANR dialog suppressed");
-                } else if !ok && (was || tick % 20 == 0) {
+                } else if !ok && (was || anr_log_due) {
                     eprintln!("watch: ANR dialog not verified off yet; retrying");
                 }
             }
         } else if let Some(min_pings) = anr::idle_pings(&anr_mode, total) {
-            if anr_guard.suppressed() || tick % 4 == 0 {
+            if anr_guard.suppressed() || gov_due {
                 let was = anr_guard.suppressed();
                 if anr_guard.tolerate_if(min_pings, nothing_frozen) && was {
                     eprintln!("watch: ANR dialog set to tolerant ({min_pings} pings)");
                 }
             }
         } else {
-            if tick % 4 == 0 {
+            if gov_due {
                 anr_guard.resync();
             }
-            if (anr_guard.suppressed() || (tick % 4 == 0 && anr_guard.has_saved()))
+            if (anr_guard.suppressed() || (gov_due && anr_guard.has_saved()))
                 && anr_guard.restore_if(nothing_frozen)
             {
                 eprintln!("watch: ANR dialog restored");
             }
         }
-        if anr_guard.suppressed() && tick % 4 == 0 {
+        if anr_guard.suppressed() && gov_due {
             reaper.sweep();
         }
         let healthy = recovery_healthy(total, pct, psi_some, psi_full, cpu_now, cpu_max,
@@ -4748,7 +5056,6 @@ fn cmd_watch(lifeline: bool) {
                     auto_paused.push(paused);
                     frozen_this_episode += 1;
                     hits = 0;
-                    tick += 1;
                     nap(2000);
                     continue;
                 }
@@ -4769,13 +5076,25 @@ fn cmd_watch(lifeline: bool) {
                 }
             }
         }
-        tick += 1;
-        if tick % 4 == 0 {
-            sample_history(&mut hist, &mut prev_stat, &mut prev_apps);
+        let pop = popup_open();
+        let after_now = std::time::Instant::now();
+        if after_now >= next_hist || (pop && !was_popup_open) {
+            next_hist = after_now + std::time::Duration::from_secs(2);
+            sample_history(&mut hist, &mut prev_stat, &mut prev_apps, pop);
         }
-        // Sleep up to 500 ms, waking immediately on Hyprland focus events so
-        // napped or auto-paused apps wake in < 1 ms instead of waiting 2 s.
-        let wake_at = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        was_popup_open = pop;
+        // Sleep until the next deadline, waking immediately (< 1 ms) on Hyprland
+        // focus events. Explicit Instant deadlines guarantee gov.tick() and
+        // sample_history() keep exact 2.0 s cadence while cutting idle wakeups
+        // from 10 Hz (100 ms slices) to 1 Hz when calm and card closed.
+        let calm_idle = gov.level() == governor::Level::Calm
+            && hits == 0
+            && auto_paused.is_empty()
+            && !crit
+            && cpu_max == 0.0
+            && !pop;
+        let max_sleep = std::time::Duration::from_millis(if calm_idle { 1000 } else { 500 });
+        let wake_at = (after_now + max_sleep).min(next_gov).min(next_hist);
         loop {
             if stopping() {
                 break;
@@ -4784,7 +5103,7 @@ fn cmd_watch(lifeline: bool) {
             if now >= wake_at {
                 break;
             }
-            let step = (wake_at - now).min(std::time::Duration::from_millis(100));
+            let step = (wake_at - now).min(std::time::Duration::from_millis(500));
             match focus_rx.recv_timeout(step) {
                 Ok(()) => {
                     // Drain bursts of simultaneous workspace+activewindow events.
@@ -6077,5 +6396,35 @@ Pss_Shmem:           376 kB
         assert_eq!(clean.get("obsidian").map(String::as_str), Some("pin"));
         assert!(!clean.contains_key("bash"));
         assert!(!clean.contains_key("firefox"));
+    }
+
+    #[test]
+    fn v08_statm_and_pss_cache_estimation() {
+        let pid = std::process::id() as u64;
+        assert!(super::page_size_kb() >= 4);
+        let (rss_kb, shared_kb) = super::statm_kb(pid).expect("own statm readable");
+        assert!(rss_kb > 0);
+        assert!(shared_kb <= rss_kb);
+        assert!(!super::is_kthread_statm(pid));
+
+        let mut cache = super::PssCache {
+            entries: std::collections::BTreeMap::new(),
+            refreshes_left: 1,
+            dirty: false,
+            now_s: 100,
+        };
+        let est1 = cache.estimate_pss_kb(pid, true).expect("first estimate");
+        assert!(est1 > 0);
+        cache.refreshes_left = 0;
+        let est2 = cache.estimate_pss_kb(pid, false).expect("cached estimate");
+        assert!(est2 > 0);
+        assert!(est1.abs_diff(est2) <= 4096, "est1={est1} est2={est2}");
+        // CoW anonymous projection never oscillates back to full RSS.
+        assert_eq!(super::PssCache::project_pss(200_000, 200_000, 11_000), 11_000);
+        assert_eq!(super::PssCache::project_pss(205_000, 200_000, 11_000), 16_000);
+        assert_eq!(super::PssCache::project_pss(180_000, 200_000, 11_000), 0);
+        // Future timestamp (backward clock step) is treated as stale.
+        assert!(!cache.entry_fresh(200, 100_000, 100_000));
+        assert!(cache.entry_fresh(95, 100_000, 100_000));
     }
 }
