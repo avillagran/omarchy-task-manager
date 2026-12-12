@@ -392,13 +392,14 @@ BarWidget {
   readonly property string rustPath: root.binDir + "/task-manager-launch.sh"
   readonly property string lightPath: root.binDir + "/task-manager-light.sh"
   readonly property string buildPath: root.binDir + "/task-manager-build.sh"
+  readonly property string updateCheckPath: root.binDir + "/task-manager-update-check.py"
 
   // --- engines --------------------------------------------------------------
   // Light: bin/task-manager.py on the stock Python, nothing to build; it runs
   // every command from the first second. Full: the Rust engine built locally
   // from bin/task-manager-rs (offline, locked; a no-op when the binary already
-  // matches the source), which adds the memory governor and keeps per-app
-  // history while the card is closed. Both speak the same commands and JSON.
+  // matches the source), which adds the low-overhead memory governor and keeps
+  // global CPU/memory history while the card is closed. Both speak the same commands and JSON.
   // engineState: "checking" → "ready" (Rust built) | "nocargo" | "failed" |
   // "skipped" (the user keeps the light engine).
   property string engineState: "checking"
@@ -548,6 +549,100 @@ BarWidget {
     setPref("monitorSurface", order[(order.indexOf(root.monitorSurface) + 1) % order.length])
   }
   readonly property bool monitorLabels: root.pref("monitorLabels", true) === true
+  readonly property bool checkUpdates: root.pref("checkUpdates", true) !== false
+
+  // --- 4-hour release update checker (opt-out in Settings) -----------------
+  // Queries raw.githubusercontent.com manifest.json with ETag/304 every 4h,
+  // caches under ~/.cache/omarchy-task-manager/update-check.json, notifies
+  // once per new version, and delegates upgrades to `omarchy plugin update`.
+  property bool updateAvailable: false
+  property string updateCurrent: ""
+  property string updateLatest: ""
+  property bool canOmarchyUpdate: false
+  property bool updateChecking: false
+  property bool updateCheckedOnce: false
+  property bool updateCheckForce: false
+  property bool updateRunning: false
+  property string updateError: ""
+  function safeSemver(s) {
+    return (typeof s === "string" && /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(s)) ? s : ""
+  }
+  function runUpdateCheck(force) {
+    if (updateCheckProc.running) return
+    if (!force && !root.checkUpdates) return
+    root.updateCheckForce = !!force
+    root.updateChecking = true
+    var argv = ["/usr/bin/python3", "-I", "-S", root.updateCheckPath]
+    if (force) argv.push("--force")
+    if (root.checkUpdates && root.i18n && root.i18n["en"]) {
+      argv.push("--notify-title", root.tr("updateNotifyTitle"))
+      argv.push("--notify-body", root.tr("updateNotifyBody"))
+    }
+    updateCheckProc.command = root.capped(8192, 10, argv)
+    updateCheckProc.running = true
+  }
+  function runPluginUpdate() {
+    if (!root.canOmarchyUpdate || pluginUpdateProc.running) return
+    root.updateRunning = true
+    root.updateError = ""
+    pluginUpdateProc.running = true
+  }
+  Process {
+    id: pluginUpdateProc
+    // Official Omarchy plugin updater in non-interactive --yes mode:
+    // no raw git diff pager, validates manifest with rollback, reloads shell.
+    command: ["sh", "-c", "set -o pipefail; timeout -k 1 60 omarchy-plugin-update io.github.avillagran.omarchy-task-manager --yes 2>&1 | head -c 4096"]
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var msg = (text || "").trim().split("\n").pop() || ""
+        root.updateError = msg.slice(0, 160)
+      }
+    }
+    onExited: function(code) {
+      root.updateRunning = false
+      if (code === 0) {
+        root.updateError = ""
+        root.runUpdateCheck(true)
+      }
+    }
+  }
+  Process {
+    id: updateCheckProc
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var u = JSON.parse(root.clip(text, 8192) || "{}")
+          var cur = root.safeSemver(u.current)
+          var lat = root.safeSemver(u.latest)
+          if (cur !== "") root.updateCurrent = cur
+          if (lat !== "") root.updateLatest = lat
+          root.canOmarchyUpdate = u.can_update === true
+          root.updateAvailable = u.update_available === true && cur !== "" && lat !== ""
+          root.updateCheckedOnce = true
+        } catch (e) {}
+      }
+    }
+    onExited: root.updateChecking = false
+  }
+  // Wait 30 s after shell start so startup pays zero network cost; then poll every 4h.
+  Timer {
+    id: updateInitTimer
+    interval: 30000
+    repeat: false
+    running: root.checkUpdates
+    onTriggered: root.runUpdateCheck(false)
+  }
+  Timer {
+    id: updatePollTimer
+    interval: 14400000
+    repeat: true
+    running: root.checkUpdates
+    onTriggered: root.runUpdateCheck(false)
+  }
 
   // Card geometry, persisted across sessions.
   property int cardW: parseInt(root.prefs["cardW"] || "560") || 560
@@ -796,44 +891,286 @@ BarWidget {
       onClicked: chip.clicked()
     }
   }
-  // Two-line setting row (title + subtle description) with an On/Off Chip toggle.
-  component ToggleRow: RowLayout {
-    id: trRow
-    property string title: ""
-    property string desc: ""
+  // Smooth animated boolean switch (cloned locally so older shells without
+  // qs.Ui.ToggleSwitch never fail to load). Sharp-theme safe.
+  component PrefSwitch: Rectangle {
+    id: psw
     property bool checked: false
     signal toggled()
+    implicitWidth: 30
+    implicitHeight: 16
+    radius: Style.cornerRadius > 0 ? height / 2 : 0
+    color: checked ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.18)
+                   : root.dimText(pswMa.containsMouse ? 0.14 : 0.08)
+    border.color: checked ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.75)
+                          : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.25)
+    border.width: 1
+    Rectangle {
+      width: 10
+      height: 10
+      y: 3
+      x: psw.checked ? psw.width - width - 3 : 3
+      radius: Style.cornerRadius > 0 ? height / 2 : 0
+      color: psw.checked ? Color.accent : root.dimText(0.55)
+      Behavior on x {
+        NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+      }
+    }
+    MouseArea {
+      id: pswMa
+      anchors.fill: parent
+      anchors.margins: -3
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: psw.toggled()
+    }
+  }
+
+  // Segmented enum selector / sub-tab bar matching the header viewSwitch look.
+  // Constant implicitWidth when fill=true prevents QML layout binding loops.
+  component Seg: Rectangle {
+    id: seg
+    property var options: []
+    property string current: ""
+    property bool fill: false
+    property bool tabBar: false
+    signal picked(string key)
+    readonly property int itemH: tabBar ? 22 : 20
+    implicitWidth: fill ? 120 : (segRow.implicitWidth + 4)
+    implicitHeight: itemH + 4
+    radius: Math.max(0, Style.cornerRadius - 2)
+    color: root.dimText(0.05)
+    border.color: root.dimText(0.13)
+    border.width: 1
+    Row {
+      id: segRow
+      x: 2
+      y: 2
+      spacing: 2
+      Repeater {
+        model: seg.options
+        delegate: Rectangle {
+          id: segItem
+          required property var modelData
+          readonly property bool active: modelData.key === seg.current
+          readonly property int count: Math.max(1, seg.options.length)
+          width: seg.fill
+                 ? Math.max(24, Math.floor((seg.width - 4 - (count - 1) * 2) / count))
+                 : (segLbl.implicitWidth + 16)
+          height: seg.itemH
+          radius: Math.max(0, Style.cornerRadius - 3)
+          color: active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
+                        : (segMa.containsMouse ? root.dimText(0.08) : "transparent")
+          border.color: active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.60) : "transparent"
+          border.width: 1
+          Text {
+            id: segLbl
+            textFormat: Text.PlainText
+            anchors.centerIn: parent
+            width: seg.fill ? Math.max(0, parent.width - 8) : implicitWidth
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
+            text: segItem.modelData.label
+            color: segItem.active ? Color.accent : root.dimText(segMa.containsMouse ? 0.95 : 0.72)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: segItem.active
+          }
+          MouseArea {
+            id: segMa
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: if (!segItem.active) seg.picked(segItem.modelData.key)
+          }
+        }
+      }
+    }
+  }
+
+  // Value-left numeric stepper (`value [−][+]`) so buttons stay stationary when
+  // the label width changes (e.g. `50%` ↔ `Desactivado`).
+  component Stepper: Row {
+    id: stp
+    property string valueText: ""
+    property bool canDec: true
+    property bool canInc: true
+    signal decremented()
+    signal incremented()
+    spacing: Style.space(6)
+    Text {
+      textFormat: Text.PlainText
+      anchors.verticalCenter: parent.verticalCenter
+      text: stp.valueText
+      color: Color.accent
+      font.family: root.iconFont
+      font.pixelSize: Style.font.caption
+      font.bold: true
+    }
+    Rectangle {
+      implicitWidth: 48
+      implicitHeight: 24
+      radius: Math.max(0, Style.cornerRadius - 2)
+      color: root.dimText(0.05)
+      border.color: root.dimText(0.13)
+      border.width: 1
+      Row {
+        x: 2
+        y: 2
+        spacing: 0
+        Rectangle {
+          width: 22
+          height: 20
+          radius: Math.max(0, Style.cornerRadius - 3)
+          color: (stp.canDec && decMa.containsMouse) ? root.dimText(0.10) : "transparent"
+          Text {
+            textFormat: Text.PlainText
+            anchors.centerIn: parent
+            text: "−"
+            color: Color.popups.text
+            opacity: stp.canDec ? 0.9 : 0.35
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+          MouseArea {
+            id: decMa
+            anchors.fill: parent
+            enabled: stp.canDec
+            hoverEnabled: true
+            cursorShape: stp.canDec ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: stp.decremented()
+          }
+        }
+        Rectangle {
+          width: 22
+          height: 20
+          radius: Math.max(0, Style.cornerRadius - 3)
+          color: (stp.canInc && incMa.containsMouse) ? root.dimText(0.10) : "transparent"
+          Text {
+            textFormat: Text.PlainText
+            anchors.centerIn: parent
+            text: "+"
+            color: Color.popups.text
+            opacity: stp.canInc ? 0.9 : 0.35
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+          MouseArea {
+            id: incMa
+            anchors.fill: parent
+            enabled: stp.canInc
+            hoverEnabled: true
+            cursorShape: stp.canInc ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: stp.incremented()
+          }
+        }
+      }
+    }
+  }
+
+  // Unified setting row (title + optional description + right-aligned control slot).
+  component PrefRow: RowLayout {
+    id: prow
+    property string title: ""
+    property string desc: ""
+    property color descColor: root.dimText(0.60)
+    property bool boldTitle: false
+    default property alias trailing: trailRow.data
     width: parent ? parent.width : 0
+    implicitHeight: Math.max(24, Math.max(prowText.implicitHeight, trailRow.implicitHeight))
     spacing: Style.space(8)
     ColumnLayout {
+      id: prowText
       Layout.fillWidth: true
+      Layout.alignment: Qt.AlignVCenter
       spacing: 1
       Text {
         textFormat: Text.PlainText
         Layout.fillWidth: true
-        text: trRow.title
+        text: prow.title
         color: Color.popups.text
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
-        font.bold: true
+        font.bold: prow.boldTitle
         wrapMode: Text.WordWrap
       }
       Text {
         textFormat: Text.PlainText
-        visible: trRow.desc !== ""
+        visible: prow.desc !== ""
         Layout.fillWidth: true
-        text: trRow.desc
-        color: root.dimText(0.60)
+        text: prow.desc
+        color: prow.descColor
         font.family: Style.font.family
         font.pixelSize: Style.font.caption - 1
         wrapMode: Text.WordWrap
       }
     }
-    Chip {
+    Row {
+      id: trailRow
       Layout.alignment: Qt.AlignVCenter
-      label: trRow.checked ? root.tr("prefsOn") : root.tr("prefsOff")
-      active: trRow.checked
-      onClicked: trRow.toggled()
+      spacing: Style.space(6)
+    }
+  }
+
+  // Subtle grouped settings card reusing the Performance Lab surface language.
+  component PrefCard: Rectangle {
+    id: pcard
+    property string title: ""
+    property string hint: ""
+    property bool accentTitle: false
+    default property alias content: pcardCol.data
+    width: parent ? parent.width : 0
+    implicitHeight: pcardWrap.implicitHeight + Style.space(16)
+    radius: Math.max(0, Style.cornerRadius - 2)
+    color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
+    border.color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.14)
+    border.width: 1
+    Column {
+      id: pcardWrap
+      width: parent.width - Style.space(16)
+      anchors.centerIn: parent
+      spacing: Style.space(6)
+      RowLayout {
+        visible: pcard.title !== "" || pcard.hint !== ""
+        width: parent.width
+        spacing: Style.space(6)
+        Text {
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: pcard.title
+          color: pcard.accentTitle ? Color.accent : Qt.darker(Color.popups.text, 1.4)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+        Text {
+          textFormat: Text.PlainText
+          visible: pcard.hint !== ""
+          text: pcard.hint
+          color: root.dimText(0.55)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption - 1
+        }
+      }
+      Column {
+        id: pcardCol
+        width: parent.width
+        spacing: Style.space(6)
+      }
+    }
+  }
+
+  // Two-line setting row (title + subtle description) with a PrefSwitch toggle.
+  component ToggleRow: PrefRow {
+    id: trRow
+    property bool checked: false
+    signal toggled()
+    boldTitle: true
+    PrefSwitch {
+      checked: trRow.checked
+      onToggled: trRow.toggled()
     }
   }
   // Clickable column title; fixed trailing arrow slot keeps right-aligned
@@ -1792,6 +2129,9 @@ BarWidget {
   property int selIdx: -1
   // Gear panel: shortcut, watchdog thresholds, display toggles.
   property bool prefsOpen: false
+  property string prefsTab: "general"
+  onPrefsOpenChanged: if (prefsOpen && typeof prefsFlick !== "undefined") prefsFlick.contentY = 0
+  onPrefsTabChanged: if (typeof prefsFlick !== "undefined") prefsFlick.contentY = 0
 
   // Cursor in popup-window coordinates, for the mascot's subtle look-at.
   // Fed by the popup's full-screen hover area and the card interceptor.
@@ -1827,6 +2167,20 @@ BarWidget {
       }
       ev.accepted = true; return
     }
+    if (root.prefsOpen) {
+      var pTabs = ["general", "memory", "lab", "hyprland"]
+      if (ev.key === Qt.Key_1) { root.prefsTab = pTabs[0]; ev.accepted = true; return }
+      if (ev.key === Qt.Key_2) { root.prefsTab = pTabs[1]; ev.accepted = true; return }
+      if (ev.key === Qt.Key_3) { root.prefsTab = pTabs[2]; ev.accepted = true; return }
+      if (ev.key === Qt.Key_4) { root.prefsTab = pTabs[3]; ev.accepted = true; return }
+      if (ev.key === Qt.Key_Tab || ev.key === Qt.Key_Backtab) {
+        var idx = pTabs.indexOf(root.prefsTab)
+        if (idx < 0) idx = 0
+        var step = (ev.key === Qt.Key_Backtab || (ev.modifiers & Qt.ShiftModifier)) ? -1 : 1
+        root.prefsTab = pTabs[(idx + step + pTabs.length) % pTabs.length]
+        ev.accepted = true; return
+      }
+    }
     if (ev.key === Qt.Key_1 && !root.prefsOpen) { root.activeTab = "processes"; ev.accepted = true; return }
     if (ev.key === Qt.Key_2 && !root.prefsOpen) { root.activeTab = "gpus"; ev.accepted = true; return }
     if (ev.key === Qt.Key_3 && !root.prefsOpen) { root.activeTab = "fps"; ev.accepted = true; return }
@@ -1840,6 +2194,7 @@ BarWidget {
       if (root.prefsOpen) root.readKeybind()
       ev.accepted = true; return
     }
+    if (root.prefsOpen) return
     if (root.activeTab === "gpus" && !root.prefsOpen
         && (ev.key === Qt.Key_Left || ev.key === Qt.Key_Right)) {
       root.cycleGpu(ev.key === Qt.Key_Right ? 1 : -1)
@@ -2782,7 +3137,7 @@ BarWidget {
 
         // Visual system monitors launcher strip (toggle independent 100% graphic windows).
         Rectangle {
-          visible: root.monitorsDrawerOpen
+          visible: root.monitorsDrawerOpen && !root.prefsOpen
           Layout.fillWidth: true
           implicitHeight: monCol.implicitHeight + Style.space(12)
           radius: Style.cornerRadius - 2
@@ -2838,11 +3193,107 @@ BarWidget {
           }
         }
 
+        // Persistent update banner: visible across all tabs whenever a newer
+        // semver release is available on main (no dismiss button until updated).
+        Rectangle {
+          id: updateBanner
+          visible: root.updateAvailable && root.checkUpdates && !root.prefsOpen
+          Layout.fillWidth: true
+          implicitHeight: updateRow.implicitHeight + Style.space(14)
+          color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
+          border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.6)
+          border.width: 1
+          radius: Style.cornerRadius - 2
+
+          RowLayout {
+            id: updateRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(10)
+            spacing: Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              text: "\uF019"
+              color: Color.accent
+              font.family: root.iconFont
+              font.pixelSize: Style.font.subtitle
+            }
+
+            Column {
+              Layout.fillWidth: true
+              spacing: 2
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                text: root.trFmt("updateBanner", root.updateLatest, root.updateCurrent)
+                color: Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                wrapMode: Text.WordWrap
+              }
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: !root.canOmarchyUpdate
+                text: root.tr("updateManualHint")
+                color: root.dimText(0.75)
+                font.family: root.iconFont
+                font.pixelSize: Style.font.caption - 1
+                wrapMode: Text.WordWrap
+              }
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: root.updateError !== "" && !root.updateRunning
+                text: root.trFmt("updateFailed", root.updateError)
+                color: Color.urgent
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption - 1
+                wrapMode: Text.WordWrap
+              }
+            }
+
+            Rectangle {
+              id: updateActionBtn
+              visible: root.canOmarchyUpdate
+              implicitWidth: updateActionLbl.implicitWidth + Style.space(16)
+              implicitHeight: 26
+              radius: 6
+              opacity: root.updateRunning ? 0.65 : 1.0
+              color: updateActionMa.containsMouse && !root.updateRunning
+                     ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.92)
+                     : Color.accent
+              Text {
+                id: updateActionLbl
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: root.updateRunning ? root.tr("updateUpdating") : root.tr("updateBtn")
+                color: Color.popups.background
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              MouseArea {
+                id: updateActionMa
+                anchors.fill: parent
+                enabled: !root.updateRunning
+                hoverEnabled: true
+                cursorShape: root.updateRunning ? Qt.BusyCursor : Qt.PointingHandCursor
+                onClicked: root.runPluginUpdate()
+              }
+            }
+          }
+        }
+
         // Unified Memory + Live Governor HUD: fixed height (no layout jumps
         // under the cursor on 2s polls), stacked apps | cache | free bar,
         // and one scannable status line with full telemetry on hover.
         ColumnLayout {
-          visible: root.activeTab === "processes" || root.prefsOpen
+          visible: root.activeTab === "processes" && !root.prefsOpen
           Layout.fillWidth: true
           Layout.fillHeight: false
           spacing: Style.space(6)
@@ -3175,9 +3626,25 @@ BarWidget {
           }
         }
 
-        // --- preferences panel (gear): everything configurable lives here --
-        // Replaces the process list while open; Esc backs out to the list.
-        // Scrollable + clipped so smaller cards never paint prefs over footer.
+        // --- preferences panel (gear): 4 compact tabbed pages -------------
+        // Pinned sub-tab bar stays stationary while each page fits without
+        // scrolling (Flickable stays as a safety net for long locales).
+        Seg {
+          id: prefsTabBar
+          visible: root.prefsOpen
+          Layout.fillWidth: true
+          fill: true
+          tabBar: true
+          current: root.prefsTab
+          options: [
+            { key: "general",  label: root.tr("prefsTabGeneral") },
+            { key: "memory",   label: root.tr("prefsTabMemory") },
+            { key: "lab",      label: root.tr("prefsTabLab") },
+            { key: "hyprland", label: "Hyprland" }
+          ]
+          onPicked: function(k) { root.prefsTab = k }
+        }
+
         Flickable {
           id: prefsFlick
           visible: root.prefsOpen
@@ -3194,624 +3661,488 @@ BarWidget {
             width: prefsFlick.width - (prefsFlick.contentHeight > prefsFlick.height ? 8 : 0)
             spacing: Style.space(8)
 
-          // Engine choice: light (Python, nothing to build) or full (Rust,
-          // built locally when cargo is installed).
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(6)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("engineLabel")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              font.bold: true
-            }
-            Chip {
-              label: root.tr("engineLightName")
-              active: !root.engineFull
-              onClicked: root.chooseEngine(true)
-            }
-            Chip {
-              label: root.tr("engineFullName")
-              active: root.engineFull
-              onClicked: root.chooseEngine(false)
-            }
-          }
-          Text {
-            textFormat: Text.PlainText
-            width: parent.width
-            text: root.engineFull ? root.tr("engineFullNote")
-                  : root.lightChosen ? root.tr("engineLightNote")
-                  : root.engineState === "checking" ? root.tr("engineBuilding")
-                  : root.engineState === "nocargo" ? root.tr("engineNoCargo")
-                  : root.tr("engineFailed")
-            color: Qt.darker(Color.popups.text, 1.4)
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption - 1
-            wrapMode: Text.WordWrap
-          }
-
-          // Optional Hyprland snippets: the plugin never edits the user's
-          // config. "Copy" puts the line on the clipboard; the user pastes it
-          // into ~/.config/hypr/bindings.lua. Status comes from Hyprland.
-          Text {
-            textFormat: Text.PlainText
-            width: parent.width
-            text: root.tr("prefsSnippetHint")
-            color: Qt.darker(Color.popups.text, 1.5)
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption - 1
-            wrapMode: Text.WordWrap
-          }
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsKeybind")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Text {
-              textFormat: Text.PlainText
-              text: "SUPER+SHIFT+T"
-              color: root.keybindOn ? Color.accent : Qt.darker(Color.popups.text, 1.5)
-              font.family: root.iconFont
-              font.pixelSize: Style.font.caption
-            }
-            Button {
-              iconText: root.keybindOn ? root.tr("remove") : root.tr("apply")
-              bordered: true
-              onClicked: root.configure("show", root.keybindOn ? "remove" : "apply")
-            }
-          }
-
-          // Emergency shortcut: forced shell reset, handled by Hyprland so it
-          // works even when this shell is too frozen to click.
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            visible: root.launcherPathSafe
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsResetKeybind")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Text {
-              textFormat: Text.PlainText
-              text: "SUPER+CTRL+SHIFT+DEL"
-              color: root.resetKeybindOn ? "#ff6b60" : Qt.darker(Color.popups.text, 1.5)
-              font.family: root.iconFont
-              font.pixelSize: Style.font.caption
-            }
-            Button {
-              iconText: root.resetKeybindOn ? root.tr("remove") : root.tr("apply")
-              bordered: true
-              onClicked: root.configure("reset", root.resetKeybindOn ? "remove" : "apply")
-            }
-          }
-
-          // Veils over paused windows: need the window rule first.
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsVeils")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Button {
-              iconText: root.tr("applyRule")
-              bordered: true
-              onClicked: root.configure("veil", "apply")
-            }
-            Button {
-              iconText: root.veilsOn ? root.tr("prefsOn") : root.tr("prefsOff")
-              bordered: true
-              onClicked: root.setPref("veils", !root.veilsOn)
-            }
-          }
-
-          // Watchdog + memory governor (runs inside this shell).
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsWatchdog")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Button {
-              iconText: root.pref("watchdog", true) ? root.tr("prefsOn") : root.tr("prefsOff")
-              bordered: true
-              onClicked: root.setPref("watchdog", !root.pref("watchdog", true))
-            }
-          }
-
-          // Memory governor profile (rootless per-cgroup zram reclaim policy).
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsGovProfile")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Button {
-              iconText: root.tr("gov_" + root.governorProfile)
-              bordered: true
-              onClicked: root.cycleGovernorProfile()
-            }
-          }
-
-          // Fine-grained governor sub-toggles (hidden when governor is off).
-          RowLayout {
-            visible: root.governorProfile !== "off"
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsGovReclaim")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Button {
-              iconText: root.govReclaim ? root.tr("prefsOn") : root.tr("prefsOff")
-              bordered: true
-              onClicked: root.setPref("govReclaim", !root.govReclaim)
-            }
-          }
-
-          RowLayout {
-            visible: root.governorProfile !== "off"
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsGovAppNap")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Button {
-              iconText: root.govAppNap ? root.tr("prefsOn") : root.tr("prefsOff")
-              bordered: true
-              onClicked: root.setPref("govAppNap", !root.govAppNap)
-            }
-          }
-
-          RowLayout {
-            visible: root.governorProfile !== "off"
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsGovSessionBoost")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Button {
-              iconText: root.tr("boost_" + root.govSessionBoost)
-              bordered: true
-              onClicked: root.cycleSessionBoost()
-            }
-          }
-
-          // Performance Lab: v0.6 runtime tuning toggles for live A/B benchmarking
-          // + compact 1-line Runtime Stack status strip.
-          Rectangle {
-            id: perfLabCard
-            width: parent.width
-            implicitHeight: perfLabCol.implicitHeight + Style.space(16)
-            radius: Style.cornerRadius - 2
-            color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
-            border.color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.14)
-            border.width: 1
-
+            // === TAB 1: GENERAL ===========================================
             Column {
-              id: perfLabCol
-              width: parent.width - Style.space(16)
-              anchors.centerIn: parent
+              visible: root.prefsTab === "general"
+              width: parent.width
               spacing: Style.space(8)
+
+              PrefCard {
+                PrefRow {
+                  title: root.tr("engineLabel")
+                  boldTitle: true
+                  Seg {
+                    current: root.engineFull ? "full" : "light"
+                    options: [
+                      { key: "light", label: root.tr("engineLightName") },
+                      { key: "full",  label: root.tr("engineFullName") }
+                    ]
+                    onPicked: function(k) { root.chooseEngine(k === "light") }
+                  }
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: root.engineFull ? root.tr("engineFullNote")
+                        : root.lightChosen ? root.tr("engineLightNote")
+                        : root.engineState === "checking" ? root.tr("engineBuilding")
+                        : root.engineState === "nocargo" ? root.tr("engineNoCargo")
+                        : root.tr("engineFailed")
+                  color: root.dimText(0.62)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                  wrapMode: Text.WordWrap
+                }
+                Rectangle {
+                  width: parent.width
+                  height: 1
+                  color: root.dimText(0.10)
+                }
+                PrefRow {
+                  title: root.tr("prefsCheckUpdates")
+                  desc: (root.updateError !== "" && !root.updateRunning)
+                        ? root.trFmt("updateFailed", root.updateError)
+                        : (root.updateChecking
+                           ? root.tr("prefsChecking")
+                           : (root.updateAvailable
+                              ? root.trFmt("prefsUpdateReady", root.updateLatest)
+                              : (root.updateCurrent !== ""
+                                 ? root.trFmt("prefsUpToDate", root.updateCurrent)
+                                 : "")))
+                  descColor: (root.updateError !== "" && !root.updateRunning)
+                             ? Color.urgent
+                             : (root.updateAvailable ? Color.accent : root.dimText(0.60))
+                  Chip {
+                    visible: root.updateAvailable && root.canOmarchyUpdate
+                    label: root.updateRunning ? root.tr("updateUpdating") : root.tr("updateBtn")
+                    active: true
+                    enabled: !root.updateRunning
+                    opacity: enabled ? 1.0 : 0.5
+                    onClicked: root.runPluginUpdate()
+                  }
+                  Chip {
+                    visible: !root.updateAvailable || !root.canOmarchyUpdate
+                    label: root.tr("prefsCheckNow")
+                    enabled: !root.updateChecking
+                    opacity: enabled ? 1.0 : 0.5
+                    onClicked: root.runUpdateCheck(true)
+                  }
+                  PrefSwitch {
+                    checked: root.checkUpdates
+                    onToggled: {
+                      var next = !root.checkUpdates
+                      root.setPref("checkUpdates", next)
+                      if (next) root.runUpdateCheck(false)
+                    }
+                  }
+                }
+              }
+
+              PrefCard {
+                title: root.tr("prefsSecDisplay")
+                PrefRow {
+                  title: root.tr("prefsBarMode")
+                  Seg {
+                    current: root.barMode
+                    options: [
+                      { key: "off",     label: root.tr("bar_off") },
+                      { key: "numbers", label: root.tr("bar_numbers") },
+                      { key: "graph",   label: root.tr("bar_graph") }
+                    ]
+                    onPicked: function(k) { root.setPref("barMode", k) }
+                  }
+                }
+                PrefRow {
+                  title: root.tr("prefsSpark")
+                  PrefSwitch {
+                    checked: root.pref("sparklines", false) === true
+                    onToggled: root.setPref("sparklines", !root.pref("sparklines", false))
+                  }
+                }
+                PrefRow {
+                  title: root.tr("prefsSmoothGraphs")
+                  PrefSwitch {
+                    checked: root.smoothGraphs
+                    onToggled: root.setPref("smoothGraphs", !root.smoothGraphs)
+                  }
+                }
+                PrefRow {
+                  title: root.tr("prefsAutoOpen")
+                  PrefSwitch {
+                    checked: root.pref("autoOpenOnPressure", false) === true
+                    onToggled: root.setPref("autoOpenOnPressure", root.pref("autoOpenOnPressure", false) !== true)
+                  }
+                }
+              }
 
               RowLayout {
                 width: parent.width
-                spacing: Style.space(6)
-                Text {
-                  textFormat: Text.PlainText
-                  Layout.fillWidth: true
-                  text: root.tr("perfLabTitle")
-                  color: Color.accent
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
+                Item { Layout.fillWidth: true; height: 1 }
+                Chip {
+                  label: root.tr("prefsRefresh")
+                  onClicked: root.refresh()
+                }
+              }
+            }
+
+            // === TAB 2: MEMORY ============================================
+            Column {
+              visible: root.prefsTab === "memory"
+              width: parent.width
+              spacing: Style.space(8)
+
+              PrefCard {
+                PrefRow {
+                  title: root.tr("prefsWatchdog")
+                  boldTitle: true
+                  PrefSwitch {
+                    checked: root.pref("watchdog", true) === true
+                    onToggled: root.setPref("watchdog", !root.pref("watchdog", true))
+                  }
+                }
+                PrefRow {
+                  id: ramStepRow
+                  property int v: root.pref("watchMaxRam", root.defaultMaxRam)
+                  opacity: root.pref("watchdog", true) ? 1.0 : 0.5
+                  title: root.tr("prefsRam")
+                  desc: root.memTotalMb > 0 ? ("RAM " + root.memUsedPct + "%") : ""
+                  descColor: root.usageColor(root.memUsedPct)
+                  Stepper {
+                    valueText: ramStepRow.v + "%"
+                    canDec: ramStepRow.v > 50
+                    canInc: ramStepRow.v < 99
+                    onDecremented: if (ramStepRow.v > 50) root.setPref("watchMaxRam", ramStepRow.v - 1)
+                    onIncremented: if (ramStepRow.v < 99) root.setPref("watchMaxRam", ramStepRow.v + 1)
+                  }
+                }
+                PrefRow {
+                  id: cpuStepRow
+                  property int v: root.pref("watchMaxCpu", 0)
+                  opacity: root.pref("watchdog", true) ? 1.0 : 0.5
+                  title: root.tr("prefsCpu")
+                  desc: "CPU " + Math.round(root.cpuNow) + "%"
+                  descColor: root.dimText(0.60)
+                  Stepper {
+                    valueText: cpuStepRow.v === 0 ? root.tr("prefsOff") : (cpuStepRow.v + "%")
+                    canDec: cpuStepRow.v > 0
+                    canInc: cpuStepRow.v < 99
+                    onDecremented: if (cpuStepRow.v > 0) root.setPref("watchMaxCpu", cpuStepRow.v <= 55 ? 0 : cpuStepRow.v - 5)
+                    onIncremented: if (cpuStepRow.v < 99) root.setPref("watchMaxCpu", cpuStepRow.v === 0 ? 50 : cpuStepRow.v + 5)
+                  }
                 }
                 Text {
                   textFormat: Text.PlainText
-                  text: root.tr("perfLabHint")
+                  width: parent.width
+                  text: root.tr("prefsHint")
                   color: root.dimText(0.55)
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption - 1
+                  wrapMode: Text.WordWrap
                 }
               }
 
-              // Compact Runtime Stack status strip showing live badges: a CPU /
-              // compositor row plus an I/O row that only appears when the
-              // engine reports disk-scheduler state. Fixed row heights (no Flow
-              // wrap) and width-capped pills keep it inside the popup.
-              Rectangle {
-                id: runtimeStackStrip
-                width: parent.width
-                height: ioStackRow.visible ? 46 : 24
-                radius: Style.cornerRadius - 4
-                clip: true
-                color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
-                readonly property bool hasIoBadge: root.govIoDelegated || root.govIoQosCount > 0
-                                                   || root.govIoMaxCount > 0 || root.govRootIoSched !== ""
-                readonly property bool hasAnyBadge: root.govSchedExt || hasIoBadge
-                                                    || root.govFrameGuardActive
-                                                    || root.govFocusBoostActive || root.govBtrfsRoot
-                // Room left for one free-text pill (Frame-Guard reason, scx ops).
-                readonly property real pillCap: Math.max(48, (width - Style.space(12)) * 0.42)
-
-                RowLayout {
-                  id: cpuStackRow
-                  x: Style.space(6)
-                  y: 0
-                  width: parent.width - Style.space(12)
-                  height: 24
-                  spacing: Style.space(4)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: root.tr("perfLabStack")
-                    color: root.dimText(0.60)
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption - 1
-                    font.bold: true
-                  }
-                  Pill {
-                    visible: root.govSchedExt
-                    label: root.govSchedExtOps !== "" ? ("scx: " + root.govSchedExtOps) : "sched_ext"
-                    tint: Color.accent
-                    Layout.maximumWidth: runtimeStackStrip.pillCap
-                  }
-                  Pill {
-                    visible: root.govFrameGuardActive
-                    label: root.govFrameGuardReason !== ""
-                           ? root.trFmt("stackFrameGuardReason", root.govFrameGuardReason)
-                           : root.tr("stackFrameGuard")
-                    tint: Color.warning
-                    Layout.maximumWidth: runtimeStackStrip.pillCap
-                  }
-                  Pill {
-                    visible: root.govFocusBoostActive
-                    label: root.tr("stackBoost")
-                    tint: Color.accent
-                  }
-                  Pill {
-                    visible: root.govBtrfsRoot
-                    label: "btrfs"
-                    tint: root.dimText(0.75)
-                  }
-                  Text {
-                    visible: !runtimeStackStrip.hasAnyBadge
-                    textFormat: Text.PlainText
-                    text: root.tr("perfLabStackIdle")
-                    color: root.dimText(0.50)
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption - 1
-                    elide: Text.ElideRight
-                    Layout.fillWidth: true
-                  }
-                  Item {
-                    visible: runtimeStackStrip.hasAnyBadge
-                    Layout.fillWidth: true
-                    height: 1
-                  }
-                  Text {
-                    visible: root.govIoPsiSome10 >= 0.5
-                    textFormat: Text.PlainText
-                    text: "I/O PSI " + root.govIoPsiSome10.toFixed(1)
-                    color: root.govIoPsiSome10 >= 10.0 ? Color.warning : root.dimText(0.58)
-                    font.family: root.iconFont
-                    font.pixelSize: Style.font.caption - 1
+              PrefCard {
+                title: root.tr("prefsSecGovernor")
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: root.tr("prefsGovProfile")
+                  color: Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+                Seg {
+                  width: parent.width
+                  fill: true
+                  current: root.governorProfile
+                  options: [
+                    { key: "auto",         label: root.tr("gov_auto") },
+                    { key: "proactive",    label: root.tr("gov_proactive") },
+                    { key: "conservative", label: root.tr("gov_conservative") },
+                    { key: "off",          label: root.tr("gov_off") }
+                  ]
+                  onPicked: function(k) { root.setPref("governorProfile", k) }
+                }
+                PrefRow {
+                  visible: root.governorProfile !== "off"
+                  title: root.tr("prefsGovReclaim")
+                  PrefSwitch {
+                    checked: root.govReclaim
+                    onToggled: root.setPref("govReclaim", !root.govReclaim)
                   }
                 }
-
-                RowLayout {
-                  id: ioStackRow
-                  visible: runtimeStackStrip.hasIoBadge
-                  x: Style.space(6)
-                  y: 22
-                  width: parent.width - Style.space(12)
-                  height: 22
-                  spacing: Style.space(4)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: root.tr("perfLabStackIo")
-                    color: root.dimText(0.60)
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption - 1
-                    font.bold: true
+                PrefRow {
+                  visible: root.governorProfile !== "off"
+                  title: root.tr("prefsGovAppNap")
+                  PrefSwitch {
+                    checked: root.govAppNap
+                    onToggled: root.setPref("govAppNap", !root.govAppNap)
                   }
-                  Pill {
-                    visible: root.govRootIoSched !== ""
-                    label: "io: " + root.govRootIoSched
-                    tint: root.dimText(0.75)
-                    Layout.maximumWidth: runtimeStackStrip.pillCap
-                  }
-                  Pill {
-                    visible: root.govIoDelegated
-                    label: "+io"
-                    tint: Color.accent
-                  }
-                  Pill {
-                    visible: root.govIoQosCount > 0
-                    label: root.trFmt("stackIoQos", root.govIoQosCount)
-                    tint: root.govIoPsiSome10 >= 10.0 ? Color.warning : Color.accent
-                  }
-                  Pill {
-                    visible: root.govIoMaxCount > 0
-                    label: root.trFmt("stackIoMax", root.govIoMaxCount)
-                    tint: Color.warning
-                  }
-                  Item {
-                    Layout.fillWidth: true
-                    height: 1
+                }
+                PrefRow {
+                  visible: root.governorProfile !== "off"
+                  title: root.tr("prefsGovSessionBoost")
+                  Seg {
+                    current: root.govSessionBoost
+                    options: [
+                      { key: "auto", label: root.tr("boost_auto") },
+                      { key: "on",   label: root.tr("boost_on") },
+                      { key: "off",  label: root.tr("boost_off") }
+                    ]
+                    onPicked: function(k) { root.setPref("govSessionBoost", k) }
                   }
                 }
               }
+            }
 
-              Rectangle {
-                width: parent.width
-                height: 1
-                color: root.dimText(0.10)
-              }
-
-              ToggleRow {
-                title: root.tr("prefsGovIoQos")
-                desc: root.tr("prefsGovIoQosDesc")
-                checked: root.govIoQos
-                onToggled: root.setPref("govIoQos", !root.govIoQos)
-              }
-
-              ToggleRow {
-                title: root.tr("prefsGovTimerslack")
-                desc: root.tr("prefsGovTimerslackDesc")
-                checked: root.govTimerslack
-                onToggled: root.setPref("govTimerslack", !root.govTimerslack)
-              }
-
-              ToggleRow {
-                title: root.tr("prefsGovFrameGuard")
-                desc: root.tr("prefsGovFrameGuardDesc")
-                checked: root.govFrameGuard
-                onToggled: root.setPref("govFrameGuard", !root.govFrameGuard)
-              }
-
-              ToggleRow {
-                title: root.tr("prefsGovFocusBoost")
-                desc: root.tr("prefsGovFocusBoostDesc")
-                checked: root.govFocusBoost
-                onToggled: root.setPref("govFocusBoost", !root.govFocusBoost)
-              }
-            }
-          }
-
-          // Smooth 60 fps graph scroll & gauge animations (off = low-power discrete updates).
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsSmoothGraphs")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Button {
-              iconText: root.smoothGraphs ? root.tr("prefsOn") : root.tr("prefsOff")
-              bordered: true
-              onClicked: root.setPref("smoothGraphs", !root.smoothGraphs)
-            }
-          }
-
-          // ANR dialog guard mode (runtime Hyprland IPC, restores original on exit).
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsAnrMode")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Button {
-              iconText: root.tr("anr_" + root.anrMode)
-              bordered: true
-              onClicked: root.cycleAnrMode()
-            }
-          }
-
-          // Bar pill display mode (icon only / numbers / numbers+graph).
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsBarMode")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-            }
-            Button {
-              iconText: root.barMode
-              bordered: true
-              onClicked: root.cycleBarMode()
-            }
-          }
-
-          // Per-row sparklines.
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsSpark")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-            }
-            Button {
-              iconText: root.pref("sparklines", false) ? root.tr("prefsOn") : root.tr("prefsOff")
-              bordered: true
-              onClicked: root.setPref("sparklines", !root.pref("sparklines", false))
-            }
-          }
-
-          // Auto-open this card under critical pressure (off by default).
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsAutoOpen")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
-            }
-            Button {
-              iconText: root.pref("autoOpenOnPressure", false) === true ? root.tr("prefsOn") : root.tr("prefsOff")
-              bordered: true
-              onClicked: root.setPref("autoOpenOnPressure", root.pref("autoOpenOnPressure", false) !== true)
-            }
-          }
-
-          // Watchdog: auto-pause the biggest apps when RAM used >= this.
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            property int v: root.pref("watchMaxRam", root.defaultMaxRam)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsRam")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-            }
-            Button {
-              iconText: "−"
-              bordered: true
-              onClicked: if (parent.v > 50) root.setPref("watchMaxRam", parent.v - 1)
-            }
-            Text {
-              textFormat: Text.PlainText
-              text: parent.v + "%"
-              color: Color.accent
-              font.family: root.iconFont
-              font.pixelSize: Style.font.caption
-            }
-            Button {
-              iconText: "+"
-              bordered: true
-              onClicked: if (parent.v < 99) root.setPref("watchMaxRam", parent.v + 1)
-            }
-          }
-
-          // Watchdog: CPU trigger (Off = disabled; freezes stop CPU burn).
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            property int v: root.pref("watchMaxCpu", 0)
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.tr("prefsCpu")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-            }
-            Button {
-              iconText: "−"
-              bordered: true
-              onClicked: if (parent.v > 0) root.setPref("watchMaxCpu", parent.v <= 55 ? 0 : parent.v - 5)
-            }
-            Text {
-              textFormat: Text.PlainText
-              text: parent.v === 0 ? root.tr("prefsOff") : parent.v + "%"
-              color: Color.accent
-              font.family: root.iconFont
-              font.pixelSize: Style.font.caption
-            }
-            Button {
-              iconText: "+"
-              bordered: true
-              onClicked: if (parent.v < 99) root.setPref("watchMaxCpu", parent.v === 0 ? 50 : parent.v + 5)
-            }
-          }
-
-          RowLayout {
-            width: parent.width
-            spacing: Style.space(8)
-            Button {
-              iconText: root.tr("prefsRefresh")
-              bordered: true
-              onClicked: root.refresh()
-            }
-            Item { Layout.fillWidth: true; height: 1 }
-          }
-
-            Text {
-              textFormat: Text.PlainText
+            // === TAB 3: PERFORMANCE LAB ===================================
+            Column {
+              visible: root.prefsTab === "lab"
               width: parent.width
-              text: root.tr("prefsHint")
-              color: root.dimText(0.55)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption - 1
-              wrapMode: Text.WrapAnywhere
+              spacing: Style.space(8)
+
+              PrefCard {
+                id: perfLabCard
+                title: root.tr("perfLabTitle")
+                hint: root.tr("perfLabHint")
+                accentTitle: true
+
+                ToggleRow {
+                  title: root.tr("prefsGovIoQos")
+                  desc: root.tr("prefsGovIoQosDesc")
+                  checked: root.govIoQos
+                  onToggled: root.setPref("govIoQos", !root.govIoQos)
+                }
+
+                ToggleRow {
+                  title: root.tr("prefsGovTimerslack")
+                  desc: root.tr("prefsGovTimerslackDesc")
+                  checked: root.govTimerslack
+                  onToggled: root.setPref("govTimerslack", !root.govTimerslack)
+                }
+
+                ToggleRow {
+                  title: root.tr("prefsGovFrameGuard")
+                  desc: root.tr("prefsGovFrameGuardDesc")
+                  checked: root.govFrameGuard
+                  onToggled: root.setPref("govFrameGuard", !root.govFrameGuard)
+                }
+
+                ToggleRow {
+                  title: root.tr("prefsGovFocusBoost")
+                  desc: root.tr("prefsGovFocusBoostDesc")
+                  checked: root.govFocusBoost
+                  onToggled: root.setPref("govFocusBoost", !root.govFocusBoost)
+                }
+
+                Rectangle {
+                  width: parent.width
+                  height: 1
+                  color: root.dimText(0.10)
+                }
+
+                // Compact Runtime Stack status strip showing live badges: placed at
+                // the bottom so 24↔46 height changes never shift switches above.
+                Rectangle {
+                  id: runtimeStackStrip
+                  width: parent.width
+                  height: ioStackRow.visible ? 46 : 24
+                  radius: Math.max(0, Style.cornerRadius - 4)
+                  clip: true
+                  color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
+                  readonly property bool hasIoBadge: root.govIoDelegated || root.govIoQosCount > 0
+                                                     || root.govIoMaxCount > 0 || root.govRootIoSched !== ""
+                  readonly property bool hasAnyBadge: root.govSchedExt || hasIoBadge
+                                                      || root.govFrameGuardActive
+                                                      || root.govFocusBoostActive || root.govBtrfsRoot
+                  readonly property real pillCap: Math.max(48, (width - Style.space(12)) * 0.42)
+
+                  RowLayout {
+                    id: cpuStackRow
+                    x: Style.space(6)
+                    y: 0
+                    width: parent.width - Style.space(12)
+                    height: 24
+                    spacing: Style.space(4)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: root.tr("perfLabStack")
+                      color: root.dimText(0.60)
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption - 1
+                      font.bold: true
+                    }
+                    Pill {
+                      visible: root.govSchedExt
+                      label: root.govSchedExtOps !== "" ? ("scx: " + root.govSchedExtOps) : "sched_ext"
+                      tint: Color.accent
+                      Layout.maximumWidth: runtimeStackStrip.pillCap
+                    }
+                    Pill {
+                      visible: root.govFrameGuardActive
+                      label: root.govFrameGuardReason !== ""
+                             ? root.trFmt("stackFrameGuardReason", root.govFrameGuardReason)
+                             : root.tr("stackFrameGuard")
+                      tint: Color.warning
+                      Layout.maximumWidth: runtimeStackStrip.pillCap
+                    }
+                    Pill {
+                      visible: root.govFocusBoostActive
+                      label: root.tr("stackBoost")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.govBtrfsRoot
+                      label: "btrfs"
+                      tint: root.dimText(0.75)
+                    }
+                    Text {
+                      visible: !runtimeStackStrip.hasAnyBadge
+                      textFormat: Text.PlainText
+                      text: root.tr("perfLabStackIdle")
+                      color: root.dimText(0.50)
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption - 1
+                      elide: Text.ElideRight
+                      Layout.fillWidth: true
+                    }
+                    Item {
+                      visible: runtimeStackStrip.hasAnyBadge
+                      Layout.fillWidth: true
+                      height: 1
+                    }
+                    Text {
+                      visible: root.govIoPsiSome10 >= 0.5
+                      textFormat: Text.PlainText
+                      text: "I/O PSI " + root.govIoPsiSome10.toFixed(1)
+                      color: root.govIoPsiSome10 >= 10.0 ? Color.warning : root.dimText(0.58)
+                      font.family: root.iconFont
+                      font.pixelSize: Style.font.caption - 1
+                    }
+                  }
+
+                  RowLayout {
+                    id: ioStackRow
+                    visible: runtimeStackStrip.hasIoBadge
+                    x: Style.space(6)
+                    y: 22
+                    width: parent.width - Style.space(12)
+                    height: 22
+                    spacing: Style.space(4)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: root.tr("perfLabStackIo")
+                      color: root.dimText(0.60)
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption - 1
+                      font.bold: true
+                    }
+                    Pill {
+                      visible: root.govRootIoSched !== ""
+                      label: "io: " + root.govRootIoSched
+                      tint: root.dimText(0.75)
+                      Layout.maximumWidth: runtimeStackStrip.pillCap
+                    }
+                    Pill {
+                      visible: root.govIoDelegated
+                      label: "+io"
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.govIoQosCount > 0
+                      label: root.trFmt("stackIoQos", root.govIoQosCount)
+                      tint: root.govIoPsiSome10 >= 10.0 ? Color.warning : Color.accent
+                    }
+                    Pill {
+                      visible: root.govIoMaxCount > 0
+                      label: root.trFmt("stackIoMax", root.govIoMaxCount)
+                      tint: Color.warning
+                    }
+                    Item {
+                      Layout.fillWidth: true
+                      height: 1
+                    }
+                  }
+                }
+              }
+            }
+
+            // === TAB 4: HYPRLAND ==========================================
+            Column {
+              visible: root.prefsTab === "hyprland"
+              width: parent.width
+              spacing: Style.space(8)
+
+              PrefCard {
+                title: root.tr("prefsSecShortcuts")
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: root.tr("prefsSnippetHint")
+                  color: root.dimText(0.60)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                  wrapMode: Text.WordWrap
+                }
+                PrefRow {
+                  title: root.tr("prefsKeybind")
+                  Pill {
+                    label: "SUPER+SHIFT+T"
+                    tint: root.keybindOn ? Color.accent : root.dimText(0.65)
+                  }
+                  Chip {
+                    label: root.keybindOn ? root.tr("remove") : root.tr("apply")
+                    active: root.keybindOn
+                    onClicked: root.configure("show", root.keybindOn ? "remove" : "apply")
+                  }
+                }
+                PrefRow {
+                  visible: root.launcherPathSafe
+                  title: root.tr("prefsResetKeybind")
+                  Pill {
+                    label: "SUPER+CTRL+SHIFT+DEL"
+                    tint: root.resetKeybindOn ? Color.urgent : root.dimText(0.65)
+                  }
+                  Chip {
+                    label: root.resetKeybindOn ? root.tr("remove") : root.tr("apply")
+                    active: root.resetKeybindOn
+                    onClicked: root.configure("reset", root.resetKeybindOn ? "remove" : "apply")
+                  }
+                }
+              }
+
+              PrefCard {
+                title: root.tr("prefsSecWindows")
+                PrefRow {
+                  title: root.tr("prefsVeils")
+                  Chip {
+                    label: root.tr("applyRule")
+                    onClicked: root.configure("veil", "apply")
+                  }
+                  PrefSwitch {
+                    checked: root.veilsOn
+                    onToggled: root.setPref("veils", !root.veilsOn)
+                  }
+                }
+                PrefRow {
+                  title: root.tr("prefsAnrMode")
+                  Seg {
+                    current: root.anrMode
+                    options: [
+                      { key: "auto",   label: root.tr("anr_auto") },
+                      { key: "freeze", label: root.tr("anr_freeze") },
+                      { key: "off",    label: root.tr("anr_off") }
+                    ]
+                    onPicked: function(k) { root.setPref("anrMode", k) }
+                  }
+                }
+              }
             }
           }
+
           Rectangle {
             visible: prefsFlick.contentHeight > prefsFlick.height
             anchors.right: parent.right

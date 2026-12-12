@@ -360,6 +360,76 @@ pub fn set_task_uclamp_min(_tid: u32, _util_min: u32) -> bool {
     false
 }
 
+const SCHED_OTHER: u32 = 0;
+
+/// Read a `SCHED_OTHER` thread's EEVDF custom time slice (`sched_runtime` in ns)
+/// via `sched_getattr(2)`. Returns `None` for non-`SCHED_OTHER` (RT/DL/idle)
+/// threads so we never touch realtime/audio policies.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn get_task_sched_slice(tid: u32) -> Option<u64> {
+    let mut attr = SchedAttr::default();
+    let sz = std::mem::size_of::<SchedAttr>() as c_uint;
+    let rc = unsafe {
+        syscall(
+            SYS_SCHED_GETATTR,
+            tid as c_int,
+            &mut attr as *mut SchedAttr,
+            sz,
+            0 as c_uint,
+        )
+    };
+    if rc == 0 && attr.sched_policy == SCHED_OTHER {
+        Some(attr.sched_runtime)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn get_task_sched_slice(_tid: u32) -> Option<u64> {
+    None
+}
+
+/// Set a `SCHED_OTHER` thread's EEVDF custom time slice (`sched_runtime` in ns;
+/// `0` restores the kernel default). Refuses non-`SCHED_OTHER` threads and
+/// preserves the thread's existing `sched_nice` and uclamp settings.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn set_task_sched_slice(tid: u32, runtime_ns: u64) -> bool {
+    let mut attr = SchedAttr::default();
+    let sz = std::mem::size_of::<SchedAttr>() as c_uint;
+    let rc = unsafe {
+        syscall(
+            SYS_SCHED_GETATTR,
+            tid as c_int,
+            &mut attr as *mut SchedAttr,
+            sz,
+            0 as c_uint,
+        )
+    };
+    if rc != 0 || attr.sched_policy != SCHED_OTHER {
+        return false;
+    }
+    attr.size = sz;
+    // Keep existing policy, nice, uclamp, and SCHED_FLAG_RESET_ON_FORK intact
+    // (zeroing sched_flags would try to clear RESET_ON_FORK -> EPERM rootless).
+    attr.sched_flags = SCHED_FLAG_KEEP_POLICY;
+    attr.sched_runtime = runtime_ns;
+    let rc2 = unsafe {
+        syscall(
+            SYS_SCHED_SETATTR,
+            tid as c_int,
+            &mut attr as *mut SchedAttr,
+            0 as c_uint,
+        )
+    };
+    rc2 == 0
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn set_task_sched_slice(_tid: u32, _runtime_ns: u64) -> bool {
+    false
+}
+
 // ---------- root block device, its I/O scheduler, sched_ext ----------
 //
 // Read-only sysfs/procfs lookups for the I/O QoS: which physical disk backs
@@ -643,6 +713,10 @@ mod tests {
         let Some(orig) = ioprio_get(0) else {
             return;
         };
+        if ioprio_class(orig) == IOPRIO_CLASS_IDLE {
+            // Live governor already demoted this test runner's background shell.
+            return;
+        }
         if !ioprio_valid_unprivileged(orig) || !ioprio_set(0, IOPRIO_IDLE) {
             return;
         }
@@ -808,6 +882,17 @@ mod tests {
         assert!(sched.len() <= 32);
         if let Some(o) = read_sched_ext_ops() {
             assert!(!o.is_empty() && o.len() <= 64);
+        }
+    }
+
+    #[test]
+    fn sched_slice_round_trip_on_own_thread() {
+        if let Some(orig) = get_task_sched_slice(0) {
+            if set_task_sched_slice(0, 1_000_000) {
+                assert_eq!(get_task_sched_slice(0), Some(1_000_000));
+                assert!(set_task_sched_slice(0, orig));
+                assert_eq!(get_task_sched_slice(0), Some(orig));
+            }
         }
     }
 }

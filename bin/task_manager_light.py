@@ -83,6 +83,7 @@ PREF_KEYS = {
     "govFrameGuard": "bool", "govFocusBoost": "bool",
     "smoothGraphs": "bool", "anrMode": "anr_mode",
     "monitorSurface": "surface", "monitorLabels": "bool",
+    "checkUpdates": "bool",
     "memRules": "rules_map",
 }
 
@@ -2541,6 +2542,11 @@ def collect_system(by_pid):
     return [row for row, _ in system_groups(by_pid)]
 
 
+def _is_kthread_statm(pid):
+    s = read_trim("/proc/%d/statm" % pid)
+    return bool(s) and s.startswith("0 ")
+
+
 def system_groups(by_pid):
     """The top system groups with every pid of each: the history sums their
     CPU (comm_family only knows the user's own pids)."""
@@ -2548,6 +2554,8 @@ def system_groups(by_pid):
     groups = {}
     for pid, u in all_pids():
         if u == UID or pid in by_pid:
+            continue
+        if _is_kthread_statm(pid):
             continue
         c = comm(pid)
         if c in EXCLUDE_COMMS or c in windowed:
@@ -2623,7 +2631,7 @@ def cmd_state(brief=False):
     avail_pct, critical = pressure(total, avail, psi_full)
     eff_avail = effective_avail_pct_with_ratio(total, avail, zram_free_mb(), zram, psi, comp_ratio)
     disk_swp_mb = disk_swap_used_mb()
-    uma_mb = 0 if brief else uma_gpu_mb()
+    uma_mb = uma_gpu_mb()
     sug = []
     for b in background:
         if not b["frozen"] and b["swap_mb"] >= 200 and b["rss_mb"] <= 100 and b["start"]:
@@ -4613,12 +4621,7 @@ def refault_guard(prev, rate_mb_s, mode, swappiness, free_swap_mb):
     """Calm-mode guard: True while the kernel keeps re-reading file cache it
     just evicted and there is room in swap/zram to compress cold heaps into
     instead. Low vm.swappiness is what makes the kernel drop cache first, so
-    the guard only runs under it. Hysteresis on the profile's thresholds.
-
-    It used to trigger on "file cache below 18% of RAM", a floor taken from
-    macOS three minutes after boot. In steady state the same Mac keeps 13-14%
-    with no trouble, and a low cache with free RAM is not erosion at all; the
-    refault rate measures the damage itself."""
+    the guard only runs under it. Hysteresis on the profile's thresholds."""
     th = refault_thresholds(mode)
     if th is None:
         return False
@@ -5809,14 +5812,22 @@ def frame_guard_calm(level, io_psi_some10, cpu_busy, gpu_ticks, cpu_ticks):
             and gpu_ticks == 0 and cpu_ticks == 0)
 
 
-def _read_timerslack_ns(pid, _tid):
-    s = read_trim("/proc/%d/timerslack_ns" % pid)
+def _is_audio_thread_comm(name):
+    low = (name or "").lower()
+    return any(p in low for p in (
+        "audio", "webrtc", "media", "pipewire", "pw-",
+        "pulse", "alsa", "jack", "voice", "cubeb", "alsoft",
+    ))
+
+
+def _read_timerslack_ns(pid, tid):
+    s = read_trim("/proc/%d/task/%d/timerslack_ns" % (pid, tid))
     return int(s) if s and s.isdigit() else None
 
 
-def _write_timerslack_ns(pid, _tid, ns):
+def _write_timerslack_ns(pid, tid, ns):
     try:
-        write_kernel_io("/proc/%d/timerslack_ns" % pid, str(ns))
+        write_kernel_io("/proc/%d/task/%d/timerslack_ns" % (pid, tid), str(ns))
         return True
     except OSError:
         return False
@@ -6120,6 +6131,14 @@ def governor_release():
     if saved_sess_tids:
         dn, rem_sess_tids = _release_session_task_uclamp(saved_sess_tids)
         n += dn
+    saved_focus_uclamp = _load_saved_session_tids({"saved_session_uclamp_tids": v.get("saved_focus_uclamp_tids")})
+    rem_focus_uclamp = {}
+    if saved_focus_uclamp:
+        dn, rem_focus_uclamp = _release_session_task_uclamp(saved_focus_uclamp)
+        n += dn
+    # Preserve any Rust-owned EEVDF focus slice map if light engine falls back
+    # after a Rust crash so the next Rust start can still restore them cleanly.
+    rem_focus_slice = v.get("saved_focus_slice_tids") if isinstance(v.get("saved_focus_slice_tids"), dict) else {}
     saved_slack_tids = _load_saved_timerslack_tids(v)
     rem_slack_tids = {}
     if saved_slack_tids:
@@ -6184,6 +6203,8 @@ def governor_release():
            "saved_cpu_idle": rem_cpu_idle,
            "saved_uclamp": rem_uclamp, "saved_uclamp_min": rem_uclamp_min,
            "saved_session_uclamp_tids": {k: {"orig": o, "wrote": w} for k, (o, w) in rem_sess_tids.items()},
+           "saved_focus_uclamp_tids": {k: {"orig": o, "wrote": w} for k, (o, w) in rem_focus_uclamp.items()},
+           "saved_focus_slice_tids": rem_focus_slice,
            "saved_timerslack_tids": {k: {"orig": o, "wrote": w} for k, (o, w) in rem_slack_tids.items()},
            "saved_io_prio": rem_io_prio,
            "saved_ioprio_pids": {k: {"orig": o, "wrote": w} for k, (o, w) in rem_ioprio.items()},
@@ -6802,7 +6823,10 @@ class Governor:
                 k for k in self.timerslack_failed
                 if (p := _parse_tid_key(k)) is not None and _thread_start_time(p[0], p[1]) == p[2]
             }
+        # Two-pass order: probe process leaders first so the 512 cap never
+        # starves later leaders behind multi-threaded renderers.
         pending = []
+        readable = []
         for pid, want_ns in targets.items():
             if len(self.saved_timerslack_tids) + len(pending) >= 512:
                 break
@@ -6816,15 +6840,49 @@ class Governor:
             if cur is None:
                 self.timerslack_failed.add(key)
                 continue
+            readable.append((pid, want_ns))
             prev = self.saved_timerslack_tids.get(key)
             ours = prev is not None and cur == prev[1]
             if not ours and prev is not None:
                 self.saved_timerslack_tids.pop(key, None)
-            if (ours and cur == want_ns) or (not ours and cur >= want_ns):
+            if not ((ours and cur == want_ns) or (not ours and cur >= want_ns)):
+                rollback = prev if ours else None
+                orig = rollback[0] if rollback is not None else cur
+                pending.append((key, pid, pid, orig, want_ns, rollback))
+        for pid, want_ns in readable:
+            if len(self.saved_timerslack_tids) + len(pending) >= 512:
+                break
+            try:
+                tids = [int(e.name) for e in os.scandir("/proc/%d/task" % pid) if e.name.isdigit() and int(e.name) != pid][:64]
+            except OSError:
                 continue
-            rollback = prev if ours else None
-            orig = rollback[0] if rollback is not None else cur
-            pending.append((key, pid, pid, orig, want_ns, rollback))
+            added = 0
+            for tid in tids:
+                if added >= 24 or len(self.saved_timerslack_tids) + len(pending) >= 512:
+                    break
+                tcomm = read_trim("/proc/%d/task/%d/comm" % (pid, tid))
+                if tcomm and _is_audio_thread_comm(tcomm):
+                    continue
+                st = _thread_start_time(pid, tid)
+                if st is None:
+                    continue
+                key = "%d:%d:%d" % (pid, tid, st)
+                if key in self.timerslack_failed:
+                    continue
+                cur = _read_timerslack_ns(pid, tid)
+                if cur is None:
+                    self.timerslack_failed.add(key)
+                    continue
+                added += 1
+                prev = self.saved_timerslack_tids.get(key)
+                ours = prev is not None and cur == prev[1]
+                if not ours and prev is not None:
+                    self.saved_timerslack_tids.pop(key, None)
+                if (ours and cur == want_ns) or (not ours and cur >= want_ns):
+                    continue
+                rollback = prev if ours else None
+                orig = rollback[0] if rollback is not None else cur
+                pending.append((key, pid, tid, orig, want_ns, rollback))
         if not pending:
             return
         for key, _, _, orig, want_ns, _ in pending:
