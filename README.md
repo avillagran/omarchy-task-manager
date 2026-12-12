@@ -1,12 +1,12 @@
-# Omarchy Task Manager v0.7 — Direct Install & OS Preview Scripts
+# Omarchy Task Manager v0.8 — Direct Install & OS Preview Scripts
 
-## 1. Stable `main` One-Liner (v0.7.0, 100% Rootless)
+## 1. Stable `main` One-Liner (v0.8.0, 100% Rootless)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/run.sh | sh
 ```
 
-Script: [`run.sh`](run.sh). Installs or updates **Task Manager v0.7.0** from `main`, builds the Rust release engine (`~3.8 MB` RSS, or falls back cleanly to the built-in Python engine with 100% parity), places it on the right section of the Omarchy bar, installs the persistent user-space `+cpu` App Nap drop-in (`~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf`), and reloads the shell. Zero `sudo`.
+Script: [`run.sh`](run.sh). Installs or updates **Task Manager v0.8.0** from `main`, builds the Rust release engine (`~3.8 MB` RSS, or falls back cleanly to the built-in Python engine with 100% parity), places it on the right section of the Omarchy bar, installs the persistent user-space `+cpu` App Nap drop-in (`~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf`), and reloads the shell. Zero `sudo`. Includes the v0.8.0 low-overhead engine (**2.1–2.8×** less daemon CPU, **3.2–13.9×** faster `state`, POSIX launcher, opt-in EEVDF `2.0 ms` + `uclamp_min` Focus Boost), 4-tab Settings UI, and 4-hour release checks with 1-click non-interactive updates.
 
 ---
 
@@ -16,7 +16,7 @@ Script: [`run.sh`](run.sh). Installs or updates **Task Manager v0.7.0** from `ma
 curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh
 ```
 
-Script: [`dev.sh`](dev.sh). Installs **Task Manager v0.7** (with adaptive `io.max` write caps, Performance Lab toggles, root disk scheduler + `btrfs` + `sched_ext` + Frame-Guard badges) plus reversible previews of all 4 companion upstream Omarchy OS patches (all Greptile 5/5):
+Script: [`dev.sh`](dev.sh). Installs **Task Manager v0.8** (with adaptive `io.max` write caps, Performance Lab toggles, root disk scheduler + `btrfs` + `sched_ext` + Frame-Guard badges) plus reversible previews of all 4 companion upstream Omarchy OS patches (all Greptile 5/5):
 
 1. **Persistent `+cpu` cgroup v2 controller** ([`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607)) — `~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf` (`CPUWeight=100`).
 2. **cgroup v2 `io` delegation** ([`omacom/omarchy#22833`](https://github.com/omacom/omarchy/pull/22833)) — `Delegate=io` on `user@.service` + `IOAccounting=yes` on app scopes (unlocks rootless adaptive `io.max` write throttling: **−71% to −75%** foreground NVMe `fdatasync` latency on Apple Silicon M4 Pro).

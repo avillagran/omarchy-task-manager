@@ -1,7 +1,7 @@
 #!/bin/sh
-# Omarchy Task Manager v0.7 (dev) + OS memory patches preview one-liner.
+# Omarchy Task Manager v0.8 (dev) + OS memory patches preview one-liner.
 #
-# Installs/updates Task Manager from the `dev` branch, builds the Rust v0.7
+# Installs/updates Task Manager from the `dev` branch, builds the Rust v0.8
 # engine (if cargo is present), places it on the Omarchy bar, and installs
 # reversible preview drop-ins for the upstream memory PRs:
 #   - omacom/omarchy#22607 : +cpu controller on desktop app scopes (CPUWeight=100)
@@ -98,7 +98,7 @@ acquire_sudo() {
 }
 
 if [ "$MODE" = "revert" ]; then
-  printf 'Reverting Task Manager v0.7 OS preview patches...\n'
+  printf 'Reverting Task Manager v0.8 OS preview patches...\n'
   rm -f "${USER_IO_CONF}"
   if acquire_sudo; then
     sudo systemctl disable --now omarchy-tm-zram-recompress.timer 2>/dev/null || true
@@ -138,7 +138,7 @@ if ! command -v omarchy >/dev/null 2>&1; then
   exit 1
 fi
 
-printf '==> 1/4 Installing / updating Task Manager v0.7 (dev branch)...\n'
+printf '==> 1/4 Installing / updating Task Manager v0.8 (dev branch)...\n'
 if [ -L "${PLUGIN_PATH}" ]; then
   if [ -d "${PLUGIN_PATH}/.git" ]; then
     if git -C "${PLUGIN_PATH}" diff --quiet && git -C "${PLUGIN_PATH}" diff --cached --quiet; then
@@ -167,14 +167,14 @@ omarchy bar put "${ID}" --section right
 
 ENGINE="python-light"
 if command -v cargo >/dev/null 2>&1 && [ -x "${PLUGIN_PATH}/bin/task-manager-build.sh" ]; then
-  printf '==> 2/4 Building Rust v0.7 engine (release)...\n'
+  printf '==> 2/4 Building Rust v0.8 engine (release)...\n'
   if "${PLUGIN_PATH}/bin/task-manager-build.sh"; then
     ENGINE="rust"
   else
     printf 'Warning: Rust build failed; falling back to Python light engine.\n' >&2
   fi
 else
-  printf '==> 2/4 cargo not found — using built-in Python v0.7 engine (100%% parity).\n'
+  printf '==> 2/4 cargo not found — using built-in Python v0.8 engine (100%% parity).\n'
 fi
 
 printf '==> 3/4 Installing user cgroup drop-ins (+cpu, +io)...\n'
@@ -402,7 +402,7 @@ EOF
 
     sudo systemctl daemon-reload 2>/dev/null || true
   else
-    printf 'Note: sudo skipped/unavailable — installed rootless Task Manager v0.7 + user drop-ins only.\n' >&2
+    printf 'Note: sudo skipped/unavailable — installed rootless Task Manager v0.8 + user drop-ins only.\n' >&2
     IO_STATUS="skipped (no sudo)"
     ZRAM_STATUS="skipped (no sudo)"
     THP_STATUS="skipped (no sudo)"
@@ -410,14 +410,14 @@ EOF
   fi
 fi
 
-# Restart or reload Omarchy shell so the v0.7 plugin + governor start live.
+# Restart or reload Omarchy shell so the v0.8 plugin + governor start live.
 if command -v omarchy-restart-shell >/dev/null 2>&1; then
   omarchy-restart-shell >/dev/null 2>&1 || true
 elif command -v omarchy-shell >/dev/null 2>&1; then
   omarchy-shell shell reloadPlugins >/dev/null 2>&1 || true
 fi
 
-printf '\n=== Omarchy Task Manager v0.7 (dev) ready ===\n'
+printf '\n=== Omarchy Task Manager v0.8 (dev) ready ===\n'
 printf '  Plugin : %s (dev @ %s)\n' "${ID}" "${DEV_SHA}"
 printf '  Engine : %s\n' "${ENGINE}"
 printf '  +cpu   : active (%s)\n' "${USER_CPU_CONF}"
