@@ -79,8 +79,11 @@ PREF_KEYS = {
     "watchMaxRam": "ram", "watchMaxCpu": "cpu", "engine": "engine",
     "governorProfile": "gov_profile", "govReclaim": "bool",
     "govAppNap": "bool", "govSessionBoost": "session_boost",
+    "govIoQos": "bool", "govTimerslack": "bool",
+    "govFrameGuard": "bool", "govFocusBoost": "bool",
     "smoothGraphs": "bool", "anrMode": "anr_mode",
     "monitorSurface": "surface", "monitorLabels": "bool",
+    "memRules": "rules_map",
 }
 
 
@@ -392,16 +395,82 @@ def comm(pid):
     return _memo_get("comm", pid, lambda p: read_trim("/proc/%d/comm" % p) or "?")
 
 
-def _status(pid):
-    s = read_trim("/proc/%d/status" % pid, CAP_STATUS)
-    rss = swap = 0
-    if s:
-        for line in s.splitlines():
+def parse_status_kb(text):
+    """Parse (VmRSS, VmSwap, RssShmem) in kB from /proc/PID/status."""
+    rss = swap = shmem = 0
+    if text:
+        for line in text.splitlines():
             if line.startswith("VmRSS:"):
                 rss = _first_int(line[6:])
             elif line.startswith("VmSwap:"):
                 swap = _first_int(line[7:])
-    return rss, swap
+            elif line.startswith("RssShmem:"):
+                shmem = _first_int(line[9:])
+    return rss, swap, shmem
+
+
+def _status(pid):
+    return parse_status_kb(read_trim("/proc/%d/status" % pid, CAP_STATUS))
+
+
+def parse_smaps_rollup_pss_kb(text):
+    """Parse `Pss:` (in kB) from /proc/PID/smaps_rollup, or None.
+
+    PSS deduplicates shared binaries/libraries across multi-process families
+    (Chromium, Electron, Firefox, Steam) and skips VM_PFNMAP /dev/dri/* GEM
+    mappings that /proc/PID/status VmRSS/RssShmem counts on unified-memory
+    drivers (e.g. Apple Silicon aurora), preventing double-counting when
+    gpu_mb is added.
+    """
+    if not text:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Pss:"):
+            parts = line[4:].split()
+            if parts:
+                try:
+                    v = int(parts[0])
+                    if v >= 0:
+                        return v
+                except ValueError:
+                    return None
+            return None
+    return None
+
+
+def _pss(pid):
+    return parse_smaps_rollup_pss_kb(read_trim("/proc/%d/smaps_rollup" % pid, CAP_STATUS))
+
+
+def pss_kb(pid):
+    return _memo_get("pss", pid, _pss)
+
+
+def family_mem_kb_from(samples, drm_kb):
+    """Combine per-process (pss_kb_or_None, vmrss_kb, rss_shmem_kb) for a
+    family whose resident DRM memory is drm_kb. Prefers smaps_rollup PSS; for
+    any process falling back to VmRSS, subtracts RssShmem overlap capped at
+    drm_kb so unified GPU memory is never counted twice."""
+    total = 0
+    fallback_shmem = 0
+    for pss, vmrss, shmem in samples:
+        if pss is not None:
+            total += pss
+        else:
+            total += vmrss
+            fallback_shmem += shmem
+    return max(0, total - min(fallback_shmem, drm_kb))
+
+
+def family_mem_kb(pids, drm_kb=0):
+    samples = []
+    for p in pids:
+        pss = pss_kb(p)
+        if pss is not None:
+            samples.append((pss, 0, 0))
+        else:
+            samples.append((None, rss_kb(p), shmem_kb(p)))
+    return family_mem_kb_from(samples, drm_kb)
 
 
 def _first_int(s):
@@ -452,11 +521,31 @@ def parse_drm_fdinfo(text):
     return ("%s:%s" % (driver, client_id), resident_kb)
 
 
-def drm_family_kb(pids):
-    """Resident DRM/GEM unified GPU memory (KiB) across an app's family.
-    Pre-filters via /proc/PID/fd/* symlinks so non-DRM fds are never opened."""
+def drm_clients_to_per_pid(entries):
+    """Attribute each deduplicated (driver, client-id) DRM resident total to a
+    single owning pid (first pid seen; sorted pid lists assign inherited FDs to
+    the parent). Sum of values equals the family DRM total."""
     by_client = {}
-    for pid in pids[:64]:
+    for pid, key, kb in entries:
+        prev = by_client.get(key)
+        if prev is None:
+            by_client[key] = (pid, kb)
+        elif kb > prev[1]:
+            by_client[key] = (prev[0], kb)
+    per_pid = {}
+    for owner, kb in by_client.values():
+        per_pid[owner] = per_pid.get(owner, 0) + kb
+    return per_pid
+
+
+def drm_per_pid_kb(pids):
+    """Resident DRM/GEM unified GPU memory (KiB) per owning pid across a family.
+    Pre-filters via /proc/PID/fd/* symlinks so non-DRM fds are never opened."""
+    unique = sorted(set(pids))
+    if len(unique) > 64:
+        unique = sorted(sorted(unique, key=rss_kb, reverse=True)[:64])
+    entries = []
+    for pid in unique:
         fd_dir = "/proc/%d/fd" % pid
         try:
             it = os.scandir(fd_dir)
@@ -481,10 +570,13 @@ def drm_family_kb(pids):
                     continue
                 parsed = parse_drm_fdinfo(info)
                 if parsed is not None:
-                    k, kb = parsed
-                    if kb > by_client.get(k, 0):
-                        by_client[k] = kb
-    return sum(by_client.values())
+                    entries.append((pid, parsed[0], parsed[1]))
+    return drm_clients_to_per_pid(entries)
+
+
+def drm_family_kb(pids):
+    """Resident DRM/GEM unified GPU memory (KiB) across an app's family."""
+    return sum(drm_per_pid_kb(pids).values())
 
 
 def rss_kb(pid):
@@ -493,6 +585,10 @@ def rss_kb(pid):
 
 def swap_kb(pid):
     return _memo_get("status", pid, _status)[1]
+
+
+def shmem_kb(pid):
+    return _memo_get("status", pid, _status)[2]
 
 
 def _stat_fields(pid):
@@ -864,6 +960,22 @@ def cg_reclaim_stats(cgpath, nbytes, swappiness):
 def cg_reclaim(cgpath, nbytes, swappiness):
     """Bytes freed by one reclaim request (see cg_reclaim_stats)."""
     return cg_reclaim_stats(cgpath, nbytes, swappiness)[0]
+
+
+def cg_reclaim_file_only(cgpath, nbytes):
+    """File-cache-only reclaim (`swappiness=0`): used when zram is full so cold
+    file pages can still be reclaimed with zero disk-swap spill."""
+    if nbytes <= 0 or not cg_path_ok(cgpath) or not swappiness_supported():
+        return 0
+    before = mem_current(cgpath)
+    path = "%s%s/memory.reclaim" % (CGROOT, cgpath)
+    try:
+        write_kernel_io(path, "%d swappiness=0" % nbytes)
+    except OSError as e:
+        if e.errno == errno.EINVAL:
+            _SWAPPINESS[0] = False
+            return 0
+    return credited_drop(before, mem_current(cgpath), nbytes)
 
 
 def swapped_growth(before, after, held):
@@ -1722,6 +1834,98 @@ def hypr_eval(lua):
     return bool(r) and r.strip() == "ok"
 
 
+def _find_bin(name):
+    for d in ("/usr/bin", "/usr/local/bin", "/bin"):
+        p = d + "/" + name
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def parse_hypr_option_value(v):
+    """Extract normalized string value from `hyprctl getoption -j` / IPC dict."""
+    if not isinstance(v, dict):
+        return None
+    if isinstance(v.get("bool"), bool):
+        return "1" if v["bool"] else "0"
+    n = v.get("int")
+    if isinstance(n, int) and not isinstance(n, bool):
+        return str(n)
+    f = v.get("float")
+    if isinstance(f, (int, float)) and not isinstance(f, bool):
+        return str(f)
+    s = v.get("str")
+    if isinstance(s, str) and safe_command(s):
+        return s
+    return None
+
+
+def hypr_get_option_str(opt):
+    """Runtime `hyprctl getoption -j <opt>` via Hyprland IPC (fallback CLI)."""
+    if not valid_option(opt):
+        return None
+    v = _get_option(opt)
+    if v is None and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hb = _find_bin("hyprctl")
+        if hb:
+            raw = _run_cmd_capture([hb, "getoption", "-j", opt], secs=1.5, cap=4096)
+            if raw:
+                try:
+                    d = json.loads(raw)
+                    if isinstance(d, dict):
+                        v = d
+                except ValueError:
+                    v = None
+    return parse_hypr_option_value(v) if v else None
+
+
+def _hypr_lua(opt, val):
+    """Build runtime `hl.config({...})` for known Hyprland 0.57+ Lua options."""
+    bool_opts = {"decoration:blur:enabled", "decoration:shadow:enabled"}
+    int_opts = {"render:direct_scanout"}
+    if opt not in bool_opts and opt not in int_opts:
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return None
+    val_lua = ("true" if iv != 0 else "false") if opt in bool_opts else str(max(0, min(2, iv)))
+    parts = opt.split(":")
+    s = "hl.config({ "
+    for p in parts[:-1]:
+        s += "%s = { " % p
+    s += "%s = %s" % (parts[-1], val_lua)
+    for _ in parts[:-1]:
+        s += " }"
+    s += " })"
+    return s
+
+
+def hypr_keyword(opt, val):
+    """Runtime Hyprland option set (`eval hl.config(...)` on 0.57+, fallback `keyword`)."""
+    val_s = str(val)
+    if not valid_option(opt) or not safe_command(val_s):
+        return False
+    lua = _hypr_lua(opt, val)
+    if lua:
+        r_eval = hypr_request("eval " + lua, 4096)
+        if r_eval is not None and r_eval.strip() == "ok":
+            return True
+    r = hypr_request("keyword %s %s" % (opt, val_s), 4096)
+    if r is not None:
+        return r.strip() == "ok"
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hb = _find_bin("hyprctl")
+        if hb:
+            if lua:
+                raw_e = _run_cmd_capture([hb, "eval", lua], secs=1.5, cap=4096)
+                if raw_e is not None and raw_e.strip() == "ok":
+                    return True
+            raw = _run_cmd_capture([hb, "keyword", opt, val_s], secs=1.5, cap=4096)
+            return raw is not None and raw.strip() == "ok"
+    return False
+
+
 BATCH_MAX = 64
 
 
@@ -1810,6 +2014,7 @@ def parse_wins(arr, mons):
             "pinned": c.get("pinned") is True,
             "title": title[:60], "class": cls[:128], "_pid": pid,
             "_fs": fs_covering(c.get("fullscreen")),
+            "_fhid": c.get("focusHistoryID") if isinstance(c.get("focusHistoryID"), int) and not isinstance(c.get("focusHistoryID"), bool) else (1 << 60),
         })
     return wins
 
@@ -1832,6 +2037,7 @@ def group_by_pid(wins):
     by = {}
     for w in wins:
         w.pop("_fs", None)
+        w.pop("_fhid", None)
         by.setdefault(w.pop("_pid"), []).append(w)
     return by
 
@@ -1907,19 +2113,149 @@ def file_cache_mb():
     return (active + inactive) // 1024
 
 
-def effective_avail_pct(total_mb, avail_mb, free_swap_mb, zram_backed, psi_some):
+def effective_avail_pct_with_ratio(total_mb, avail_mb, free_swap_mb, zram_backed, psi_some, ratio):
     """macOS kern.memorystatus_level-style informational availability index:
-    combines MemAvailable with compressible zram headroom when stalls are low."""
+    combines MemAvailable with real-ratio compressible zram headroom when stalls are low."""
     if total_mb <= 0:
         return 0.0
     base = (avail_mb / total_mb) * 100.0
     if zram_backed and free_swap_mb > 0 and psi_some < 10.0:
-        cap = min(free_swap_mb // 2, total_mb // 4)
+        r = min(max(float(ratio), 1.0), 20.0)
+        frac = max(0.0, 1.0 - 1.0 / r)
+        cap = min(free_swap_mb * frac, total_mb / 4.0)
         credit = cap * (1.0 - max(psi_some, 0.0) / 10.0)
     else:
         credit = 0.0
     eff = ((avail_mb + credit) / total_mb) * 100.0
     return min(max(eff, base), 99.0)
+
+
+def effective_avail_pct(total_mb, avail_mb, free_swap_mb, zram_backed, psi_some):
+    return effective_avail_pct_with_ratio(total_mb, avail_mb, free_swap_mb, zram_backed, psi_some, 2.0)
+
+
+def mem_psi_totals():
+    """Cumulative `(some_total_us, full_total_us)` from `/proc/pressure/memory`."""
+    some_us = full_us = 0
+    for line in (read_trim("/proc/pressure/memory") or "").splitlines():
+        for tok in line.split():
+            if tok.startswith("total="):
+                try:
+                    n = int(tok[6:])
+                except ValueError:
+                    n = 0
+                if line.startswith("some"):
+                    some_us = n
+                elif line.startswith("full"):
+                    full_us = n
+    return some_us, full_us
+
+
+def disk_swap_used_mb_from(swaps_text):
+    used_kb = 0
+    for line in (swaps_text or "").splitlines()[1:]:
+        cols = line.split()
+        if len(cols) < 4 or "zram" in cols[0]:
+            continue
+        try:
+            used_kb += int(cols[3])
+        except ValueError:
+            continue
+    return used_kb // 1024
+
+
+def disk_swap_used_mb():
+    return disk_swap_used_mb_from(read_trim("/proc/swaps") or "")
+
+
+def parse_zram_mm_stat(text):
+    cols = (text or "").split()
+    if len(cols) < 3:
+        return None
+    try:
+        return int(cols[0]), int(cols[1]), int(cols[2])
+    except ValueError:
+        return None
+
+
+def zram_mm_bytes():
+    found = False
+    orig = used = 0
+    for i in range(4):
+        txt = read_trim("/sys/block/zram%d/mm_stat" % i)
+        if not txt:
+            continue
+        parsed = parse_zram_mm_stat(txt)
+        if parsed:
+            found = True
+            orig += parsed[0]
+            used += parsed[2]
+    return (orig, used) if found else None
+
+
+def zram_active_algo():
+    txt = read_trim("/sys/block/zram0/comp_algorithm") or ""
+    for tok in txt.split():
+        if tok.startswith("[") and tok.endswith("]") and len(tok) > 2:
+            return cap_str(tok[1:-1])
+    return ""
+
+
+def comp_stats():
+    cap_mb, free_mb = zram_stats()
+    if cap_mb > 0:
+        mm = zram_mm_bytes() or (0, 0)
+        return {
+            "kind": "zram",
+            "orig_mb": mm[0] // MIB,
+            "used_mb": mm[1] // MIB,
+            "cap_mb": cap_mb,
+            "free_mb": free_mb,
+            "algo": zram_active_algo(),
+        }
+    mi = read_trim("/proc/meminfo") or ""
+    zswap_kb = zswapped_kb = 0
+    for line in mi.splitlines():
+        k, _, rest = line.partition(":")
+        if k == "Zswap":
+            zswap_kb = _first_int(rest)
+        elif k == "Zswapped":
+            zswapped_kb = _first_int(rest)
+    if zswap_kb > 0 or zswapped_kb > 0:
+        return {
+            "kind": "zswap",
+            "orig_mb": zswapped_kb // 1024,
+            "used_mb": zswap_kb // 1024,
+            "cap_mb": 0,
+            "free_mb": 0,
+            "algo": "",
+        }
+    return None
+
+
+def uma_gpu_mb():
+    """Unified-memory GPU pool currently pinned (Apple Silicon / AMD APU)."""
+    try:
+        cards = sorted(os.listdir("/sys/class/drm"))
+    except OSError:
+        return 0
+    total_b = 0
+    for name in cards:
+        if not name.startswith("card") or "-" in name:
+            continue
+        dev = "/sys/class/drm/%s/device" % name
+        txt = read_trim(dev + "/gpu_memory")
+        if txt:
+            m = parse_agx_mem(txt)
+            if m:
+                total_b += int(m.get("user_resident", 0)) + int(m.get("kernel_resident", 0))
+                continue
+        gtt = read_trim(dev + "/mem_info_gtt_used")
+        if gtt and gtt.isdigit():
+            vram_tot = read_trim(dev + "/mem_info_vram_total")
+            if vram_tot and vram_tot.isdigit() and int(vram_tot) <= 2 * 1024 * MIB:
+                total_b += int(gtt)
+    return total_b // MIB
 
 
 def mem_info():
@@ -1998,6 +2334,29 @@ def zswap_status():
     return True, read_trim(p) == "Y", zram
 
 
+def valid_rule_comm(s):
+    if not isinstance(s, str) or not s or len(s) > 32:
+        return False
+    if s in GENERIC_COMMS or s in PROTECT_COMMS:
+        return False
+    return all(c.isalnum() or c in "._-+" for c in s) and s.isascii()
+
+
+def validate_mem_rules(obj):
+    out_map = {}
+    if not isinstance(obj, dict):
+        return out_map
+    for k, v in list(obj.items())[:128]:
+        if valid_rule_comm(k) and v in ("pin", "eager"):
+            out_map[k] = v
+    return out_map
+
+
+def mem_rules():
+    r = read_prefs().get("memRules")
+    return r if isinstance(r, dict) else {}
+
+
 def read_prefs():
     v = read_json(state_dir(), PREFS)
     outp = {}
@@ -2009,6 +2368,11 @@ def read_prefs():
             continue
         if kind == "bool":
             ok = isinstance(x, bool)
+        elif kind == "rules_map":
+            cleaned = validate_mem_rules(x)
+            if cleaned:
+                outp[k] = cleaned
+            continue
         elif kind in ("mode", "sort", "px", "engine", "gov_profile", "session_boost", "anr_mode", "surface"):
             ok = isinstance(x, str) and pref_value(kind, x) is not None
         else:
@@ -2139,7 +2503,7 @@ def now_from_history():
 
 # ---------- state ----------
 
-def collect_background(by_pid, marks):
+def collect_background(by_pid, marks, use_pss=False):
     windowed = {comm(p) for p in by_pid} - EXCLUDE_COMMS
     groups = {}
     for pid, u in all_pids():
@@ -2163,7 +2527,10 @@ def collect_background(by_pid, marks):
             mech, unit, frozen = "signal", "", biggest in marks and pid_stopped(biggest)
         if rkb + skb < MIN_BG_RSS_KB and not frozen:
             continue
-        rows.append({"pid": biggest, "name": name, "rss_mb": rkb // 1024,
+        mem_kb = family_mem_kb(pids, 0) if use_pss else rkb
+        if mem_kb + skb < MIN_BG_RSS_KB and not frozen:
+            continue
+        rows.append({"pid": biggest, "name": name, "rss_mb": mem_kb // 1024,
                      "swap_mb": skb // 1024, "procs": len(pids), "unit": unit,
                      "mechanism": mech, "frozen": frozen})
     rows.sort(key=lambda r: -(r["rss_mb"] + r["swap_mb"]))
@@ -2209,8 +2576,10 @@ def app_rows(by_pid, brief=False):
             continue
         family = [pid] if brief else comm_family(pid)
         scopes = family_scopes(family)
-        rss = sum(rss_kb(p) for p in family)
-        gpu_mb = 0 if brief else (drm_family_kb(family) // 1024)
+        drm_kb = 0 if brief else drm_family_kb(family)
+        rss = sum(rss_kb(p) for p in family) if brief else family_mem_kb(family, drm_kb)
+        swp_kb = 0 if brief else sum(swap_kb(p) for p in family)
+        gpu_mb = drm_kb // 1024
         if scopes:
             frozen = any(scope_frozen(cg) for cg, _ in scopes) or any(u in units for _, u in scopes)
             mech, unit = "scope", scopes[0][1]
@@ -2220,7 +2589,8 @@ def app_rows(by_pid, brief=False):
             mech, unit = "signal", cg[1] if cg else ""
         apps.append({"pid": pid, "name": cap_str(c), "title": cap_str(wins[0]["title"]),
                      "class": wins[0]["class"],
-                     "rss_mb": rss // 1024, "gpu_mb": gpu_mb, "unit": cap_str(unit), "mechanism": mech,
+                     "rss_mb": rss // 1024, "swap_mb": swp_kb // 1024,
+                     "gpu_mb": gpu_mb, "unit": cap_str(unit), "mechanism": mech,
                      "frozen": frozen, "windows": len(wins), "procs": len(family),
                      "wins": wins[:64]})
     apps.sort(key=lambda a: -(a["rss_mb"] + a["gpu_mb"]))
@@ -2240,7 +2610,7 @@ def cmd_state(brief=False):
         m["fullscreen"], m["fs_addr"] = bool(fs), fs
     by_pid = group_by_pid(wins)
     apps, marks = app_rows(by_pid, brief)
-    background = [] if brief else collect_background(by_pid, marks)
+    background = [] if brief else collect_background(by_pid, marks, use_pss=True)
     system = [] if brief else collect_system(by_pid)
     for row in apps + background + system:
         row["start"] = start_time(row["pid"]) or 0
@@ -2248,8 +2618,12 @@ def cmd_state(brief=False):
     total, avail, psi, psi_full, swap_total, swap_used = mem_info()
     fc_mb = file_cache_mb()
     zs_avail, zs_on, zram = zswap_status()
+    comp = comp_stats()
+    comp_ratio = (comp["orig_mb"] / comp["used_mb"]) if (comp and comp["used_mb"] > 0 and comp["orig_mb"] > 0) else 2.0
     avail_pct, critical = pressure(total, avail, psi_full)
-    eff_avail = effective_avail_pct(total, avail, zram_free_mb(), zram, psi)
+    eff_avail = effective_avail_pct_with_ratio(total, avail, zram_free_mb(), zram, psi, comp_ratio)
+    disk_swp_mb = disk_swap_used_mb()
+    uma_mb = 0 if brief else uma_gpu_mb()
     sug = []
     for b in background:
         if not b["frozen"] and b["swap_mb"] >= 200 and b["rss_mb"] <= 100 and b["start"]:
@@ -2273,7 +2647,8 @@ def cmd_state(brief=False):
         "mem": {"total_mb": total, "avail_mb": avail, "file_cache_mb": fc_mb,
                 "effective_avail_pct": round(eff_avail, 1), "psi_some10": round(psi, 2),
                 "swap_total_mb": swap_total, "swap_used_mb": swap_used,
-                "swappiness": vm_swappiness()},
+                "swap_disk_used_mb": disk_swp_mb, "uma_gpu_mb": uma_mb,
+                "comp": comp, "swappiness": vm_swappiness()},
         "pressure": {"avail_pct": round(avail_pct, 1), "critical": critical,
                      "default_max_ram": MemProfile.for_total_mb(total).default_max_ram_pct},
         "zswap": {"available": zs_avail, "enabled": zs_on, "zram": zram},
@@ -2682,12 +3057,17 @@ ROLE_RANK = {"browser": 0, "renderer": 1, "gpu": 2, "network": 3, "audio": 4,
 
 def cmd_procs(t):
     verify(t)[0].close()
+    members = comm_family(t[0])
+    drm_by_pid = drm_per_pid_kb(members)
     rows = []
-    for p in comm_family(t[0]):
+    for p in members:
+        pid_drm_kb = drm_by_pid.get(p, 0)
+        mem_kb = family_mem_kb([p], pid_drm_kb)
         rows.append({"pid": p, "start": 0, "comm": cap_str(comm(p)),
                      "role": cap_str("browser" if p == t[0] else proc_role(p)),
-                     "rss_mb": rss_kb(p) // 1024, "state": pid_state(p)})
-    rows.sort(key=lambda r: (ROLE_RANK.get(r["role"], 1), -r["rss_mb"]))
+                     "rss_mb": mem_kb // 1024, "gpu_mb": pid_drm_kb // 1024,
+                     "state": pid_state(p)})
+    rows.sort(key=lambda r: (ROLE_RANK.get(r["role"], 1), -(r["rss_mb"] + r["gpu_mb"])))
     rows = rows[:40]
     for r in rows:
         r["start"] = start_time(r["pid"]) or 0
@@ -2715,6 +3095,41 @@ def cmd_pref(key, value):
         # Serialize the whole read/modify/replace, across both engines.
         v = read_prefs()
         v[key] = val
+        d.write_atomic(PREFS, json.dumps(v, separators=(",", ":")).encode())
+    except OSError:
+        warn("preferences lock unavailable")
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def cmd_rule(comm_name, mode):
+    """Set or clear a per-app memory rule (`pin` | `eager` | `smart`)."""
+    if not valid_rule_comm(comm_name) or mode not in ("pin", "eager", "smart", "clear", "none"):
+        return
+    d = state_dir()
+    if not d:
+        return
+    fd = None
+    try:
+        deadline = time.monotonic() + 2.0
+        while fd is None:
+            fd = d.try_lock("prefs.lock")
+            if fd is None:
+                if time.monotonic() >= deadline:
+                    warn("preferences lock timed out")
+                    return
+                time.sleep(.01)
+        v = read_prefs()
+        rules = dict(v.get("memRules", {})) if isinstance(v.get("memRules"), dict) else {}
+        if mode in ("pin", "eager"):
+            rules[comm_name] = mode
+        else:
+            rules.pop(comm_name, None)
+        if rules:
+            v["memRules"] = rules
+        else:
+            v.pop("memRules", None)
         d.write_atomic(PREFS, json.dumps(v, separators=(",", ":")).encode())
     except OSError:
         warn("preferences lock unavailable")
@@ -3625,9 +4040,44 @@ CPU_BUSY_OFF_PROACTIVE = 5.0
 # Ticks without any QoS target before a cpu controller we enabled is released.
 QOS_IDLE_TICKS = 15
 CPU_WEIGHT_FOREGROUND = 300
+CPU_WEIGHT_FOREGROUND_BOOST = 500
 CPU_WEIGHT_NAPPED = 20
 CPU_WEIGHT_BATCH_ELEVATED = 25
 CPU_WEIGHT_BATCH_CRITICAL = 10
+# v0.6 Performance Lab constants (100% rootless, runtime-only).
+IOPRIO_WHO_PROCESS = 1
+IOPRIO_CLASS_IDLE = 3 << 13
+IO_HAMMER_MB_S = 4.0
+IO_PSI_THRESHOLD = 2.0
+IOPRIO_MAX_PIDS_PER_SCOPE = 32
+IOPRIO_MAX_SAVED = 1024
+VALID_IO_PRIO_CLASSES = ("no-change", "promote-to-rt", "restrict-to-be", "idle", "none-to-rt")
+FRAME_GUARD_SCANOUT_OPT = "render:direct_scanout"
+FRAME_GUARD_LOAD_OPTS = ("decoration:blur:enabled", "decoration:shadow:enabled")
+FRAME_GUARD_ALLOWED_OPTS = (FRAME_GUARD_SCANOUT_OPT,) + FRAME_GUARD_LOAD_OPTS
+FRAME_GUARD_IO_PSI_THRESHOLD = 5.0
+FRAME_GUARD_CALM_RESTORE_S = 10.0
+FOCUS_BOOST_CALM_RESTORE_S = 15.0
+POWER_RECHECK_S = 30.0
+# v0.7 Performance Lab: adaptive cgroup v2 `io.max` write caps on the root
+# disk (`none`, `kyber`, and `mq-deadline` do not isolate buffered writeback
+# via idle I/O priority; only `bfq` does).
+IO_MAX_WBPS = 32 * MIB
+IO_MAX_WBPS_MB = IO_MAX_WBPS // MIB
+IO_MAX_TRIGGER_PSI = 5.0        # victim io psi some avg10 that marks contention
+IO_MAX_SEVERE_PSI = 15.0        # caps even on bfq
+IO_MAX_RELEASE_PSI = 2.0        # below this for IO_MAX_CALM_TICKS ticks: lift every cap
+IO_MAX_CALM_TICKS = 2
+IO_MAX_PROBE_TICKS = 15         # ticks held below severe before a probe lift
+IO_MAX_PROBE_COOLDOWN_TICKS = 6 # cooldown ticks (~12s > avg10 10s window) after probe lift
+IO_WRITE_HOT_TICKS = 2          # ticks writing >= IO_HAMMER_MB_S before a scope can be capped
+ROOT_BLOCK_MAX_DEPTH = 4        # dm-crypt / LVM slave levels walked down to the disk
+# v0.7 Frame-Guard: sustained GPU / CPU saturation triggers.
+FRAME_GUARD_GPU_BUSY_PCT = 80.0
+FRAME_GUARD_GPU_TICKS = 2
+FRAME_GUARD_CPU_PCT = 85.0
+FRAME_GUARD_CPU_TICKS = 3
+VALID_POWER_PROFILES = ("power-saver", "balanced", "performance")
 PEAK_WINDOW = 120.0
 SWEEP_CHUNK = 256 * MIB
 SWEEP_DEADLINE = 1.5
@@ -3798,6 +4248,296 @@ def gov_policy(cls, level, app_focused, p):
         return False, _rp(swp, 0 if crit else p.idle_elevated_s // 2, False, True, 0)
     # interactive
     return False, _rp(swp, p.idle_critical_s if crit else p.idle_elevated_s, False, True, 2)
+
+
+BROWSER_ELECTRON_COMMS = {
+    "chrome", "chromium", "brave", "vivaldi-bin", "vivaldi", "msedge",
+    "firefox", "firefox-bin", "zen-bin", "zen", "librewolf", "opera",
+    "thorium", "helium", "web content", "isolated web co", "webextensions",
+    "electron", "discord", "vesktop", "slack", "signal-desktop",
+    "code", "cursor", "windsurf", "obsidian", "spotify", "t3code",
+    "element-desktop", "notion", "teams", "claude-desktop",
+}
+TIMERSLACK_ELEVATED_NS = 50_000_000
+TIMERSLACK_NAPPED_NS = 100_000_000
+RECLAIM_ALLOWANCE_MIN = 8 * MIB
+RECLAIM_ALLOWANCE_STEP = 16 * MIB
+INCOMPRESSIBLE_COOLDOWN = 300.0
+REFAULT_BACKOFF_COOLDOWN = 20.0
+EVENT_RING_MAX = 12
+
+
+def parse_memory_stat(text):
+    s = {
+        "anon": 0, "inactive_anon": 0, "active_anon": 0,
+        "file": 0, "inactive_file": 0,
+        "refault_anon": 0, "restore_anon": 0,
+        "pgscan_proactive": 0, "pgsteal_proactive": 0,
+    }
+    for line in (text or "").splitlines():
+        k, sep, v = line.partition(" ")
+        if not sep:
+            continue
+        try:
+            n = int(v.strip())
+        except ValueError:
+            continue
+        if k in ("anon", "inactive_anon", "active_anon", "file", "inactive_file",
+                 "pgscan_proactive", "pgsteal_proactive"):
+            s[k] = n
+        elif k == "workingset_refault_anon":
+            s["refault_anon"] = n
+        elif k == "workingset_restore_anon":
+            s["restore_anon"] = n
+    return s
+
+
+def read_scope_stat(rel):
+    return parse_memory_stat(read_trim(CGROOT + rel + "/memory.stat") or "")
+
+
+def is_browser_or_electron(comms, unit):
+    ul = (unit or "").lower()
+    if any(tok in ul for tok in ("browser-prewarm", "chrome", "chromium", "firefox",
+                                 "electron", "discord", "slack", "obsidian", "t3code",
+                                 "signal", "spotify")):
+        return True
+    for c in comms:
+        cl = c.lower()
+        if cl in BROWSER_ELECTRON_COMMS or c.startswith(("Chrome_", "Web Content", "Isolated Web")):
+            return True
+    return False
+
+
+def leaf_rule(comms, rules):
+    if not rules:
+        return None
+    found = None
+    for c in comms:
+        r = rules.get(c)
+        if r == "pin":
+            return "pin"
+        if r == "eager":
+            found = "eager"
+    return found
+
+
+def gov_policy_v2(cls, level, app_focused, app_visible, browser_electron, rule, inactive_anon, p):
+    if rule == "pin" or cls == "protected" or level == "calm":
+        return False, None
+    crit = level == "critical"
+    eager = rule == "eager"
+    swp = SWAPPINESS_CRITICAL if crit else SWAPPINESS_ELEVATED
+    focused_cold_min = 256 * MIB if p.total_mb <= 8192 else 384 * MIB
+    if cls == "foreground":
+        if browser_electron and inactive_anon >= focused_cold_min:
+            return False, _rp(SWAPPINESS_ELEVATED, 0, True, True, 1)
+        return False, None
+    if cls == "batch":
+        return True, _rp(SWAPPINESS_ELEVATED, 0, False, False, 0)
+    if cls == "service":
+        if app_focused:
+            return False, (_rp(swp, 0, True, True, 1) if crit else None)
+        idle = 0 if crit else (min(p.idle_elevated_s // 4, 15) if eager else p.idle_elevated_s // 2)
+        return crit, _rp(SWAPPINESS_ELEVATED, idle, True, True, 1)
+    if cls == "helper":
+        if app_focused:
+            if crit or (browser_electron and inactive_anon >= focused_cold_min):
+                return False, _rp(SWAPPINESS_ELEVATED, 0, True, True, 1)
+            return False, None
+        if app_visible and not crit and not eager:
+            return False, None
+        if crit:
+            return False, _rp(swp, 0, app_visible and not eager, True, 0)
+        if eager:
+            idle = min(p.idle_elevated_s // 4, 15)
+        elif browser_electron:
+            idle = min(p.idle_elevated_s // 3, 20)
+        else:
+            idle = p.idle_elevated_s // 2
+        return False, _rp(swp, idle, app_visible, True, 0)
+    # interactive
+    if app_focused:
+        return False, None
+    if app_visible and not crit and not eager:
+        return False, None
+    if crit:
+        idle = min(p.idle_critical_s // 2, 10) if browser_electron else p.idle_critical_s
+    elif browser_electron:
+        idle = min(p.idle_elevated_s // 2, 30)
+    else:
+        idle = p.idle_elevated_s
+    if eager:
+        idle = 0 if crit else min(idle // 2, 15)
+    return False, _rp(swp, idle, app_visible and not eager, True, 2)
+
+
+def gov_next_high_v2(cur, high, level, squeeze, self_psi, peak, stat, p):
+    act = gov_next_high(cur, high, level, squeeze, self_psi, peak, p)
+    if not squeeze or self_psi >= SELF_PSI_HOLD or act[0] != "set":
+        return act
+    if stat["anon"] == 0 and stat["file"] == 0:
+        return act
+    cold = (stat["inactive_anon"] // 2) + stat["inactive_file"]
+    ws_floor = max(0, cur - cold)
+    clamped = max(act[1], ws_floor)
+    if high is not None and clamped >= high:
+        return ("keep",)
+    if high is None and clamped >= cur:
+        return ("keep",)
+    return ("set", clamped)
+
+
+class ScopeLoopState:
+    __slots__ = ("prev_refault_anon", "prev_restore_anon", "prev_pgscan", "prev_pgsteal",
+                 "last_sample", "refault_ewma_fast", "refault_ewma_slow", "allowance_bytes",
+                 "backoff_until", "incomp_until", "working_set_bytes")
+
+    def __init__(self):
+        self.prev_refault_anon = 0
+        self.prev_restore_anon = 0
+        self.prev_pgscan = 0
+        self.prev_pgsteal = 0
+        self.last_sample = None
+        self.refault_ewma_fast = 0.0
+        self.refault_ewma_slow = 0.0
+        self.allowance_bytes = RECLAIM_CHUNK_ELEVATED
+        self.backoff_until = 0.0
+        self.incomp_until = 0.0
+        self.working_set_bytes = 0
+
+    def observe(self, stat, now):
+        if self.last_sample is not None:
+            dt = max(now - self.last_sample, 0.25)
+            d_ref = max(0, stat["refault_anon"] - self.prev_refault_anon)
+            d_res = max(0, stat["restore_anon"] - self.prev_restore_anon)
+            rate = (d_ref + d_res) / dt
+            self.refault_ewma_fast = self.refault_ewma_fast * 0.6 + rate * 0.4
+            self.refault_ewma_slow = self.refault_ewma_slow * 0.94 + rate * 0.06
+            if self.refault_ewma_fast >= 4.0 or d_ref > 64 or d_res > 64:
+                self.allowance_bytes = max(self.allowance_bytes // 2, RECLAIM_ALLOWANCE_MIN)
+                self.backoff_until = now + REFAULT_BACKOFF_COOLDOWN
+        self.prev_refault_anon = stat["refault_anon"]
+        self.prev_restore_anon = stat["restore_anon"]
+        self.prev_pgscan = stat["pgscan_proactive"]
+        self.prev_pgsteal = stat["pgsteal_proactive"]
+        self.last_sample = now
+
+    def on_reclaim_result(self, before_stat, after_stat, z_before, z_after, swapped, now):
+        d_scan = max(0, after_stat["pgscan_proactive"] - before_stat["pgscan_proactive"])
+        d_steal = max(0, after_stat["pgsteal_proactive"] - before_stat["pgsteal_proactive"])
+        d_ref = max(0, after_stat["refault_anon"] - before_stat["refault_anon"])
+        eff = (d_steal / d_scan) if d_scan >= 64 else 1.0
+        if d_ref > 32 or eff < 0.20 or swapped == 0:
+            self.allowance_bytes = max(self.allowance_bytes // 2, RECLAIM_ALLOWANCE_MIN)
+            if d_ref > 32:
+                self.backoff_until = now + REFAULT_BACKOFF_COOLDOWN
+        elif eff >= 0.25 and self.refault_ewma_fast < 1.0:
+            self.allowance_bytes = min(self.allowance_bytes + RECLAIM_ALLOWANCE_STEP, RECLAIM_CHUNK_CRITICAL)
+        if z_before and z_after:
+            d_orig = max(0, z_after[0] - z_before[0])
+            d_used = max(0, z_after[1] - z_before[1])
+            if d_orig >= 8 * MIB and d_used > 0 and (d_orig / d_used) < 1.15:
+                self.incomp_until = now + INCOMPRESSIBLE_COOLDOWN
+                self.allowance_bytes = RECLAIM_ALLOWANCE_MIN
+
+    def bound_chunk(self, base_chunk, stat, lvl, focused_browser, budget_left):
+        if base_chunk <= 0 or budget_left <= 0:
+            return 0
+        if focused_browser and (self.refault_ewma_fast >= 0.5 or self.refault_ewma_slow >= 1.0):
+            return 0
+        if stat["anon"] == 0 and stat["inactive_anon"] == 0:
+            return min(base_chunk, self.allowance_bytes, budget_left)
+        gamma = 0.35 if focused_browser else (0.80 if lvl == "critical" else 0.50)
+        cold_cap = int(stat["inactive_anon"] * gamma)
+        if cold_cap < 4 * MIB:
+            return 0
+        ws_cap = (1 << 62) if (lvl == "critical" or self.working_set_bytes == 0) else max(0, stat["anon"] - self.working_set_bytes)
+        return min(base_chunk, self.allowance_bytes, cold_cap, ws_cap, budget_left)
+
+
+class HoltTracker:
+    def __init__(self):
+        self.level_mb = 0.0
+        self.trend_mb_s = 0.0
+        self.samples = 0
+        self.last_sample = None
+        self.prev_psi_us = None
+        self.inst_psi_some_pct = 0.0
+        self.ring = []
+        self.total_mb = 0
+
+    def sample(self, now, total_mb, avail_mb, psi_some_us, psi_full_us):
+        self.total_mb = total_mb
+        x = float(avail_mb)
+        if self.last_sample is not None:
+            dt = now - self.last_sample
+            if dt >= 0.1:
+                prev_l = self.level_mb
+                if self.samples <= 1:
+                    self.level_mb = x
+                    self.trend_mb_s = (x - prev_l) / dt
+                else:
+                    new_l = 0.5 * x + 0.5 * (prev_l + self.trend_mb_s * dt)
+                    slope = (new_l - prev_l) / dt
+                    self.trend_mb_s = 0.35 * slope + 0.65 * self.trend_mb_s
+                    self.level_mb = new_l
+                self.samples += 1
+                if self.prev_psi_us is not None:
+                    ds = max(0, psi_some_us - self.prev_psi_us[0])
+                    df = max(0, psi_full_us - self.prev_psi_us[1])
+                    self.inst_psi_some_pct = min(max(ds / (dt * 1e6) * 100.0, 0.0), 100.0)
+                    self.ring.append((now, ds, df))
+        else:
+            self.level_mb = x
+            self.trend_mb_s = 0.0
+            self.samples = 1
+        self.last_sample = now
+        self.prev_psi_us = (psi_some_us, psi_full_us)
+        cutoff = now - 300.0
+        while self.ring and self.ring[0][0] < cutoff:
+            self.ring.pop(0)
+
+    def tte_critical_s(self, p):
+        if self.total_mb <= 0 or self.trend_mb_s >= -32.0:
+            return None
+        crit_mb = self.total_mb * (p.critical_enter / 100.0)
+        if self.level_mb <= crit_mb:
+            return 0.0
+        return (self.level_mb - crit_mb) / (-self.trend_mb_s)
+
+    def predictive_level(self, p):
+        if self.trend_mb_s > -256.0:
+            return None
+        tte = self.tte_critical_s(p)
+        if tte is None:
+            return None
+        if tte < 2.0:
+            return "critical"
+        if tte < 4.0:
+            return "elevated"
+        return None
+
+    def stall_ms_5m(self):
+        s_us = sum(x[1] for x in self.ring)
+        f_us = sum(x[2] for x in self.ring)
+        return s_us // 1000, f_us // 1000
+
+
+def push_gov_event(ring, kind, app, mb, reason):
+    ts = int(time.time())
+    if kind in ("compress", "filecache") and ring:
+        last = ring[-1]
+        if last["kind"] == kind and last["app"] == app and (ts - last["ts"]) <= 60:
+            last["mb"] += int(mb)
+            last["ts"] = ts
+            if reason:
+                last["reason"] = cap_str(reason)
+            return
+    ring.append({"ts": ts, "kind": cap_str(kind), "app": cap_str(app),
+                 "mb": int(mb), "reason": cap_str(reason)})
+    if len(ring) > EVENT_RING_MAX:
+        del ring[:-EVENT_RING_MAX]
 
 
 def sweep_eligible(cls, aggressive):
@@ -4200,7 +4940,7 @@ def qos_facts(app_focused, app_visible, exempt_from_nap, idle_s):
 QOS_NONE = (None, None)
 
 
-def gov_qos_policy(cls, level, cpu_busy, f, p, mode, ecore_uclamp):
+def gov_qos_policy(cls, level, cpu_busy, f, p, mode, ecore_uclamp, focus_boost=False):
     """CPU QoS for one leaf, in the spirit of macOS App Nap: the target
     (cpu_weight or None, uclamp_max_pct or None).
     - The focused app is boosted (never clamped) while memory is under
@@ -4220,7 +4960,8 @@ def gov_qos_policy(cls, level, cpu_busy, f, p, mode, ecore_uclamp):
         return QOS_NONE
     pressured = level != "calm"
     if cls == "foreground":
-        return (CPU_WEIGHT_FOREGROUND, None) if (pressured or cpu_busy) else QOS_NONE
+        fg_w = CPU_WEIGHT_FOREGROUND_BOOST if focus_boost else CPU_WEIGHT_FOREGROUND
+        return (fg_w, None) if (pressured or cpu_busy) else QOS_NONE
     if cls == "batch":
         if level == "critical":
             return CPU_WEIGHT_BATCH_CRITICAL, ecore_uclamp
@@ -4369,6 +5110,403 @@ def cpu_psi_some():
     return psi_some_avg10(read_trim("/proc/pressure/cpu")) or 0.0
 
 
+def io_psi_some():
+    """System I/O pressure `some avg10` (0.0 when PSI is unavailable)."""
+    return psi_some_avg10(read_trim("/proc/pressure/io")) or 0.0
+
+
+def io_delegated():
+    """True when the cgroup v2 `io` controller is delegated to user@UID.service."""
+    return has_controller(user_root(), "cgroup.controllers", "io")
+
+
+def parse_btrfs_root(mounts_text):
+    """True when the root `/` mount in `/proc/mounts` has fstype `btrfs`."""
+    found = False
+    for line in (mounts_text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "/":
+            found = (parts[2] == "btrfs")
+    return found
+
+
+def is_btrfs_root():
+    return parse_btrfs_root(read_trim("/proc/self/mounts") or read_trim("/proc/mounts"))
+
+
+def parse_io_stat(text):
+    """Sum of `rbytes` + `wbytes` across all devices in cgroup v2 `io.stat`, or None."""
+    if not text:
+        return None
+    total = 0
+    found = False
+    for line in text.splitlines():
+        for tok in line.split():
+            if tok.startswith("rbytes=") or tok.startswith("wbytes="):
+                v = tok.split("=", 1)[1]
+                if v.isascii() and v.isdigit():
+                    total += int(v)
+                    found = True
+    return total if found else None
+
+
+def parse_proc_io(text):
+    """Sum of `read_bytes` + `write_bytes` from `/proc/<pid>/io`, or None."""
+    if not text:
+        return None
+    total = 0
+    found = False
+    for line in text.splitlines():
+        if line.startswith("read_bytes:") or line.startswith("write_bytes:"):
+            parts = line.split(":", 1)[1].split()
+            if parts and parts[0].isascii() and parts[0].isdigit():
+                total += int(parts[0])
+                found = True
+    return total if found else None
+
+
+def parse_io_stat_wbytes(text):
+    """Sum of `wbytes` across all devices in cgroup v2 `io.stat`, or None."""
+    if not text:
+        return None
+    total = 0
+    found = False
+    for line in text.splitlines():
+        for tok in line.split():
+            if tok.startswith("wbytes="):
+                v = tok[7:]
+                if v.isascii() and v.isdigit():
+                    total += int(v)
+                    found = True
+    return total if found else None
+
+
+def parse_proc_io_wbytes(text):
+    """`write_bytes` from `/proc/<pid>/io`, or None."""
+    for line in (text or "").splitlines():
+        if line.startswith("write_bytes:"):
+            parts = line.split(":", 1)[1].split()
+            if parts and parts[0].isascii() and parts[0].isdigit():
+                return int(parts[0])
+    return None
+
+
+def scope_io_rw_bytes(rel, pids):
+    """(total disk bytes, written bytes) of a scope: `io.stat` rbytes+wbytes /
+    wbytes, else `/proc/<pid>/io` across up to 32 own-UID PIDs; None for
+    whatever is unreadable."""
+    raw = read_trim(CGROOT + rel + "/io.stat")
+    if raw is not None:
+        if not raw:
+            return 0, 0
+        val = parse_io_stat(raw)
+        if val is not None:
+            return val, parse_io_stat_wbytes(raw) or 0
+    total = wtotal = 0
+    found = False
+    checked = 0
+    for p in pids:
+        if checked >= IOPRIO_MAX_PIDS_PER_SCOPE:
+            break
+        if not owned_by_us(p):
+            continue
+        checked += 1
+        text = read_trim("/proc/%d/io" % p, CAP_STATUS)
+        b = parse_proc_io(text)
+        if b is not None:
+            total += b
+            wtotal += parse_proc_io_wbytes(text) or 0
+            found = True
+    return (total, wtotal) if found else (None, None)
+
+
+def scope_io_bytes(rel, pids):
+    """Total disk bytes (`io.stat` rbytes+wbytes, else `/proc/<pid>/io` delta
+    across up to 32 own-UID PIDs), or None when unreadable."""
+    return scope_io_rw_bytes(rel, pids)[0]
+
+
+def io_rate_mb_s(prev_bytes, cur_bytes, dt_s):
+    if dt_s <= 0 or cur_bytes < prev_bytes:
+        return 0.0
+    return (cur_bytes - prev_bytes) / MIB / dt_s
+
+
+def io_qos_should_idle(cls, level, app_focused, app_visible, exempt, io_mb_s, io_psi_some10):
+    """Return Explain reason string if an idle/background scope should be put
+    in idle I/O priority, else None."""
+    if app_focused or exempt or cls in ("foreground", "protected"):
+        return None
+    if cls != "batch" and app_visible:
+        return None
+    if io_mb_s >= IO_HAMMER_MB_S:
+        return "%.1f MB/s" % io_mb_s
+    if io_psi_some10 >= IO_PSI_THRESHOLD and cls in ("batch", "interactive", "helper"):
+        return "io psi %.1f%%" % io_psi_some10
+    if level != "calm" and cls in ("batch", "interactive", "helper"):
+        return level
+    return None
+
+
+def _ioprio_syscalls():
+    import platform
+    m = platform.machine()
+    if m == "x86_64":
+        return 251, 252
+    if m == "aarch64":
+        return 30, 31
+    return None, None
+
+
+def ioprio_get(pid):
+    _, nr_get = _ioprio_syscalls()
+    if nr_get is None or _LIBC is None or not isinstance(pid, int) or pid <= 0:
+        return None
+    rc = _LIBC.syscall(nr_get, ctypes.c_int(IOPRIO_WHO_PROCESS), ctypes.c_int(pid))
+    return int(rc) if rc >= 0 else None
+
+
+def ioprio_set(pid, val):
+    nr_set, _ = _ioprio_syscalls()
+    if nr_set is None or _LIBC is None or not isinstance(pid, int) or pid <= 0:
+        return False
+    rc = _LIBC.syscall(nr_set, ctypes.c_int(IOPRIO_WHO_PROCESS), ctypes.c_int(pid), ctypes.c_int(int(val)))
+    return rc == 0
+
+
+def _parse_pid_start_key(k):
+    if not isinstance(k, str):
+        return None
+    parts = k.split(":")
+    if len(parts) != 2 or not all(p.isascii() and p.isdigit() for p in parts):
+        return None
+    pid, start = int(parts[0]), int(parts[1])
+    if pid <= 0 or start < 0:
+        return None
+    return pid, start
+
+
+def _load_saved_io_prio(v):
+    out_m = {}
+    obj = v.get("saved_io_prio")
+    if not isinstance(obj, dict):
+        return out_m
+    for rel, rec in list(obj.items())[:1024]:
+        if not cg_path_ok(rel) or not isinstance(rec, dict):
+            continue
+        orig = rec.get("orig")
+        wrote = rec.get("wrote")
+        if orig not in VALID_IO_PRIO_CLASSES or wrote not in VALID_IO_PRIO_CLASSES:
+            continue
+        out_m[rel] = (orig, wrote)
+    return out_m
+
+
+def _load_saved_ioprio_pids(v):
+    out_m = {}
+    obj = v.get("saved_ioprio_pids")
+    if not isinstance(obj, dict):
+        return out_m
+    for k, entry in list(obj.items())[:1024]:
+        if _parse_pid_start_key(k) is None or not isinstance(entry, dict):
+            continue
+        w = entry.get("wrote")
+        o = entry.get("orig", 0)
+        if not (isinstance(w, int) and not isinstance(w, bool) and 0 <= w <= 65535):
+            continue
+        if not (isinstance(o, int) and not isinstance(o, bool) and 0 <= o <= 65535):
+            o = 0
+        out_m[k] = (o, w)
+    return out_m
+
+
+def _release_ioprio_pids_with(saved, start_of, get_fn, set_fn):
+    n = 0
+    rem = {}
+    for k, (orig, wrote) in saved.items():
+        parsed = _parse_pid_start_key(k)
+        if parsed is None:
+            continue
+        pid, start = parsed
+        if start_of(pid) != start:
+            continue
+        if get_fn(pid) != wrote:
+            continue
+        if set_fn(pid, orig):
+            n += 1
+        else:
+            rem[k] = (orig, wrote)
+    return n, rem
+
+
+def _release_ioprio_pids(saved):
+    return _release_ioprio_pids_with(saved, start_time, ioprio_get, ioprio_set)
+
+
+def _load_saved_hypr_opts(v):
+    out_m = {}
+    obj = v.get("saved_hypr_opts")
+    if not isinstance(obj, dict):
+        return out_m
+    for opt, rec in list(obj.items())[:32]:
+        if opt not in FRAME_GUARD_ALLOWED_OPTS:
+            continue
+        if isinstance(rec, dict):
+            orig = rec.get("orig")
+            wrote = rec.get("wrote")
+            if isinstance(orig, str) and safe_command(orig) and isinstance(wrote, str) and safe_command(wrote):
+                out_m[opt] = (orig, wrote)
+        elif isinstance(rec, int) and not isinstance(rec, bool):
+            # Cross-engine compatibility with Rust's compact `{opt: orig_int}` format.
+            wrote = "1" if opt == FRAME_GUARD_SCANOUT_OPT else "0"
+            out_m[opt] = (str(rec), wrote)
+    return out_m
+
+
+def _release_hypr_opts_with(saved, get_fn, set_fn):
+    n = 0
+    rem = {}
+    for opt, (orig, wrote) in saved.items():
+        if opt not in FRAME_GUARD_ALLOWED_OPTS:
+            continue
+        live = get_fn(opt)
+        if live is None:
+            rem[opt] = (orig, wrote)
+            continue
+        if live != wrote:
+            continue
+        if set_fn(opt, orig):
+            n += 1
+        else:
+            rem[opt] = (orig, wrote)
+    return n, rem
+
+
+def _release_hypr_opts(saved):
+    return _release_hypr_opts_with(saved, hypr_get_option_str, hypr_keyword)
+
+
+def is_ac_power_from(entries):
+    """On AC power: a system (non-`Device`) Mains/USB supply is online, or the
+    machine has no system Battery at all (a desktop). Accepts `(kind, online)`
+    or `(kind, scope, online)` tuples for parity with Rust `on_ac_from`."""
+    norm = []
+    for e in entries:
+        if len(e) == 3:
+            norm.append(e)
+        else:
+            norm.append((e[0], None, e[1]))
+    system = [e for e in norm if e[1] != "Device"]
+    for kind, _, online in system:
+        if kind and (kind == "Mains" or kind.startswith("USB")) and online == "1":
+            return True
+    return not any(kind == "Battery" for kind, _, _ in system)
+
+
+def is_ac_power(base="/sys/class/power_supply"):
+    """Read `/sys/class/power_supply/*` and decide AC state via `is_ac_power_from`."""
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return True
+    entries = []
+    for name in names[:32]:
+        if name in ("", ".", "..") or "/" in name:
+            continue
+        p = base + "/" + name
+        kind = read_trim(p + "/type", 64)
+        scope = read_trim(p + "/scope", 64)
+        online = read_trim(p + "/online", 16)
+        entries.append((kind, scope, online))
+    return is_ac_power_from(entries)
+
+
+def power_profile_get():
+    """Current profile from `powerprofilesctl get`, or None."""
+    bin_p = _find_bin("powerprofilesctl")
+    if not bin_p:
+        return None
+    raw = _run_cmd_capture([bin_p, "get"], secs=2.0, cap=256)
+    if not raw:
+        return None
+    val = raw.strip()
+    return val if val in VALID_POWER_PROFILES else None
+
+
+def power_profile_set(profile):
+    """Set power profile via `powerprofilesctl set <profile>`."""
+    if profile not in VALID_POWER_PROFILES:
+        return False
+    bin_p = _find_bin("powerprofilesctl")
+    if not bin_p:
+        return False
+    return _run_cmd_capture([bin_p, "set", profile], secs=2.0, cap=256) is not None
+
+
+POWER_ORIG_FILE = "focus-boost-orig"
+
+
+def _read_persistent_power_orig():
+    d = state_dir()
+    if not d:
+        return None
+    val = (d.read_string(POWER_ORIG_FILE) or "").strip()
+    return val if val in ("balanced", "power-saver") else None
+
+
+def _write_persistent_power_orig(orig):
+    if orig not in ("balanced", "power-saver"):
+        return
+    d = state_dir()
+    if d:
+        d.write_atomic(POWER_ORIG_FILE, orig.encode("ascii"))
+
+
+def _clear_persistent_power_orig():
+    d = state_dir()
+    if d:
+        d.remove(POWER_ORIG_FILE)
+
+
+def _load_saved_power_profile(v):
+    rec = v.get("saved_power_profile")
+    if isinstance(rec, str) and rec in ("balanced", "power-saver"):
+        # Cross-engine compatibility with Rust's compact `"balanced"` format.
+        return (rec, "performance")
+    if isinstance(rec, dict):
+        orig = rec.get("orig")
+        wrote = rec.get("wrote")
+        if orig in ("balanced", "power-saver") and wrote in VALID_POWER_PROFILES:
+            return (orig, wrote)
+        return None
+    if rec is None:
+        persisted = _read_persistent_power_orig()
+        if persisted:
+            return (persisted, "performance")
+    return None
+
+
+def _release_power_profile_with(saved, get_fn, set_fn):
+    if saved is None:
+        return 0, None
+    orig, wrote = saved
+    cur = get_fn()
+    if cur is None:
+        return 0, saved
+    if cur != wrote:
+        return 0, None
+    if set_fn(orig):
+        return 1, None
+    return 0, saved
+
+
+def _release_power_profile(saved):
+    n, rem = _release_power_profile_with(saved, power_profile_get, power_profile_set)
+    if rem is None:
+        _clear_persistent_power_orig()
+    return n, rem
+
+
 def parse_refault_file(vmstat):
     """Cumulative `workingset_refault_file` of /proc/vmstat, in pages."""
     for line in (vmstat or "").splitlines():
@@ -4411,20 +5549,335 @@ def cg_children(rel):
     return names
 
 
+def sched_ext_active():
+    return read_trim("/sys/kernel/sched_ext/state") == "enabled"
+
+
+def _clean_token(v, cap=64):
+    """A short printable identifier (scheduler / scx ops name), else None."""
+    if not isinstance(v, str):
+        return None
+    v = v.strip()
+    if not v or len(v) > cap or not all(c.isascii() and (c.isalnum() or c in "-_.+:") for c in v):
+        return None
+    return v
+
+
+def read_sched_ext_ops():
+    """Name of the live sched_ext BPF scheduler (e.g. `rusty_1.0.4_x86_64`)
+    when `/sys/kernel/sched_ext/state` is `enabled`, else None."""
+    if read_trim("/sys/kernel/sched_ext/state") != "enabled":
+        return None
+    return _clean_token(read_trim("/sys/kernel/sched_ext/root/ops"))
+
+
+def parse_block_scheduler(text):
+    """Active `[bracketed]` entry of `queue/scheduler` (`none`, `kyber`,
+    `bfq`, `mq-deadline`, ...), or "" when no scheduler is selectable."""
+    for tok in (text or "").split():
+        if len(tok) > 2 and tok.startswith("[") and tok.endswith("]"):
+            return _clean_token(tok[1:-1], 32) or ""
+    return ""
+
+
+def _valid_devnum(v):
+    if not isinstance(v, str):
+        return False
+    parts = v.split(":")
+    return (len(parts) == 2 and all(p.isascii() and p.isdigit() and 1 <= len(p) <= 7 for p in parts))
+
+
+def parse_root_mount(mountinfo_text):
+    """(`maj:min`, fstype, source) of the `/` mount in /proc/self/mountinfo
+    (the last one wins: it is the visible one), or None."""
+    found = None
+    for line in (mountinfo_text or "").splitlines():
+        left, sep, right = line.partition(" - ")
+        if not sep:
+            continue
+        a = left.split()
+        b = right.split()
+        if len(a) < 5 or len(b) < 2 or a[4] != "/":
+            continue
+        found = (a[2], b[0], b[1].replace("\\040", " "))
+    return found
+
+
+def resolve_root_block_io(mountinfo_text, read, listdir, stat_rdev, sys_root="/sys"):
+    """(`maj:min` of the physical whole disk behind `/`, its active I/O
+    scheduler). Partitions go up to their disk (`<dev>/../dev`); device-mapper
+    nodes (dm-crypt, LVM) go down through `slaves/` up to ROOT_BLOCK_MAX_DEPTH
+    levels. Btrfs / anonymous `0:N` mounts resolve through the mount source.
+    `read(path)` -> str|None, `listdir(path)` -> list|None, `stat_rdev(path)`
+    -> `maj:min`|None. (None, "") when nothing resolves."""
+    m = parse_root_mount(mountinfo_text)
+    if m is None:
+        return None, ""
+    devnum, _fstype, source = m
+    if not _valid_devnum(devnum) or devnum.startswith("0:"):
+        devnum = stat_rdev(source) if source.startswith("/dev/") else None
+        if not _valid_devnum(devnum) or devnum.startswith("0:"):
+            return None, ""
+    blk = sys_root + "/dev/block/"
+    for _ in range(ROOT_BLOCK_MAX_DEPTH + 1):
+        base = blk + devnum
+        if read(base + "/partition") is not None:
+            parent = (read(base + "/../dev") or "").strip()
+            if not _valid_devnum(parent):
+                return None, ""
+            devnum = parent
+            continue
+        slaves = sorted(listdir(base + "/slaves") or [])
+        if not slaves:
+            return devnum, parse_block_scheduler(read(base + "/queue/scheduler"))
+        name = slaves[0]
+        if "/" in name or name in (".", ".."):
+            return None, ""
+        nxt = (read(sys_root + "/class/block/" + name + "/dev") or "").strip()
+        if not _valid_devnum(nxt):
+            return None, ""
+        devnum = nxt
+    return None, ""
+
+
+def _stat_rdev(path):
+    try:
+        s = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if not st.S_ISBLK(s.st_mode):
+        return None
+    return "%d:%d" % (os.major(s.st_rdev), os.minor(s.st_rdev))
+
+
+def _listdir_opt(path):
+    try:
+        return os.listdir(path)
+    except OSError:
+        return None
+
+
+def read_root_block_io():
+    """(`maj:min` of the root filesystem's physical disk or None, active
+    `queue/scheduler` entry or "")."""
+    raw = read_kernel("/proc/self/mountinfo", 1 << 20)
+    try:
+        return resolve_root_block_io(raw.decode("utf-8", "replace") if raw else "",
+                                     lambda path: read_trim(path), _listdir_opt, _stat_rdev)
+    except (OSError, ValueError):
+        return None, ""
+
+
+def parse_io_max_wbps(text, dev):
+    """`wbps` limit of `dev` in a cgroup `io.max` (int bytes/s), None when
+    unlimited / no line for that device."""
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if not parts or parts[0] != dev:
+            continue
+        for tok in parts[1:]:
+            if tok.startswith("wbps="):
+                v = tok[5:]
+                return int(v) if v.isascii() and v.isdigit() else None
+        return None
+    return None
+
+
+def cg_io_psi(rel):
+    """Read `io.pressure` (`some avg10`, %) for a cgroup, or None if unavailable."""
+    if not rel or not rel.startswith("/") or ".." in rel or "\x00" in rel:
+        return None
+    txt = read_trim(CGROOT + rel + "/io.pressure")
+    if not txt:
+        return None
+    for line in txt.splitlines():
+        if line.startswith("some "):
+            for tok in line.split()[1:]:
+                if tok.startswith("avg10="):
+                    try:
+                        return float(tok[6:])
+                    except ValueError:
+                        return None
+    return None
+
+
+def victim_io_psi(session_psi, focus_psi, sys_psi):
+    """Desktop victim I/O contention (`session.slice` + focused app), excluding
+    a solitary background writer's own dirty-page iowait."""
+    vals = [x for x in (session_psi, focus_psi) if x is not None]
+    return max(vals) if vals else sys_psi
+
+
+def io_max_want(root_io_sched, io_psi_some10, level, writes_hot):
+    """Whether a background writer (already an I/O QoS target) gets the
+    `io.max` wbps cap. `none` and `kyber` have no `IOPRIO_CLASS_IDLE` support,
+    and `mq-deadline` (Apple Silicon ANS NVMe) does not isolate buffered
+    writeback from `kworker` flush threads; only `bfq` enforces idle-class
+    write throttling reliably. So on `none`/`kyber`/`mq-deadline` a sustained
+    writer is capped once contended (io psi >= 5, or memory pressure with
+    io psi >= 2); on `bfq` only in a severe storm (io psi >= 15)."""
+    if not writes_hot:
+        return False
+    if io_psi_some10 >= IO_MAX_SEVERE_PSI:
+        return True
+    return root_io_sched in ("none", "kyber", "mq-deadline") and (
+        io_psi_some10 >= IO_MAX_TRIGGER_PSI
+        or (level in ("elevated", "critical") and io_psi_some10 >= IO_MAX_RELEASE_PSI))
+
+
+def io_max_reason(root_io_sched, io_psi_some10):
+    """Explain reason of a cap, e.g. `none io psi 17%`."""
+    return ("%s io psi %.0f%%" % (root_io_sched or "", io_psi_some10)).strip()
+
+
+def io_max_should_cap(cls, level, app_focused, shell, io_psi_some10, writes_hot, root_io_sched):
+    """Explain reason when a background disk writer gets a `wbps` cap in
+    `io.max`, else None (never the focused app, the compositor / shell, or a
+    protected / foreground leaf)."""
+    if app_focused or shell or cls in ("foreground", "protected"):
+        return None
+    if not io_max_want(root_io_sched, io_psi_some10, level, writes_hot):
+        return None
+    return io_max_reason(root_io_sched, io_psi_some10)
+
+
+def _load_saved_io_max(v):
+    """{scope cgroup: `maj:min`} of the `io.max` wbps caps we wrote."""
+    out_m = {}
+    obj = v.get("saved_io_max")
+    if not isinstance(obj, dict):
+        return out_m
+    for rel, dev in list(obj.items())[:1024]:
+        if cg_path_ok(rel) and _valid_devnum(dev):
+            out_m[rel] = dev
+    return out_m
+
+
+def _release_io_max_one(rel, dev):
+    """Lift our cap on `rel`: True when ownership is over (restored, or the
+    limit is no longer ours / the scope is gone), False to retry later."""
+    live = read_trim(CGROOT + rel + "/io.max")
+    if live is None or parse_io_max_wbps(live, dev) != IO_MAX_WBPS:
+        return True
+    return cg_write(rel, "io.max", "%s wbps=max" % dev)
+
+
+def gov_gpu_busy_pct(drm="/sys/class/drm", read=None, listdir=None):
+    """Busiest GPU's instant utilisation (amdgpu `gpu_busy_percent`, Apple
+    AGX `agx_stats` util), or None when no GPU reports one."""
+    read = read or (lambda path: read_trim(path))
+    names = (listdir or _listdir_opt)(drm)
+    if not names:
+        return None
+    cards = sorted(c for c in names if c.startswith("card") and c[4:].isdigit())
+    best = None
+    for card in cards[:16]:
+        dev = drm + "/" + card + "/device/"
+        v = _opt_float(read(dev + "gpu_busy_percent") or "")
+        if v is None:
+            t = read(dev + "agx_stats")
+            if t:
+                v = parse_agx_stats(t)["util_max"]
+        if v is not None and v == v:
+            v = max(0.0, min(100.0, float(v)))
+            best = v if best is None else max(best, v)
+    return best
+
+
+def frame_guard_trigger(level, io_psi_some10, cpu_busy, cpu_psi, gpu_pct, gpu_ticks, cpu_pct, cpu_ticks):
+    """Frame-Guard load reason (str) or None: memory pressure, I/O storm,
+    sustained GPU (>= 80% for 2 ticks) or CPU (>= 85% for 3 ticks) saturation,
+    or CPU pressure (the CPU QoS gate)."""
+    if level in ("elevated", "critical"):
+        return level
+    if io_psi_some10 >= FRAME_GUARD_IO_PSI_THRESHOLD:
+        return "io psi %.0f%%" % io_psi_some10
+    if gpu_ticks >= FRAME_GUARD_GPU_TICKS and gpu_pct is not None:
+        return "gpu %.0f%%" % gpu_pct
+    if cpu_ticks >= FRAME_GUARD_CPU_TICKS and cpu_pct is not None:
+        return "cpu %.0f%%" % cpu_pct
+    if cpu_busy:
+        return "cpu pressure %.0f%%" % cpu_psi
+    return None
+
+
+def frame_guard_calm(level, io_psi_some10, cpu_busy, gpu_ticks, cpu_ticks):
+    """Calm enough to count towards the 10 s restore: no load at all, I/O
+    pressure under IO_MAX_RELEASE_PSI and neither the GPU nor the CPU over
+    its line right now (in between, the restore timer starts over)."""
+    return (not cpu_busy and level == "calm" and io_psi_some10 < IO_MAX_RELEASE_PSI
+            and gpu_ticks == 0 and cpu_ticks == 0)
+
+
+def _read_timerslack_ns(pid, _tid):
+    s = read_trim("/proc/%d/timerslack_ns" % pid)
+    return int(s) if s and s.isdigit() else None
+
+
+def _write_timerslack_ns(pid, _tid, ns):
+    try:
+        write_kernel_io("/proc/%d/timerslack_ns" % pid, str(ns))
+        return True
+    except OSError:
+        return False
+
+
+def _load_saved_timerslack_tids(v):
+    out_m = {}
+    obj = v.get("saved_timerslack_tids")
+    if not isinstance(obj, dict):
+        return out_m
+    for k, entry in list(obj.items())[:1024]:
+        if _parse_tid_key(k) is None or not isinstance(entry, dict):
+            continue
+        w = entry.get("wrote")
+        o = entry.get("orig", 50_000)
+        if not (isinstance(w, int) and not isinstance(w, bool) and 1_000_000 <= w <= 1_000_000_000):
+            continue
+        if not (isinstance(o, int) and not isinstance(o, bool) and 0 < o <= 1_000_000_000):
+            o = 50_000
+        out_m[k] = (o, w)
+    return out_m
+
+
+def _release_timerslack_tids_with(saved, start_of, get_fn, set_fn):
+    n = 0
+    rem = {}
+    for k, (orig, wrote) in saved.items():
+        parsed = _parse_tid_key(k)
+        if parsed is None:
+            continue
+        pid, tid, start = parsed
+        if start_of(pid, tid) != start:
+            continue
+        if get_fn(pid, tid) != wrote:
+            continue
+        if set_fn(pid, tid, orig):
+            n += 1
+        else:
+            rem[k] = (orig, wrote)
+    return n, rem
+
+
+def _release_timerslack_tids(saved):
+    return _release_timerslack_tids_with(saved, _thread_start_time, _read_timerslack_ns, _write_timerslack_ns)
+
+
 def children_cpu_default(rel):
     """True when no child of `rel` carries a CPU setting (weight, quota,
-    clamp) other than the defaults: switching the controller off would drop
-    it."""
+    clamp, idle) other than the defaults: switching the controller off would
+    drop it."""
     names = cg_children(rel)
     if names is None:
         return False
     for name in names:
         child = rel + "/" + name
         w = cg_int(child, "cpu.weight")
+        ci = cg_int(child, "cpu.idle")
         u = read_trim(CGROOT + child + "/cpu.uclamp.max")
         m = read_trim(CGROOT + child + "/cpu.max")
-        if ((w is not None and w != 100) or (u and u != "max")
-                or (m is not None and not m.startswith("max"))):
+        if ((w is not None and w != 100) or (ci is not None and ci != 0)
+                or (u and u != "max") or (m is not None and not m.startswith("max"))):
             return False
     return True
 
@@ -4440,14 +5893,25 @@ def gov_label(rel, pids):
 
 def desktop(focus=None, fcomm=None, have_focus=False):
     """Window pids, their non-generic comms, the ones with a window on
-    screen, and the focus (queried unless given): blind = no compositor
-    answer."""
+    screen, MRU focusHistoryID ranks, and the focus (queried unless given):
+    blind = no compositor answer."""
     mons = monitors()
     wins = clients(mons)
     windowed = {w["_pid"] for w in wins}
     active = [(m["active_ws"], m["special_ws"]) for m in mons]
     visible = {w["_pid"] for w in wins if window_shown(w["ws"], w["pinned"], active)}
     comm_of = {p: comm(p) for p in windowed}
+    focus_rank = {}
+    focus_rank_comm = {}
+    for w in wins:
+        p = w["_pid"]
+        r = w.get("_fhid", 1 << 60)
+        if p not in focus_rank or r < focus_rank[p]:
+            focus_rank[p] = r
+        c = comm_of.get(p, "")
+        if c and c not in GENERIC_COMMS:
+            if c not in focus_rank_comm or r < focus_rank_comm[c]:
+                focus_rank_comm[c] = r
     if not have_focus:
         fstate = focus_state()
         focus = fstate or None
@@ -4460,7 +5924,23 @@ def desktop(focus=None, fcomm=None, have_focus=False):
             "windowed_comms": set(comm_of.values()) - GENERIC_COMMS,
             "visible": visible,
             "visible_comms": {comm_of[p] for p in visible} - GENERIC_COMMS,
+            "focus_rank": focus_rank, "focus_rank_comm": focus_rank_comm,
             "focus": focus, "fcomm": fcomm, "fstate": fstate}
+
+
+def mru_rank(desk, pids, comms):
+    best = 1 << 60
+    fr = desk.get("focus_rank", {})
+    frc = desk.get("focus_rank_comm", {})
+    for p in pids:
+        r = fr.get(p)
+        if r is not None and r < best:
+            best = r
+    for c in comms:
+        r = frc.get(c)
+        if r is not None and r < best:
+            best = r
+    return best
 
 
 def app_visible(desk, pids, comms):
@@ -4525,6 +6005,67 @@ def _gov_load_saved_ctrl(v):
     return {k for k in (a if isinstance(a, list) else [])[:256] if isinstance(k, str) and cg_path_ok(k)}
 
 
+def _io_ctrl_path_ok(rel):
+    """A cgroup whose `cgroup.subtree_control` the io controller propagation
+    may write: one of ours, or `user@UID.service` itself (the delegation root)."""
+    return isinstance(rel, str) and (rel == user_root() or cg_path_ok(rel))
+
+
+def io_ctrl_chain(root, scope):
+    """Where `+io` has to be switched on for the leaf `scope` to get `io.max` /
+    `io.prio.class`: `user@UID.service` down to the scope's parent slice
+    (`user@UID.service` -> `app.slice` -> `app-graphical.slice`), top-down.
+    Empty for anything not under `app.slice`."""
+    app = root + "/app.slice"
+    if not isinstance(scope, str) or not scope.startswith(app + "/") or "\0" in scope:
+        return []
+    if any(c in ("", ".", "..") for c in scope[len(root):].split("/")[1:]):
+        return []
+    parent = scope.rsplit("/", 1)[0]
+    out, cur = [root], root
+    for comp in parent[len(root) + 1:].split("/"):
+        cur = cur + "/" + comp
+        out.append(cur)
+    return out
+
+
+def _load_saved_io_ctrl(v):
+    """Cgroups whose io controller we switched on (missing key: none, so older
+    governor.json files load unchanged)."""
+    a = v.get("saved_io_ctrl")
+    return {k for k in (a if isinstance(a, list) else [])[:256] if _io_ctrl_path_ok(k)}
+
+
+def io_subtree_write(rel, value):
+    """Write `+io` / `-io` to `rel`'s `cgroup.subtree_control`: 0 or the errno."""
+    if not _io_ctrl_path_ok(rel) or value not in ("+io", "-io"):
+        return errno.EINVAL
+    try:
+        write_kernel_io(CGROOT + rel + "/cgroup.subtree_control", value)
+        return 0
+    except OSError as e:
+        return e.errno or errno.EIO
+
+
+def _release_io_ctrl(saved):
+    """Write `-io` where we wrote `+io`, deepest cgroup first
+    (`app-graphical.slice` -> `app.slice` -> `user@UID.service`). EBUSY (a
+    child still uses io: someone else's now) and ENOENT (the slice is gone)
+    end ownership quietly; any other error keeps it for a retry.
+    Returns (switched off, still owned)."""
+    n, rem = 0, set()
+    for rel in sorted(saved, key=lambda r: (r.count("/"), r), reverse=True):
+        if not has_controller(rel, "cgroup.subtree_control", "io"):
+            continue                # already off, or gone
+        e = io_subtree_write(rel, "-io")
+        if e == 0:
+            n += 1
+            sys.stderr.write("governor: io controller off again in %s\n" % unit_of(rel))
+        elif e not in (errno.EBUSY, errno.ENOENT):
+            rem.add(rel)
+    return n, rem
+
+
 def gov_load_saved():
     return _gov_load_saved_u64(gov_state(), "saved", "max")
 
@@ -4535,7 +6076,7 @@ def governor_release():
     Any entry whose restoration fails keeps its ownership in governor.json."""
     v = gov_state()
     skip = set(marker_units())
-    rem_saved, rem_cpu, rem_uclamp, rem_uclamp_min, rem_low, rem_ctrl = {}, {}, {}, {}, {}, []
+    rem_saved, rem_cpu, rem_cpu_idle, rem_uclamp, rem_uclamp_min, rem_low, rem_ctrl = {}, {}, {}, {}, {}, {}, []
     n = 0
     for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved", "max").items():
         if unit_of(rel) in skip or cg_int(rel, "memory.high") != wrote:
@@ -4551,6 +6092,13 @@ def governor_release():
             n += 1
         else:
             rem_cpu[rel] = {"orig": orig, "wrote": wrote}
+    for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved_cpu_idle", "0").items():
+        if cg_int(rel, "cpu.idle") != wrote:
+            continue
+        if cg_write(rel, "cpu.idle", orig):
+            n += 1
+        else:
+            rem_cpu_idle[rel] = {"orig": orig, "wrote": wrote}
     for rel, (orig, wrote) in _gov_load_saved_str(v, "saved_uclamp").items():
         live = read_trim(CGROOT + rel + "/cpu.uclamp.max")
         if not _uclamp_eq(live, wrote):
@@ -4572,6 +6120,49 @@ def governor_release():
     if saved_sess_tids:
         dn, rem_sess_tids = _release_session_task_uclamp(saved_sess_tids)
         n += dn
+    saved_slack_tids = _load_saved_timerslack_tids(v)
+    rem_slack_tids = {}
+    if saved_slack_tids:
+        dn, rem_slack_tids = _release_timerslack_tids(saved_slack_tids)
+        n += dn
+    rem_io_prio = {}
+    for rel, (orig, wrote) in _load_saved_io_prio(v).items():
+        live = read_trim(CGROOT + rel + "/io.prio.class")
+        if live != wrote:
+            continue
+        if cg_write(rel, "io.prio.class", orig):
+            n += 1
+        else:
+            rem_io_prio[rel] = {"orig": orig, "wrote": wrote}
+    saved_ioprio = _load_saved_ioprio_pids(v)
+    rem_ioprio = {}
+    if saved_ioprio:
+        dn, rem_ioprio = _release_ioprio_pids(saved_ioprio)
+        n += dn
+    rem_io_max = {}
+    for rel, dev in _load_saved_io_max(v).items():
+        live = read_trim(CGROOT + rel + "/io.max")
+        if live is None or parse_io_max_wbps(live, dev) != IO_MAX_WBPS:
+            continue        # scope gone, or the limit is no longer ours
+        if cg_write(rel, "io.max", "%s wbps=max" % dev):
+            n += 1
+        else:
+            rem_io_max[rel] = dev
+    # After io.prio.class / io.max: they live in files the io controller provides.
+    dn, rem_io_ctrl = _release_io_ctrl(_load_saved_io_ctrl(v))
+    n += dn
+    saved_hypr = _load_saved_hypr_opts(v)
+    saved_hypr_sig = v.get("saved_hypr_sig")
+    cur_hypr_sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    rem_hypr = {}
+    if saved_hypr and not (cur_hypr_sig and isinstance(saved_hypr_sig, str) and saved_hypr_sig != cur_hypr_sig):
+        dn, rem_hypr = _release_hypr_opts(saved_hypr)
+        n += dn
+    saved_pp = _load_saved_power_profile(v)
+    rem_pp = None
+    if saved_pp is not None:
+        dn, rem_pp = _release_power_profile(saved_pp)
+        n += dn
     # memory.low written by an earlier version (the focused-app protection,
     # since removed): still restored so an upgrade leaves nothing behind.
     for rel, (orig, wrote) in _gov_load_saved_u64(v, "saved_low", "0").items():
@@ -4590,10 +6181,25 @@ def governor_release():
         else:
             rem_ctrl.append(rel)
     out = {"level": "calm", "enabled": True, "saved": rem_saved, "saved_cpu": rem_cpu,
+           "saved_cpu_idle": rem_cpu_idle,
            "saved_uclamp": rem_uclamp, "saved_uclamp_min": rem_uclamp_min,
            "saved_session_uclamp_tids": {k: {"orig": o, "wrote": w} for k, (o, w) in rem_sess_tids.items()},
+           "saved_timerslack_tids": {k: {"orig": o, "wrote": w} for k, (o, w) in rem_slack_tids.items()},
+           "saved_io_prio": rem_io_prio,
+           "saved_ioprio_pids": {k: {"orig": o, "wrote": w} for k, (o, w) in rem_ioprio.items()},
+           "saved_io_max": rem_io_max,
+           "saved_io_ctrl": sorted(rem_io_ctrl),
+           "saved_hypr_opts": {k: {"orig": o, "wrote": w} for k, (o, w) in rem_hypr.items()},
+           "saved_hypr_sig": (cur_hypr_sig if rem_hypr else None),
+           "saved_power_profile": ({"orig": rem_pp[0], "wrote": rem_pp[1]} if rem_pp is not None else None),
            "saved_ctrl": rem_ctrl,
-           "limited": [], "napped": [],
+           "limited": [], "napped": [], "events": [],
+           "stall_ms_5m": {"some": 0, "full": 0}, "nudge": None,
+           "io_qos_count": 0, "io_psi_some10": 0.0,
+           "frame_guard_active": False, "focus_boost_active": False,
+           "io_delegated": io_delegated(), "btrfs_root": is_btrfs_root(),
+           "root_io_sched": read_root_block_io()[1], "io_max_count": len(rem_io_max),
+           "sched_ext_ops": read_sched_ext_ops(), "frame_guard_reason": None,
            "filecache_guard": False, "refault_mb_s": 0.0, "cpu_busy": False,
            "reclaimed_mb": 0}
     if rem_low:
@@ -4619,12 +6225,48 @@ def governor_status():
             nap.append({"unit": cap_str(str(e.get("unit", ""))), "name": cap_str(str(e.get("name", ""))),
                         "weight": _i(e.get("weight")),
                         "uclamp": uc if isinstance(uc, int) and not isinstance(uc, bool) else None})
+    evs = []
+    for e in (v.get("events") if isinstance(v.get("events"), list) else [])[:EVENT_RING_MAX]:
+        if isinstance(e, dict):
+            evs.append({"ts": _i(e.get("ts")), "kind": cap_str(str(e.get("kind", ""))),
+                        "app": cap_str(str(e.get("app", ""))), "mb": _i(e.get("mb")),
+                        "reason": cap_str(str(e.get("reason", "")))})
+    st = v.get("stall_ms_5m") if isinstance(v.get("stall_ms_5m"), dict) else {}
+    raw_nudge = v.get("nudge")
+    nudge = None
+    if isinstance(raw_nudge, dict) and raw_nudge.get("kind") in ("zram_full", "runway"):
+        kind = raw_nudge["kind"]
+        app = cap_str(str(raw_nudge.get("app", "")))
+        nudge = ({"kind": kind, "mb": _i(raw_nudge.get("mb")), "app": app} if kind == "zram_full"
+                 else {"kind": kind, "secs": _i(raw_nudge.get("secs")), "app": app})
     level = v.get("level") if v.get("level") in ("calm", "elevated", "critical") else "calm"
     rate = v.get("refault_mb_s")
     if (isinstance(rate, bool) or not isinstance(rate, (int, float)) or rate != rate
             or rate in (float("inf"), float("-inf"))):
         rate = 0.0
+    io_psi = v.get("io_psi_some10")
+    if (isinstance(io_psi, bool) or not isinstance(io_psi, (int, float)) or io_psi != io_psi
+            or io_psi in (float("inf"), float("-inf"))):
+        io_psi = 0.0
     return {"level": level, "enabled": v.get("enabled") is not False, "limited": lim, "napped": nap,
+            "events": evs,
+            "stall_ms_5m": {"some": _i(st.get("some")), "full": _i(st.get("full"))},
+            "nudge": nudge,
+            "timerslack_count": _i(v.get("timerslack_count")),
+            "cpu_idle_count": _i(v.get("cpu_idle_count")),
+            "io_qos_count": min(max(_i(v.get("io_qos_count")), 0), 4096),
+            "io_psi_some10": round(min(max(float(io_psi), 0.0), 100.0), 2),
+            "frame_guard_active": v.get("frame_guard_active") is True,
+            "focus_boost_active": v.get("focus_boost_active") is True,
+            "io_delegated": v.get("io_delegated") is True,
+            "btrfs_root": v.get("btrfs_root") is True,
+            "sched_ext": v.get("sched_ext") is True,
+            "root_io_sched": _clean_token(v.get("root_io_sched"), 32) or "",
+            "io_max_count": min(max(_i(v.get("io_max_count")), 0), 4096),
+            "sched_ext_ops": _clean_token(v.get("sched_ext_ops")),
+            "frame_guard_reason": (cap_str(v["frame_guard_reason"])[:64]
+                                   if isinstance(v.get("frame_guard_reason"), str) and v["frame_guard_reason"]
+                                   else None),
             "filecache_guard": v.get("filecache_guard") is True,
             "refault_mb_s": min(max(float(rate), 0.0), 1e6),
             "cpu_busy": v.get("cpu_busy") is True,
@@ -4642,14 +6284,49 @@ class Governor:
         self.level = "calm"
         self.saved = _gov_load_saved_u64(rem, "saved", "max")
         self.saved_cpu = _gov_load_saved_u64(rem, "saved_cpu", "100")
+        self.saved_cpu_idle = _gov_load_saved_u64(rem, "saved_cpu_idle", "0")
         self.saved_uclamp = _gov_load_saved_str(rem, "saved_uclamp")
         self.saved_uclamp_min = _gov_load_saved_str(rem, "saved_uclamp_min", "0.00")
         self.saved_session_tids = _load_saved_session_tids(rem)
+        self.saved_timerslack_tids = _load_saved_timerslack_tids(rem)
+        self.saved_io_prio = _load_saved_io_prio(rem)
+        self.saved_ioprio_pids = _load_saved_ioprio_pids(rem)
+        self.saved_io_max = _load_saved_io_max(rem)  # scope -> `maj:min` we capped in io.max
+        self.saved_hypr_opts = _load_saved_hypr_opts(rem)
+        self.saved_power_profile = _load_saved_power_profile(rem)
         self.saved_ctrl = _gov_load_saved_ctrl(rem)  # slices whose cpu controller we switched on
+        self.saved_io_ctrl = _load_saved_io_ctrl(rem)  # cgroups whose io controller we switched on
         self.last_focus = {}        # leaf -> time it (or its app) last held the focus
         self.focus_comm = {}        # comm -> time it last held the focus
         self.idle_reclaimed = {}
         self.recent_peak = {}
+        self.scope_loop = {}        # leaf -> ScopeLoopState
+        self.io_bytes_prev = {}     # leaf -> (bytes, when, written bytes)
+        self.io_whot_ticks = {}     # leaf -> consecutive ticks writing >= IO_HAMMER_MB_S
+        self.io_idle_scopes = set(self.saved_io_prio.keys())
+        self.io_psi_some10 = 0.0
+        self.io_delegated = io_delegated()
+        self.btrfs_root = is_btrfs_root()
+        self.frame_guard_active = False
+        self.frame_guard_calm_since = None
+        self.frame_guard_reason = None
+        self.gpu_busy_pct = None    # busiest GPU, sampled only while Frame-Guard is on
+        self.gpu_hot_ticks = 0
+        self.cpu_pct = None         # system CPU %, from /proc/stat deltas
+        self.cpu_hot_ticks = 0
+        self.cpu_prev = None
+        self.root_blk_dev, self.root_io_sched = read_root_block_io()
+        self.io_calm_ticks = 0      # consecutive ticks with victim io psi < IO_MAX_RELEASE_PSI
+        self.io_hold_ticks = 0      # consecutive ticks any io.max cap has been held
+        self.io_probe_cooldown = 0  # post-probe cooldown ticks before non-severe re-cap
+        self.cap_io_psi = 0.0       # desktop victim io psi used for io.max decisions
+        self.sched_ext_ops = read_sched_ext_ops()
+        self.focus_boost_active = False
+        self.focus_boost_calm_since = None
+        self.power_checked = None   # last monotonic timestamp of powerprofilesctl get
+        self.holt = HoltTracker()
+        self.events = []
+        self.nudge = None
         self.started = time.monotonic()
         self.reclaimed = 0          # bytes that went to swap/zram through our requests
         self.cpu_busy = False       # CPU QoS gate without memory pressure
@@ -4658,18 +6335,119 @@ class Governor:
         self.fc_guard = False       # calm refault guard
         self.qos_idle_ticks = 0     # consecutive ticks without any QoS target
         self.ctrl_failed = set()    # slices whose cpu controller could not be switched on
+        self.io_ctrl_failed = set() # cgroups where `+io` was refused (not retried until a release)
         self.session_tid_failed = set()  # session tids where sched_setattr failed (EPERM/EINVAL)
+        self.timerslack_failed = set()   # tids where timerslack_ns failed (EPERM)
+        self.ioprio_failed = set()       # pid:start keys where ioprio_set failed
+        self.io_max_failed = set()       # (scope, maj:min) where the io.max write failed
         self.status_level = None
         self.status_rate = None
+        self.status_sig = None
+
+    def sample_fast(self, total_mb, avail_mb, psi_some_us, psi_full_us):
+        self.holt.sample(time.monotonic(), total_mb, avail_mb, psi_some_us, psi_full_us)
+
+    def on_focus(self, pid):
+        cg = proc_cgroup(pid)
+        if not cg or not cg_path_ok(cg[0]):
+            return
+        rel = cg[0]
+        now = time.monotonic()
+        self.last_focus[rel] = now
+        self.idle_reclaimed.pop(rel, None)
+        stat = read_scope_stat(rel)
+        if stat["active_anon"] > 0:
+            self.scope_loop.setdefault(rel, ScopeLoopState()).working_set_bytes = stat["active_anon"]
+        woke = False
+        rec = self.saved.get(rel)
+        if rec and cg_int(rel, "memory.high") == rec[1] and cg_write(rel, "memory.high", rec[0]):
+            self.saved.pop(rel, None)
+            woke = True
+        app_slice = user_root() + "/app.slice"
+        nodes = [rel]
+        anc = _parent_of(rel)
+        while anc and anc != app_slice and anc.startswith(app_slice + "/"):
+            nodes.append(anc)
+            anc = _parent_of(anc)
+        for node in nodes:
+            if node in self.saved_cpu_idle and self._apply_cpu_idle(node, False):
+                woke = True
+            if node in self.saved_uclamp:
+                self._apply_uclamp_max(node, None)
+                woke = True
+            crec = self.saved_cpu.get(node)
+            if crec and crec[1] < 100:
+                self._apply_cpu_weight(node, None)
+                woke = True
+        focus_boost_on = pref_num("govFocusBoost", 0.0) > 0.0
+        if (not sched_ext_active() and (self.level != "calm" or self.cpu_busy)
+                and (pref_num("govAppNap", 1.0) > 0.0 or focus_boost_on)):
+            fg_w = CPU_WEIGHT_FOREGROUND_BOOST if focus_boost_on else CPU_WEIGHT_FOREGROUND
+            for node in nodes:
+                if cg_int(node, "cpu.weight") is not None:
+                    self._apply_cpu_weight(node, fg_w)
+        pids = set(unit_procs(rel))
+        if pids and self.saved_timerslack_tids:
+            to_restore = {k: v for k, v in self.saved_timerslack_tids.items()
+                          if (_parse_tid_key(k) or (0,))[0] in pids}
+            if to_restore:
+                restored, rem = _release_timerslack_tids(to_restore)
+                for k in to_restore:
+                    if k not in rem:
+                        self.saved_timerslack_tids.pop(k, None)
+                if restored:
+                    woke = True
+        iorec = self.saved_io_prio.get(rel)
+        if iorec:
+            live_io = read_trim(CGROOT + rel + "/io.prio.class")
+            if live_io != iorec[1]:
+                self.saved_io_prio.pop(rel, None)
+            elif cg_write(rel, "io.prio.class", iorec[0]):
+                self.saved_io_prio.pop(rel, None)
+                woke = True
+        if pids and self.saved_ioprio_pids:
+            to_restore_io = {k: v for k, v in self.saved_ioprio_pids.items()
+                             if (_parse_pid_start_key(k) or (0,))[0] in pids}
+            if to_restore_io:
+                restored_io, rem_io = _release_ioprio_pids(to_restore_io)
+                for k in to_restore_io:
+                    if k not in rem_io:
+                        self.saved_ioprio_pids.pop(k, None)
+                if restored_io:
+                    woke = True
+        self.io_idle_scopes.discard(rel)
+        dev = self.saved_io_max.get(rel)
+        if dev is not None and _release_io_max_one(rel, dev):
+            self.saved_io_max.pop(rel, None)
+            woke = True
+        if woke:
+            self.persist()
+            app = comm(pid) or unit_of(rel)
+            push_gov_event(self.events, "unnap", app, 0, "focused")
+
+    def _io_qos_count(self):
+        if self.io_idle_scopes:
+            return len(self.io_idle_scopes)
+        return max(len(self.saved_io_prio), 1 if self.saved_ioprio_pids else 0)
 
     def _owned(self):
         return {
             "saved": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved.items()},
             "saved_cpu": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_cpu.items()},
+            "saved_cpu_idle": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_cpu_idle.items()},
             "saved_uclamp": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_uclamp.items()},
             "saved_uclamp_min": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_uclamp_min.items()},
             "saved_session_uclamp_tids": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_session_tids.items()},
+            "saved_timerslack_tids": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_timerslack_tids.items()},
+            "saved_io_prio": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_io_prio.items()},
+            "saved_ioprio_pids": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_ioprio_pids.items()},
+            "saved_io_max": dict(self.saved_io_max),
+            "saved_hypr_opts": {k: {"orig": o, "wrote": w} for k, (o, w) in self.saved_hypr_opts.items()},
+            "saved_hypr_sig": os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") if self.saved_hypr_opts else None,
+            "saved_power_profile": ({"orig": self.saved_power_profile[0], "wrote": self.saved_power_profile[1]}
+                                    if self.saved_power_profile is not None else None),
             "saved_ctrl": sorted(self.saved_ctrl),
+            "saved_io_ctrl": sorted(self.saved_io_ctrl),
         }
 
     def persist(self):
@@ -4678,17 +6456,41 @@ class Governor:
         v.update(self._owned())
         return gov_write_state(v)
 
+    def _status_sig(self):
+        return (self.level, round(self.refault_rate, 1), round(self.io_psi_some10, 2),
+                self._io_qos_count(), len(self.saved_timerslack_tids),
+                self.frame_guard_active, self.focus_boost_active,
+                self.root_io_sched, len(self.saved_io_max), self.sched_ext_ops,
+                self.frame_guard_reason)
+
     def write_status(self, limited, napped=None, enabled=True):
         prev = gov_state()
         v = {"level": self.level, "enabled": enabled}
         v.update(self._owned())
         if isinstance(prev.get("saved_low"), dict) and prev["saved_low"]:
             v["saved_low"] = prev["saved_low"]
+        s_ms, f_ms = self.holt.stall_ms_5m()
         v.update({
             "limited": [{"unit": cap_str(u), "name": cap_str(n), "cur_mb": c // MIB, "high_mb": h // MIB}
                         for u, n, c, h in limited],
             "napped": [{"unit": cap_str(u), "name": cap_str(n), "weight": w, "uclamp": uc}
                        for u, n, w, uc in (napped or [])[:64]],
+            "events": list(self.events),
+            "stall_ms_5m": {"some": s_ms, "full": f_ms},
+            "nudge": self.nudge,
+            "timerslack_count": len(self.saved_timerslack_tids),
+            "cpu_idle_count": len(self.saved_cpu_idle),
+            "io_qos_count": self._io_qos_count(),
+            "io_psi_some10": round(self.io_psi_some10, 2),
+            "frame_guard_active": self.frame_guard_active,
+            "focus_boost_active": self.focus_boost_active,
+            "io_delegated": self.io_delegated,
+            "btrfs_root": self.btrfs_root,
+            "sched_ext": sched_ext_active(),
+            "root_io_sched": self.root_io_sched or "",
+            "io_max_count": len(self.saved_io_max),
+            "sched_ext_ops": self.sched_ext_ops,
+            "frame_guard_reason": self.frame_guard_reason if self.frame_guard_active else None,
             "filecache_guard": self.fc_guard,
             "refault_mb_s": round(self.refault_rate, 1),
             "cpu_busy": self.cpu_busy,
@@ -4697,6 +6499,7 @@ class Governor:
         gov_write_state(v)
         self.status_level = self.level
         self.status_rate = round(self.refault_rate, 1)
+        self.status_sig = self._status_sig()
 
     def peak(self, rel, cur, now):
         p = self.recent_peak.get(rel)
@@ -4730,18 +6533,53 @@ class Governor:
             self.level = "calm"
             self.cpu_busy = False
             self.fc_guard = False
+            self.nudge = None
+            self.io_psi_some10 = 0.0
+            self.frame_guard_active = False
+            self.frame_guard_calm_since = None
+            self.frame_guard_reason = None
+            self.gpu_hot_ticks = self.cpu_hot_ticks = 0
+            self.cpu_prev = None
+            self.io_calm_ticks = 0
+            self.focus_boost_active = False
+            self.focus_boost_calm_since = None
+            self.io_idle_scopes.clear()
+            self.io_bytes_prev.clear()
+            self.io_whot_ticks.clear()
             self.session_tid_failed.clear()
-            if self.saved or self.saved_cpu or self.saved_uclamp or self.saved_uclamp_min or self.saved_session_tids or self.saved_ctrl:
+            self.timerslack_failed.clear()
+            self.ioprio_failed.clear()
+            self.io_max_failed.clear()
+            if (self.saved or self.saved_cpu or self.saved_cpu_idle or self.saved_uclamp
+                    or self.saved_uclamp_min or self.saved_session_tids
+                    or self.saved_timerslack_tids or self.saved_io_prio
+                    or self.saved_ioprio_pids or self.saved_io_max or self.saved_hypr_opts
+                    or self.saved_power_profile is not None or self.saved_ctrl
+                    or self.saved_io_ctrl):
                 self.persist()
                 governor_release()
                 rem = gov_state()
                 self.saved = _gov_load_saved_u64(rem, "saved", "max")
                 self.saved_cpu = _gov_load_saved_u64(rem, "saved_cpu", "100")
+                self.saved_cpu_idle = _gov_load_saved_u64(rem, "saved_cpu_idle", "0")
                 self.saved_uclamp = _gov_load_saved_str(rem, "saved_uclamp")
                 self.saved_uclamp_min = _gov_load_saved_str(rem, "saved_uclamp_min", "0.00")
                 self.saved_session_tids = _load_saved_session_tids(rem)
+                self.saved_timerslack_tids = _load_saved_timerslack_tids(rem)
+                self.saved_io_prio = _load_saved_io_prio(rem)
+                self.saved_ioprio_pids = _load_saved_ioprio_pids(rem)
+                self.saved_io_max = _load_saved_io_max(rem)
+                self.saved_hypr_opts = _load_saved_hypr_opts(rem)
+                self.saved_power_profile = _load_saved_power_profile(rem)
                 self.saved_ctrl = _gov_load_saved_ctrl(rem)
-                if not (self.saved or self.saved_cpu or self.saved_uclamp or self.saved_uclamp_min or self.saved_session_tids or self.saved_ctrl):
+                self.saved_io_ctrl = _load_saved_io_ctrl(rem)
+                self.io_ctrl_failed.clear()
+                if not (self.saved or self.saved_cpu or self.saved_cpu_idle or self.saved_uclamp
+                        or self.saved_uclamp_min or self.saved_session_tids
+                        or self.saved_timerslack_tids or self.saved_io_prio
+                        or self.saved_ioprio_pids or self.saved_io_max or self.saved_hypr_opts
+                        or self.saved_power_profile is not None or self.saved_ctrl
+                        or self.saved_io_ctrl):
                     sys.stderr.write("governor: disabled by pref, limits released\n")
             self.write_status([], [], False)
             return
@@ -4751,14 +6589,30 @@ class Governor:
         free_swp = swap_free_mb()
         reclaim_on = pref_num("govReclaim", 1.0) > 0.0
         app_nap_on = pref_num("govAppNap", 1.0) > 0.0
+        io_qos_on = pref_num("govIoQos", 1.0) > 0.0
+        timerslack_on = pref_num("govTimerslack", 1.0) > 0.0
+        frame_guard_on = pref_num("govFrameGuard", 0.0) > 0.0
+        focus_boost_on = pref_num("govFocusBoost", 0.0) > 0.0
         session_boost_mode = pref_str("govSessionBoost", "auto")
+        scx_on = sched_ext_active()
+        self.sched_ext_ops = read_sched_ext_ops() if scx_on else None
+        if self.root_blk_dev:
+            self.root_io_sched = parse_block_scheduler(
+                read_trim("/sys/dev/block/%s/queue/scheduler" % self.root_blk_dev))
         p = self.profile.tuned(m, swp, proactive_swp)
+        eff_psi = max(psi_some, self.holt.inst_psi_some_pct)
         forced = os.environ.get("TM_GOV_LEVEL")
         lvl = (forced if forced in ("calm", "elevated", "critical")
-               else gov_level(p, avail_pct, psi_some, self.level))
+               else gov_level(p, avail_pct, eff_psi, self.level))
+        if forced not in ("calm", "elevated", "critical"):
+            pred = self.holt.predictive_level(p)
+            if pred == "critical" and lvl != "critical":
+                lvl = "critical"
+            elif pred == "elevated" and lvl == "calm":
+                lvl = "elevated"
         if lvl != self.level:
             sys.stderr.write("governor: %s -> %s (%.1f%% avail, psi_some %.1f)\n"
-                             % (self.level, lvl, avail_pct, psi_some))
+                             % (self.level, lvl, avail_pct, eff_psi))
             self.level = lvl
         now = time.monotonic()
         # File refault rate: how much evicted cache the kernel is reading back.
@@ -4774,8 +6628,20 @@ class Governor:
             sys.stderr.write("governor: refault guard %s (%.1f MiB/s of file cache read back)\n"
                              % ("on" if fc_guard else "off", self.refault_rate))
             self.fc_guard = fc_guard
+        self.io_psi_some10 = io_psi_some()
+        sess_io_psi = cg_io_psi(user_root() + "/session.slice")
+        fpid = focused_pid()
+        fcg = proc_cgroup(fpid) if fpid else None
+        foc_io_psi = cg_io_psi(fcg[0]) if fcg else None
+        self.cap_io_psi = victim_io_psi(sess_io_psi, foc_io_psi, self.io_psi_some10)
+        self.io_calm_ticks = self.io_calm_ticks + 1 if self.cap_io_psi < IO_MAX_RELEASE_PSI else 0
+        if not self.saved_io_max:
+            self.io_hold_ticks = 0
+            if self.io_probe_cooldown > 0:
+                self.io_probe_cooldown -= 1
         cpu_psi = cpu_psi_some()
-        cpu_busy = app_nap_on and cpu_busy_next(self.cpu_busy, cpu_psi, m)
+        cpu_busy_needed = (app_nap_on and not scx_on) or frame_guard_on or focus_boost_on
+        cpu_busy = cpu_busy_needed and cpu_busy_next(self.cpu_busy, cpu_psi, m)
         if cpu_busy != self.cpu_busy:
             sys.stderr.write("governor: cpu qos %s (cpu pressure %.0f%%)\n"
                              % ("on" if cpu_busy else "off", cpu_psi))
@@ -4783,22 +6649,63 @@ class Governor:
         # Heterogeneous P+E CPUs: keep session.slice threads (compositor + shell)
         # above E-core capacity via sched_setattr(2) when permitted by pref and
         # topology (auto-skipped on <= 2 P-core SoCs such as MacBook Neo / A18 Pro).
-        self._apply_session_task_uclamp(session_uclamp_target(session_boost_mode, cpu_topology()))
-        has_owned = bool(self.saved or self.saved_cpu or self.saved_uclamp or self.saved_ctrl)
-        if lvl == "calm" and not fc_guard and not cpu_busy and not has_owned and (m != "proactive" or not app_nap_on):
+        # A live sched_ext scheduler owns CPU placement: release session uclamp
+        # instead of fighting it (cpu.idle / cpu.weight are skipped in full_tick).
+        self._apply_session_task_uclamp(None if scx_on else session_uclamp_target(session_boost_mode, cpu_topology()))
+        if not timerslack_on and self.saved_timerslack_tids:
+            self._apply_timerslack({})
+        if not io_qos_on and (self.saved_io_prio or self.saved_ioprio_pids or self.io_idle_scopes
+                              or self.saved_io_max or self.saved_io_ctrl):
+            self._apply_io_qos({})
+            self._release_io_controller()
+        if frame_guard_on:
+            self._sample_frame_guard_load(gov_gpu_busy_pct(), self._cpu_pct_sample())
+        else:
+            self.gpu_hot_ticks = self.cpu_hot_ticks = 0
+            self.cpu_prev = None
+        fg_reason = frame_guard_trigger(lvl, self.io_psi_some10, cpu_busy, cpu_psi, self.gpu_busy_pct,
+                                        self.gpu_hot_ticks, self.cpu_pct, self.cpu_hot_ticks)
+        fg_calm = frame_guard_calm(lvl, self.io_psi_some10, cpu_busy, self.gpu_hot_ticks, self.cpu_hot_ticks)
+        self._update_frame_guard(frame_guard_on, fg_reason is not None, now, fg_reason, fg_calm)
+        self._update_focus_boost(focus_boost_on, cpu_busy, now)
+        has_owned = bool(self.saved or self.saved_cpu or self.saved_cpu_idle
+                         or self.saved_uclamp or self.saved_timerslack_tids or self.saved_ctrl
+                         or self.saved_io_prio or self.saved_ioprio_pids or self.saved_io_max
+                         or self.saved_io_ctrl)
+        if (lvl == "calm" and not fc_guard and not cpu_busy and not has_owned
+                and not io_qos_on and (m != "proactive" or not app_nap_on)):
             self.note_focus(now)
-            if self.status_level != "calm" or self.status_rate != round(self.refault_rate, 1):
+            self.nudge = None
+            if self.status_sig != self._status_sig():
                 self.write_status([])
             return
-        self.full_tick(lvl, now, p, m, free_swp, proactive_swp, reclaim_on, app_nap_on)
+        self.full_tick(lvl, now, p, m, free_swp, proactive_swp, reclaim_on, app_nap_on,
+                       io_qos_on=io_qos_on, timerslack_on=timerslack_on, focus_boost_on=focus_boost_on)
 
-    def _apply_qos_plan(self, plan):
-        """Apply a CPU plan (cgroup -> (weight, uclamp)): restore what is no
-        longer targeted, switch the cpu controller on where a cgroup inside
-        app.slice cannot be weighted yet, write the weights and clamps.
-        Returns cgroup -> (weight, uclamp) actually in force."""
+    def _cpu_pct_sample(self):
+        """System CPU busy % since the previous sample (None on the first)."""
+        busy, total, _ = cpu_times()
+        prev, self.cpu_prev = self.cpu_prev, (busy, total)
+        if prev is None or total <= prev[1] or busy < prev[0]:
+            return None
+        return max(0.0, min(100.0, (busy - prev[0]) * 100.0 / (total - prev[1])))
+
+    def _sample_frame_guard_load(self, gpu_pct, cpu_pct):
+        """Advance the sustained GPU / CPU saturation counters by one tick."""
+        self.gpu_busy_pct = gpu_pct
+        self.cpu_pct = cpu_pct
+        self.gpu_hot_ticks = (self.gpu_hot_ticks + 1
+                              if gpu_pct is not None and gpu_pct >= FRAME_GUARD_GPU_BUSY_PCT else 0)
+        self.cpu_hot_ticks = (self.cpu_hot_ticks + 1
+                              if cpu_pct is not None and cpu_pct >= FRAME_GUARD_CPU_PCT else 0)
+
+    def _apply_qos_plan(self, plan, idle_targets=None):
+        """Apply a CPU plan (cgroup -> (weight, uclamp)) and `cpu.idle` set."""
+        idle_targets = idle_targets or set()
         for rel in [k for k in self.saved_cpu if k not in plan]:
             self._apply_cpu_weight(rel, None)
+        for rel in [k for k in self.saved_cpu_idle if k not in idle_targets]:
+            self._apply_cpu_idle(rel, False)
         for rel in [k for k in self.saved_uclamp if plan.get(k, QOS_NONE)[1] is None]:
             self._apply_uclamp_max(rel, None)
         app_slice = user_root() + "/app.slice"
@@ -4814,7 +6721,13 @@ class Governor:
             if weight is None:
                 continue
             applied[node] = (weight, self._apply_uclamp_max(node, uclamp))
-        if plan or self.saved_cpu or self.saved_uclamp:
+        for node in sorted(idle_targets):
+            parent = _parent_of(node)
+            if cg_int(node, "cpu.idle") is None and (parent == app_slice
+                                                     or parent.startswith(app_slice + "/")):
+                self._enable_cpu_controller(parent)
+            self._apply_cpu_idle(node, True)
+        if plan or idle_targets or self.saved_cpu or self.saved_cpu_idle or self.saved_uclamp:
             self.qos_idle_ticks = 0
         else:
             self.qos_idle_ticks += 1
@@ -4830,6 +6743,110 @@ class Governor:
                 self.saved_ctrl = rem
                 self.persist()
         return applied
+
+    def _apply_cpu_idle(self, rel, want_idle):
+        live = cg_int(rel, "cpu.idle")
+        if live is None:
+            if self.saved_cpu_idle.pop(rel, None) is not None:
+                self.persist()
+            return False
+        rec = self.saved_cpu_idle.get(rel)
+        ours = rec is not None and live == rec[1]
+        if not ours and self.saved_cpu_idle.pop(rel, None) is not None:
+            self.persist()
+        if not want_idle:
+            if ours and cg_write(rel, "cpu.idle", rec[0]):
+                self.saved_cpu_idle.pop(rel, None)
+                self.persist()
+                return True
+            return False
+        if ours and live == 1:
+            return True
+        if not ours and live != 0:
+            return False
+        prev = self.saved_cpu_idle.get(rel)
+        orig = prev[0] if prev is not None else str(live)
+        self.saved_cpu_idle[rel] = (orig, 1)
+        if not self.persist():
+            if prev is not None:
+                self.saved_cpu_idle[rel] = prev
+            else:
+                self.saved_cpu_idle.pop(rel, None)
+            return False
+        if cg_write(rel, "cpu.idle", "1"):
+            return True
+        if prev is not None:
+            self.saved_cpu_idle[rel] = prev
+        else:
+            self.saved_cpu_idle.pop(rel, None)
+        self.persist()
+        return False
+
+    def _apply_timerslack(self, targets):
+        stale = {}
+        for k, v in list(self.saved_timerslack_tids.items()):
+            parsed = _parse_tid_key(k)
+            if parsed is None or parsed[0] not in targets:
+                stale[k] = v
+        if stale:
+            _, rem = _release_timerslack_tids(stale)
+            for k in stale:
+                if k not in rem:
+                    self.saved_timerslack_tids.pop(k, None)
+            self.persist()
+        if not targets:
+            self.timerslack_failed.clear()
+            return
+        if len(self.timerslack_failed) > 2048:
+            self.timerslack_failed = {
+                k for k in self.timerslack_failed
+                if (p := _parse_tid_key(k)) is not None and _thread_start_time(p[0], p[1]) == p[2]
+            }
+        pending = []
+        for pid, want_ns in targets.items():
+            if len(self.saved_timerslack_tids) + len(pending) >= 512:
+                break
+            st = _thread_start_time(pid, pid)
+            if st is None:
+                continue
+            key = "%d:%d:%d" % (pid, pid, st)
+            if key in self.timerslack_failed:
+                continue
+            cur = _read_timerslack_ns(pid, pid)
+            if cur is None:
+                self.timerslack_failed.add(key)
+                continue
+            prev = self.saved_timerslack_tids.get(key)
+            ours = prev is not None and cur == prev[1]
+            if not ours and prev is not None:
+                self.saved_timerslack_tids.pop(key, None)
+            if (ours and cur == want_ns) or (not ours and cur >= want_ns):
+                continue
+            rollback = prev if ours else None
+            orig = rollback[0] if rollback is not None else cur
+            pending.append((key, pid, pid, orig, want_ns, rollback))
+        if not pending:
+            return
+        for key, _, _, orig, want_ns, _ in pending:
+            self.saved_timerslack_tids[key] = (orig, want_ns)
+        if not self.persist():
+            for key, _, _, _, _, rollback in pending:
+                if rollback is not None:
+                    self.saved_timerslack_tids[key] = rollback
+                else:
+                    self.saved_timerslack_tids.pop(key, None)
+            return
+        any_failed = False
+        for key, pid, tid, _, want_ns, rollback in pending:
+            if not _write_timerslack_ns(pid, tid, want_ns):
+                any_failed = True
+                self.timerslack_failed.add(key)
+                if rollback is not None:
+                    self.saved_timerslack_tids[key] = rollback
+                else:
+                    self.saved_timerslack_tids.pop(key, None)
+        if any_failed:
+            self.persist()
 
     def _enable_cpu_controller(self, rel):
         """Make `rel`'s children weightable: switch the cpu controller on in
@@ -4854,6 +6871,56 @@ class Governor:
         self.ctrl_failed.add(rel)
         self.persist()
         return False
+
+    def _enable_io_controller(self, rel):
+        """Mirror of `_enable_cpu_controller` for the io controller. With
+        `Delegate=io` on `user@.service`, `io` reaches
+        `user@UID.service/cgroup.controllers`, but a leaf scope only gets
+        `io.max` / `io.prio.class` once every slice above it lists `io` in its
+        `cgroup.subtree_control`. Writes `+io` top-down from `user@UID.service`
+        to the scope's parent slice wherever it is missing, recording each
+        cgroup before its write so release switches it back off. True when a
+        `+io` was written."""
+        root = user_root()
+        if not has_controller(root, "cgroup.controllers", "io"):
+            return False        # not delegated: per-process ioprio only
+        if (read_trim(CGROOT + rel + "/io.max") is not None
+                and read_trim(CGROOT + rel + "/io.prio.class") in VALID_IO_PRIO_CLASSES):
+            return False
+        wrote = False
+        for node in io_ctrl_chain(root, rel):
+            if has_controller(node, "cgroup.subtree_control", "io"):
+                continue        # already on (ours or someone else's): untouched
+            if node in self.io_ctrl_failed or not has_controller(node, "cgroup.controllers", "io"):
+                break
+            self.saved_io_ctrl.add(node)
+            if not self.persist():
+                self.saved_io_ctrl.discard(node)
+                break
+            e = io_subtree_write(node, "+io")
+            if e == 0:
+                wrote = True
+                sys.stderr.write("governor: io controller on in %s (its apps get io.max / io.prio.class)\n"
+                                 % unit_of(node))
+                continue
+            self.saved_io_ctrl.discard(node)
+            self.io_ctrl_failed.add(node)
+            self.persist()
+            sys.stderr.write("governor: io controller refused in %s (errno %d)\n" % (unit_of(node), e))
+            break
+        return wrote
+
+    def _release_io_controller(self):
+        """`-io` where we wrote `+io`, deepest first (govIoQos off). Returns
+        how many were switched off."""
+        if not self.saved_io_ctrl:
+            self.io_ctrl_failed.clear()
+            return 0
+        n, rem = _release_io_ctrl(self.saved_io_ctrl)
+        self.saved_io_ctrl = rem
+        self.io_ctrl_failed.clear()
+        self.persist()
+        return n
 
     def _apply_cpu_weight(self, rel, target):
         live = cg_int(rel, "cpu.weight")
@@ -5014,22 +7081,356 @@ class Governor:
         if any_failed:
             self.persist()
 
+    def _apply_io_qos(self, scope_targets, cap_targets=None):
+        """Apply/restore cgroup `io.prio.class = idle` and rootless `ioprio_set`
+        on up to 32 own-UID PIDs per scope, then the `io.max` wbps caps."""
+        for rel in sorted(scope_targets):
+            if self._enable_io_controller(rel):
+                self.io_max_failed.clear()      # io.max may exist now where it was missing
+        self._apply_io_max(scope_targets, cap_targets or {})
+        changed = False
+        # 1. Restore cgroup io.prio.class for scopes no longer targeted.
+        for rel in [k for k in self.saved_io_prio if k not in scope_targets]:
+            orig, wrote = self.saved_io_prio[rel]
+            live = read_trim(CGROOT + rel + "/io.prio.class")
+            if live != wrote:
+                self.saved_io_prio.pop(rel, None)
+                changed = True
+            elif cg_write(rel, "io.prio.class", orig):
+                self.saved_io_prio.pop(rel, None)
+                changed = True
+        # 2. Restore per-PID ioprio for PIDs no longer targeted.
+        want_pids = set()
+        scope_own_pids = {}
+        for rel, (_, pids, _, _) in scope_targets.items():
+            own = []
+            for p in pids:
+                if len(own) >= IOPRIO_MAX_PIDS_PER_SCOPE:
+                    break
+                if owned_by_us(p):
+                    own.append(p)
+                    want_pids.add(p)
+            scope_own_pids[rel] = own
+        stale_ioprio = {}
+        for k, v in list(self.saved_ioprio_pids.items()):
+            parsed = _parse_pid_start_key(k)
+            if parsed is None or parsed[0] not in want_pids:
+                stale_ioprio[k] = v
+        if stale_ioprio:
+            _, rem = _release_ioprio_pids(stale_ioprio)
+            for k in stale_ioprio:
+                if k not in rem:
+                    self.saved_ioprio_pids.pop(k, None)
+                    changed = True
+        self.io_idle_scopes.intersection_update(set(scope_targets.keys()) | set(self.saved_io_prio.keys()))
+        if changed:
+            self.persist()
+        if not scope_targets:
+            self.ioprio_failed.clear()
+            return
+        if len(self.ioprio_failed) > 2048:
+            self.ioprio_failed = {
+                k for k in self.ioprio_failed
+                if (p := _parse_pid_start_key(k)) is not None and start_time(p[0]) == p[1]
+            }
+        for rel, (lbl, _, io_mb_s, reason) in sorted(scope_targets.items()):
+            applied_any = False
+            # A. Writable cgroup v2 `io.prio.class = idle`.
+            live = read_trim(CGROOT + rel + "/io.prio.class")
+            if live is not None and live in VALID_IO_PRIO_CLASSES:
+                rec = self.saved_io_prio.get(rel)
+                ours = rec is not None and live == rec[1]
+                if not ours and rec is not None:
+                    self.saved_io_prio.pop(rel, None)
+                    self.persist()
+                if ours and live == "idle":
+                    applied_any = True
+                elif not ours and live != "idle":
+                    self.saved_io_prio[rel] = (live, "idle")
+                    if self.persist():
+                        if cg_write(rel, "io.prio.class", "idle"):
+                            applied_any = True
+                        else:
+                            self.saved_io_prio.pop(rel, None)
+                            self.persist()
+                    else:
+                        self.saved_io_prio.pop(rel, None)
+            # B. Rootless `ioprio_set(pid, IOPRIO_CLASS_IDLE)` on up to 32 own-UID PIDs.
+            pending = []
+            for pid in scope_own_pids.get(rel, ()):
+                if len(self.saved_ioprio_pids) + len(pending) >= IOPRIO_MAX_SAVED:
+                    break
+                st = start_time(pid)
+                if st is None:
+                    continue
+                key = "%d:%d" % (pid, st)
+                if key in self.ioprio_failed:
+                    continue
+                cur = ioprio_get(pid)
+                if cur is None:
+                    self.ioprio_failed.add(key)
+                    continue
+                prev = self.saved_ioprio_pids.get(key)
+                ours = prev is not None and cur == prev[1]
+                if not ours and prev is not None:
+                    self.saved_ioprio_pids.pop(key, None)
+                if ours and cur == IOPRIO_CLASS_IDLE:
+                    applied_any = True
+                    continue
+                # Never touch already-idle (class 3) or RT-class (class 1;
+                # unprivileged restore would EPERM) tasks.
+                if not ours and (cur >> 13) in (1, 3):
+                    continue
+                rollback = prev if ours else None
+                orig = rollback[0] if rollback is not None else cur
+                pending.append((key, pid, orig, rollback))
+            if pending:
+                for key, _, orig, _ in pending:
+                    self.saved_ioprio_pids[key] = (orig, IOPRIO_CLASS_IDLE)
+                if self.persist():
+                    any_failed = False
+                    for key, pid, _, rollback in pending:
+                        if ioprio_set(pid, IOPRIO_CLASS_IDLE):
+                            applied_any = True
+                        else:
+                            any_failed = True
+                            self.ioprio_failed.add(key)
+                            if rollback is not None:
+                                self.saved_ioprio_pids[key] = rollback
+                            else:
+                                self.saved_ioprio_pids.pop(key, None)
+                    if any_failed:
+                        self.persist()
+                else:
+                    for key, _, _, rollback in pending:
+                        if rollback is not None:
+                            self.saved_ioprio_pids[key] = rollback
+                        else:
+                            self.saved_ioprio_pids.pop(key, None)
+            if applied_any and rel not in self.io_idle_scopes:
+                self.io_idle_scopes.add(rel)
+                mb = int(round(io_mb_s)) if io_mb_s >= IO_HAMMER_MB_S else 0
+                push_gov_event(self.events, "io_idle", lbl, mb, reason)
+
+    def _apply_io_max(self, keep, cap_targets):
+        """Cap `wbps` of disk-storm scopes (`cap_targets`: rel -> (label, reason))
+        on the root disk at IO_MAX_WBPS; lift every cap we own that left `keep`
+        (the I/O QoS targets), once victim I/O pressure has calmed down, or on a
+        periodic probe window with post-probe cooldown."""
+        calm = self.io_calm_ticks >= IO_MAX_CALM_TICKS
+        if self.saved_io_max:
+            self.io_hold_ticks += 1
+        else:
+            self.io_hold_ticks = 0
+        probe_due = (bool(self.saved_io_max)
+                     and self.io_hold_ticks >= IO_MAX_PROBE_TICKS
+                     and self.cap_io_psi < IO_MAX_SEVERE_PSI)
+        if probe_due and not calm:
+            calm = True
+            self.io_probe_cooldown = IO_MAX_PROBE_COOLDOWN_TICKS
+        if calm:
+            self.io_hold_ticks = 0
+        changed = False
+        for rel, dev in list(self.saved_io_max.items()):
+            if not calm and rel in keep:
+                continue
+            if _release_io_max_one(rel, dev):
+                self.saved_io_max.pop(rel, None)
+                changed = True
+        if changed:
+            self.persist()
+        dev = self.root_blk_dev
+        if calm or not cap_targets or not self.io_delegated or not _valid_devnum(dev):
+            self.io_max_failed.clear()
+            return
+        self.io_max_failed.intersection_update({(r, dev) for r in cap_targets})
+        for rel, (lbl, reason) in sorted(cap_targets.items()):
+            if rel not in keep or (rel, dev) in self.io_max_failed:
+                continue
+            live = read_trim(CGROOT + rel + "/io.max")
+            if live is None:
+                continue        # io controller not enabled for this scope
+            cur = parse_io_max_wbps(live, dev)
+            rec = self.saved_io_max.get(rel)
+            if rec is not None:
+                if rec == dev and cur == IO_MAX_WBPS:
+                    continue    # already capped by us: no duplicate event
+                self.saved_io_max.pop(rel, None)    # changed by someone else: theirs
+                self.persist()
+                continue
+            if cur is not None:
+                continue        # a wbps limit we did not write: leave it alone
+            self.saved_io_max[rel] = dev
+            if not self.persist():
+                self.saved_io_max.pop(rel, None)
+                continue
+            if cg_write(rel, "io.max", "%s wbps=%d" % (dev, IO_MAX_WBPS)):
+                push_gov_event(self.events, "io_max", lbl, IO_MAX_WBPS_MB, reason)
+            else:
+                self.io_max_failed.add((rel, dev))
+                self.saved_io_max.pop(rel, None)
+                self.persist()
+
+    def _apply_hypr_opt(self, opt, want):
+        if opt not in FRAME_GUARD_ALLOWED_OPTS:
+            return False
+        live = hypr_get_option_str(opt)
+        if live is None:
+            return False
+        rec = self.saved_hypr_opts.get(opt)
+        ours = rec is not None and live == rec[1]
+        if not ours and rec is not None:
+            self.saved_hypr_opts.pop(opt, None)
+            self.persist()
+        if ours and live == want:
+            return True
+        if not ours and live == want:
+            return True
+        prev = self.saved_hypr_opts.get(opt)
+        orig = prev[0] if prev is not None else live
+        self.saved_hypr_opts[opt] = (orig, want)
+        if not self.persist():
+            if prev is not None:
+                self.saved_hypr_opts[opt] = prev
+            else:
+                self.saved_hypr_opts.pop(opt, None)
+            return False
+        if hypr_keyword(opt, want):
+            return True
+        if prev is not None:
+            self.saved_hypr_opts[opt] = prev
+        else:
+            self.saved_hypr_opts.pop(opt, None)
+        self.persist()
+        return False
+
+    def _restore_hypr_opts(self, opts):
+        subset = {k: self.saved_hypr_opts[k] for k in opts if k in self.saved_hypr_opts}
+        if not subset:
+            return True
+        _, rem = _release_hypr_opts(subset)
+        changed = False
+        for k in subset:
+            if k not in rem:
+                self.saved_hypr_opts.pop(k, None)
+                changed = True
+        if changed:
+            self.persist()
+        return not rem
+
+    def _update_frame_guard(self, enabled, under_load, now, reason=None, calm=True):
+        if not enabled:
+            self.frame_guard_active = False
+            self.frame_guard_calm_since = None
+            self.frame_guard_reason = None
+            if self.saved_hypr_opts:
+                self._restore_hypr_opts(list(self.saved_hypr_opts.keys()))
+            return
+        self._apply_hypr_opt(FRAME_GUARD_SCANOUT_OPT, "1")
+        if under_load:
+            self.frame_guard_calm_since = None
+            any_ok = False
+            for opt in FRAME_GUARD_LOAD_OPTS:
+                if self._apply_hypr_opt(opt, "0"):
+                    any_ok = True
+            if reason is None:
+                reason = ("cpu busy" if self.cpu_busy
+                          else (self.level if self.level != "calm"
+                                else "io psi %.0f%%" % self.io_psi_some10))
+            if any_ok and not self.frame_guard_active:
+                self.frame_guard_active = True
+                self.frame_guard_reason = reason    # why it switched on, kept until released
+                push_gov_event(self.events, "frame_guard", "Hyprland", 0, reason)
+            elif self.frame_guard_active and self.frame_guard_reason is None:
+                self.frame_guard_reason = reason
+        else:
+            if not calm:
+                self.frame_guard_calm_since = None  # not loaded, not calm either: hold
+            elif self.frame_guard_active or any(o in self.saved_hypr_opts for o in FRAME_GUARD_LOAD_OPTS):
+                if self.frame_guard_calm_since is None:
+                    self.frame_guard_calm_since = now
+                elif now - self.frame_guard_calm_since >= FRAME_GUARD_CALM_RESTORE_S:
+                    if self._restore_hypr_opts(FRAME_GUARD_LOAD_OPTS):
+                        self.frame_guard_active = False
+                        self.frame_guard_calm_since = None
+                        self.frame_guard_reason = None
+            elif not self.frame_guard_active:
+                self.frame_guard_reason = None
+
+    def _restore_power_profile(self):
+        if self.saved_power_profile is None:
+            self.focus_boost_active = False
+            self.focus_boost_calm_since = None
+            return True
+        _, rem = _release_power_profile(self.saved_power_profile)
+        if rem is None:
+            self.saved_power_profile = None
+            self.focus_boost_active = False
+            self.focus_boost_calm_since = None
+            self.power_checked = None
+            self.persist()
+            return True
+        return False
+
+    def _update_focus_boost(self, enabled, cpu_busy, now):
+        if not enabled:
+            self._restore_power_profile()
+            self.focus_boost_calm_since = None
+            return
+        if not is_ac_power():
+            self._restore_power_profile()
+            self.focus_boost_calm_since = None
+            return
+        if cpu_busy:
+            self.focus_boost_calm_since = None
+            if self.saved_power_profile is not None:
+                self.focus_boost_active = True
+            elif self.power_checked is None or (now - self.power_checked) >= POWER_RECHECK_S:
+                self.power_checked = now
+                cur = power_profile_get()
+                if cur == "balanced":
+                    self.saved_power_profile = ("balanced", "performance")
+                    if self.persist():
+                        _write_persistent_power_orig("balanced")
+                        if power_profile_set("performance"):
+                            self.focus_boost_active = True
+                            push_gov_event(self.events, "focus_boost", "system", 0, "AC + cpu busy")
+                        else:
+                            self.saved_power_profile = None
+                            _clear_persistent_power_orig()
+                            self.persist()
+                    else:
+                        self.saved_power_profile = None
+        else:
+            if self.saved_power_profile is not None or self.focus_boost_active:
+                if self.focus_boost_calm_since is None:
+                    self.focus_boost_calm_since = now
+                elif now - self.focus_boost_calm_since >= FOCUS_BOOST_CALM_RESTORE_S:
+                    self._restore_power_profile()
+
     def full_tick(self, lvl, now, p=None, mode="auto", free_swp=None, proactive_swp=None,
-                  reclaim_on=True, app_nap_on=True):
+                  reclaim_on=True, app_nap_on=True, io_qos_on=True, timerslack_on=True,
+                  focus_boost_on=False):
         p = p if p is not None else self.profile
         free_swp = swap_free_mb() if free_swp is None else free_swp
         if proactive_swp is None:
             zt, zf = zram_stats()
             proactive_swp = proactive_swap_free_mb(p.total_mb, zt, zf)
         fc_guard, cpu_busy = self.fc_guard, self.cpu_busy
+        scx_on = sched_ext_active()
+        rules = mem_rules()
         focus, fcomm = self.note_focus(now)
         desk = desktop(focus, fcomm, True)
+        sess_io_psi = cg_io_psi(user_root() + "/session.slice")
+        fcg = proc_cgroup(focus) if focus else None
+        foc_io_psi = cg_io_psi(fcg[0]) if fcg else None
+        self.cap_io_psi = victim_io_psi(sess_io_psi, foc_io_psi, self.io_psi_some10)
         ecore = ecore_uclamp_pct()
         ours_frozen = set(marker_units())
         limited, cands, live = [], [], set()
-        # Every live leaf's CPU target (QOS_NONE = leave alone), and the
-        # demoted ones with their pids (for the status list).
-        targets, demoted = {}, []
+        targets, idle_targets, slack_targets, io_targets, demoted = {}, set(), {}, {}, []
+        io_max_targets = {}
+        biggest_hog = None
         budget = 0 if not reclaim_on else (BUDGET_CALM_FILECACHE if fc_guard else p.budget(lvl))
         for rel in gov_leaves():
             pids = unit_procs(rel)
@@ -5038,6 +7439,14 @@ class Governor:
             live.add(rel)
             comms = [comm(x) for x in pids]
             cls, _, app_focused = leaf_facts(desk, rel, pids, comms)
+            vis = app_visible(desk, pids, comms)
+            rule = leaf_rule(comms, rules)
+            br_el = is_browser_or_electron(comms, unit_of(rel))
+            stat = read_scope_stat(rel)
+            ls = self.scope_loop.setdefault(rel, ScopeLoopState())
+            ls.observe(stat, now)
+            if app_focused and stat["active_anon"] > 0:
+                ls.working_set_bytes = stat["active_anon"]
             if app_focused:
                 self.last_focus[rel] = now
                 if not (cls == "helper" and lvl == "critical"):
@@ -5045,21 +7454,67 @@ class Governor:
             if cg_frozen(rel) or unit_of(rel) in ours_frozen:
                 continue
             cur = cg_int(rel, "memory.current") or 0
+            lbl = gov_label(rel, pids)
+            if not app_focused and cls != "protected" and rule != "pin" and cur >= p.min_leaf_bytes():
+                if biggest_hog is None or cur > biggest_hog[0]:
+                    biggest_hog = (cur, lbl)
             since = max([self.last_focus.get(rel, self.started)]
                         + [self.focus_comm[c] for c in comms if c in self.focus_comm])
             idle = now - since
+            exempt_nap = rule == "pin" or any(c in EXCLUDE_COMMS for c in comms)
 
-            # CPU QoS target; applied after the loop, where the leaf's group
-            # meets the other apps (see plan_cpu_weights).
-            if desk["blind"] or not app_nap_on:
+            if io_qos_on:
+                io_mb_s = wb_mb_s = 0.0
+                cur_io, cur_wb = scope_io_rw_bytes(rel, pids)
+                if cur_io is not None:
+                    prev_io = self.io_bytes_prev.get(rel)
+                    if prev_io is not None:
+                        io_mb_s = io_rate_mb_s(prev_io[0], cur_io, now - prev_io[1])
+                        if len(prev_io) > 2 and prev_io[2] is not None and cur_wb is not None:
+                            wb_mb_s = io_rate_mb_s(prev_io[2], cur_wb, now - prev_io[1])
+                    self.io_bytes_prev[rel] = (cur_io, now, cur_wb)
+                whot = self.io_whot_ticks.get(rel, 0) + 1 if wb_mb_s >= IO_HAMMER_MB_S else 0
+                self.io_whot_ticks[rel] = whot
+                if not desk["blind"]:
+                    io_reason = io_qos_should_idle(cls, lvl, app_focused, vis, exempt_nap, io_mb_s, self.io_psi_some10)
+                    if io_reason is not None:
+                        io_targets[rel] = (lbl, pids, io_mb_s, io_reason)
+                        shell = any(c in PROTECT_COMMS or is_shell_name(c) for c in comms if c)
+                        cap_ok = self.io_probe_cooldown == 0 or self.cap_io_psi >= IO_MAX_SEVERE_PSI
+                        max_reason = (
+                            io_max_should_cap(cls, lvl, app_focused, shell, self.cap_io_psi,
+                                              whot >= IO_WRITE_HOT_TICKS, self.root_io_sched)
+                            if cap_ok else None
+                        )
+                        if max_reason is not None:
+                            io_max_targets[rel] = (lbl, max_reason)
+
+            if desk["blind"] or scx_on or (not app_nap_on and not focus_boost_on):
                 qos = QOS_NONE
+            elif not app_nap_on and focus_boost_on:
+                qos = (CPU_WEIGHT_FOREGROUND_BOOST, None) if (cls == "foreground" and (lvl != "calm" or cpu_busy)) else QOS_NONE
             else:
-                facts = qos_facts(app_focused, app_visible(desk, pids, comms),
-                                  any(c in EXCLUDE_COMMS for c in comms), int(idle))
-                qos = gov_qos_policy(cls, lvl, cpu_busy, facts, p, mode, ecore)
+                facts = qos_facts(app_focused, vis, exempt_nap, int(idle))
+                qos = gov_qos_policy(cls, lvl, cpu_busy, facts, p, mode, ecore, focus_boost=focus_boost_on)
             targets[rel] = qos
             if qos[0] is not None and qos[0] < 100:
                 demoted.append((rel, pids))
+
+            if not desk["blind"] and app_nap_on and not scx_on and not exempt_nap and not app_focused and not vis:
+                if ((cls == "batch" and lvl == "critical")
+                        or (qos[0] == CPU_WEIGHT_NAPPED
+                            and idle >= (p.idle_critical_s * 2 if lvl == "critical" else p.idle_elevated_s * 2))):
+                    idle_targets.add(rel)
+
+            if not desk["blind"] and timerslack_on and not exempt_nap and not app_focused and not vis:
+                want_slack = None
+                if qos[0] == CPU_WEIGHT_NAPPED or (br_el and lvl == "critical"):
+                    want_slack = TIMERSLACK_NAPPED_NS
+                elif br_el and lvl == "elevated" and idle >= min(p.idle_elevated_s // 3, 20):
+                    want_slack = TIMERSLACK_ELEVATED_NS
+                if want_slack is not None:
+                    for pid_i in pids:
+                        slack_targets[pid_i] = want_slack
 
             high = cg_int(rel, "memory.high")
             psi = cg_self_psi(rel)
@@ -5068,28 +7523,30 @@ class Governor:
             if not ours and self.saved.pop(rel, None) is not None:
                 self.persist()
             if high is not None and not ours:
-                continue        # a limit someone else set is theirs
+                continue
             if fc_guard:
-                squeeze, rp = False, calm_filecache_reclaim(cls, app_focused, p)
+                if rule == "pin" or (vis and not app_focused and rule != "eager"):
+                    squeeze, rp = False, None
+                else:
+                    squeeze, rp = False, calm_filecache_reclaim(cls, app_focused, p)
             else:
-                squeeze, rp = gov_policy(cls, lvl, app_focused, p)
+                squeeze, rp = gov_policy_v2(cls, lvl, app_focused, vis, br_el, rule, stat["inactive_anon"], p)
             if rp is not None and not desk["blind"]:
                 if idle >= rp["min_idle_s"]:
-                    cands.append((rel, cur, psi, idle, rp))
+                    cands.append((rel, lbl, cur, psi, idle, mru_rank(desk, pids, comms),
+                                  stat, app_focused and br_el, rule == "eager", rp))
             squeeze = squeeze and not desk["blind"]
             if not squeeze and not ours:
                 continue
-            if ours and cls in ("foreground", "interactive", "helper", "protected"):
+            if ours and (rule == "pin" or cls in ("foreground", "interactive", "helper", "protected")):
                 action = ("release",)
             else:
-                action = gov_next_high(cur, high, lvl, squeeze, psi, self.peak(rel, cur, now), p)
+                action = gov_next_high_v2(cur, high, lvl, squeeze, psi, self.peak(rel, cur, now), stat, p)
             if action[0] == "keep":
                 if high is not None:
-                    limited.append((unit_of(rel), gov_label(rel, pids), cur, high))
+                    limited.append((unit_of(rel), lbl, cur, high))
             elif action[0] == "set":
                 v = action[1] & ~(64 * 1024 - 1)
-                # Ownership is recorded BEFORE the write and must persist
-                # before applying the limit.
                 prev = self.saved.get(rel)
                 self.saved[rel] = (prev[0] if prev is not None else "max", v)
                 if not self.persist():
@@ -5098,13 +7555,14 @@ class Governor:
                     else:
                         self.saved.pop(rel, None)
                     if ours and high is not None:
-                        limited.append((unit_of(rel), gov_label(rel, pids), cur, high))
+                        limited.append((unit_of(rel), lbl, cur, high))
                     continue
                 if not ours:
                     sys.stderr.write("governor: limiting %s (%s, %d MB) at %d MB [%s]\n"
-                                     % (gov_label(rel, pids), unit_of(rel), cur // MIB, v // MIB, lvl))
+                                     % (lbl, unit_of(rel), cur // MIB, v // MIB, lvl))
+                    push_gov_event(self.events, "throttle", lbl, v // MIB, lvl)
                 if cg_write(rel, "memory.high", str(v)):
-                    limited.append((unit_of(rel), gov_label(rel, pids), cur, v))
+                    limited.append((unit_of(rel), lbl, cur, v))
                 else:
                     if prev is not None:
                         self.saved[rel] = prev
@@ -5112,19 +7570,21 @@ class Governor:
                         self.saved.pop(rel, None)
                     self.persist()
                     if ours and high is not None:
-                        limited.append((unit_of(rel), gov_label(rel, pids), cur, high))
+                        limited.append((unit_of(rel), lbl, cur, high))
             else:
                 orig = rec[0] if ours else "max"
                 if cg_write(rel, "memory.high", orig):
                     self.saved.pop(rel, None)
                     self.persist()
-                    sys.stderr.write("governor: released %s (%s)\n" % (gov_label(rel, pids), unit_of(rel)))
+                    sys.stderr.write("governor: released %s (%s)\n" % (lbl, unit_of(rel)))
                 elif high is not None:
-                    limited.append((unit_of(rel), gov_label(rel, pids), cur, high))
-        # CPU QoS: each weight goes where its group meets the other apps.
-        plan = plan_cpu_weights(targets, user_root() + "/app.slice")
-        applied = self._apply_qos_plan(plan)
-        # (unit, label, weight, uclamp) of the leaves a demotion covers.
+                    limited.append((unit_of(rel), lbl, cur, high))
+        plan = {} if scx_on else plan_cpu_weights(targets, user_root() + "/app.slice")
+        applied = self._apply_qos_plan(plan, idle_targets)
+        self._apply_timerslack(slack_targets if timerslack_on else {})
+        self._apply_io_qos(io_targets if io_qos_on else {}, io_max_targets if io_qos_on else {})
+        if not io_qos_on and self.saved_io_ctrl:
+            self._release_io_controller()
         napped = []
         for rel, pids in demoted:
             w = targets[rel][0]
@@ -5132,39 +7592,64 @@ class Governor:
                 if aw == w and (rel == node or rel.startswith(node + "/")):
                     napped.append((unit_of(rel), gov_label(rel, pids), w, uclamp))
                     break
-        # Cgroups that vanished (scope ended) take their settings with them.
-        for d in (self.saved, self.last_focus, self.idle_reclaimed, self.recent_peak):
+        for d in (self.saved, self.last_focus, self.idle_reclaimed, self.recent_peak, self.scope_loop,
+                  self.io_bytes_prev, self.io_whot_ticks):
             for k in [k for k in d if k not in live]:
                 del d[k]
-        # (False only when known to be gone: an unreadable cgroup may still
-        # hold a setting of ours.)
-        for d in (self.saved_cpu, self.saved_uclamp):
+        for d in (self.saved_cpu, self.saved_cpu_idle, self.saved_uclamp, self.saved_io_prio, self.saved_io_max):
             for k in [k for k in d if cg_exists(k) is False]:
                 del d[k]
+        self.io_idle_scopes.intersection_update(live)
         self.saved_ctrl = {k for k in self.saved_ctrl if cg_exists(k) is not False}
-        # Proactive reclaim: batch work and helpers first, then idle apps;
-        # longest idle, then biggest.
-        cands.sort(key=lambda c: (c[4]["prio"], -(int(c[3]) // 60), -c[1]))
-        for rel, cur, psi, _, rp in cands:
+        self.saved_io_ctrl = {k for k in self.saved_io_ctrl if cg_exists(k) is not False}
+        cands.sort(key=lambda c: (c[9]["prio"], -(int(c[4]) // 60), -c[5], -max(c[6]["inactive_anon"], c[2] // 4)))
+        for rel, lbl, cur, psi, idle, _, stat, foc_br, eager, rp in cands:
             if budget <= 0:
                 break
-            # Calm/Elevated proactive reclaim only targets fast zram headroom
-            # (never spilling to disk swapfile); Critical still allows full swap
-            # so the emergency safety net can prevent OOM lockups.
+            ls = self.scope_loop.get(rel)
+            if ls and (now < ls.backoff_until or (now < ls.incomp_until and lvl != "critical")):
+                continue
             avail_swp = free_swp if lvl == "critical" else proactive_swp
             if not reclaim_possible(rp["swappiness"], avail_swp):
+                if lvl != "calm" and not foc_br and stat["inactive_file"] >= 64 * MIB:
+                    fchunk = min(stat["inactive_file"] // 2, RECLAIM_CHUNK_ELEVATED, budget)
+                    if fchunk >= 8 * MIB:
+                        freed = cg_reclaim_file_only(rel, fchunk)
+                        if freed >= MIB:
+                            push_gov_event(self.events, "filecache", lbl, freed // MIB, "zram full")
+                        budget -= fchunk
                 continue
             done = self.idle_reclaimed.get(rel, 0)
-            left = min(max(p.idle_cap(cur, lvl) - done, 0), budget) if rp["per_idle_cap"] else budget
-            chunk = gov_reclaim_chunk(cur, psi, left, lvl, rp["gentle"], p)
+            cap_base = (p.idle_cap(cur, lvl) * 3 // 2) if eager else p.idle_cap(cur, lvl)
+            left = min(max(cap_base - done, 0), budget) if rp["per_idle_cap"] else budget
+            base_chunk = gov_reclaim_chunk(cur, psi, left, lvl, rp["gentle"], p)
+            chunk = ls.bound_chunk(base_chunk, stat, lvl, foc_br, left) if ls else base_chunk
             if not chunk:
                 continue
-            # EAGAIN (could not reclaim it all) is normal; count what really
-            # went to swap/zram, not dropped file cache.
-            self.reclaimed += cg_reclaim_stats(rel, chunk, rp["swappiness"])[1]
+            z_before = zram_mm_bytes()
+            _, swapped = cg_reclaim_stats(rel, chunk, rp["swappiness"])
+            z_after = zram_mm_bytes()
+            after_stat = read_scope_stat(rel)
+            self.scope_loop.setdefault(rel, ScopeLoopState()).on_reclaim_result(
+                stat, after_stat, z_before, z_after, swapped, now)
+            self.reclaimed += swapped
+            if swapped >= 4 * MIB:
+                reason = "cold tabs" if foc_br else (("idle %dm" % (int(idle) // 60)) if idle >= 60 else lvl)
+                push_gov_event(self.events, "compress", lbl, swapped // MIB, reason)
             if rp["per_idle_cap"]:
                 self.idle_reclaimed[rel] = done + chunk
             budget -= chunk
+        hog_name = biggest_hog[1] if biggest_hog else ""
+        disk_swp = disk_swap_used_mb()
+        comp = comp_stats()
+        zram_full = bool(comp and comp["kind"] == "zram" and comp["cap_mb"] > 0 and comp["free_mb"] <= 64)
+        tte = self.holt.tte_critical_s(p)
+        if (zram_full and (disk_swp >= 256 or lvl != "calm")) or (disk_swp >= 1024 and lvl == "critical"):
+            self.nudge = {"kind": "zram_full", "mb": disk_swp, "app": cap_str(hog_name)}
+        elif tte is not None and tte < 15.0 and self.holt.trend_mb_s < -64.0:
+            self.nudge = {"kind": "runway", "secs": max(1, int(round(tte))), "app": cap_str(hog_name)}
+        else:
+            self.nudge = None
         self.write_status(limited, napped)
 
 
@@ -5226,6 +7711,7 @@ def reclaim_sweep(aggressive):
     ok, focus = sweep_focus(desk["fstate"])
     if not ok:
         return res
+    rules = mem_rules()
     cands = []
     for rel in gov_leaves():
         if time.monotonic() >= deadline:
@@ -5233,7 +7719,10 @@ def reclaim_sweep(aggressive):
         pids = unit_procs(rel)
         if not pids or (focus and focus in pids):
             continue
-        cls = leaf_facts(desk, rel, pids, [comm(x) for x in pids])[0]
+        comms = [comm(x) for x in pids]
+        if leaf_rule(comms, rules) == "pin":
+            continue
+        cls = leaf_facts(desk, rel, pids, comms)[0]
         cur = cg_int(rel, "memory.current") or 0
         if cur >= p.min_leaf_bytes() and sweep_eligible(cls, aggressive):
             cands.append([rel, cur])
@@ -5282,6 +7771,10 @@ def cmd_governor_explain():
     print("cpu qos: %s without memory pressure (cpu pressure now %.0f%%)  efficiency-core uclamp: %s"
           % ("on" if st.get("cpu_busy") is True else "off", cpu_psi_some(),
              ("%d%%" % ecore) if ecore is not None else "homogeneous CPUs"))
+    blk_dev, blk_sched = read_root_block_io()
+    print("root disk: %s  scheduler: %s  io.max caps: %d  io delegated: %s  sched_ext: %s"
+          % (blk_dev or "unknown", blk_sched or "-", len(_load_saved_io_max(st)),
+             "yes" if io_delegated() else "no", read_sched_ext_ops() or "off"))
     root = user_root() + "/"
 
     def short(k):
@@ -5291,6 +7784,8 @@ def cmd_governor_explain():
         print("  cpu.weight %d (was %s) on %s" % (wrote, orig, short(k)))
     for k in sorted(_gov_load_saved_ctrl(st)):
         print("  cpu controller switched on in %s" % short(k))
+    for k in sorted(_load_saved_io_ctrl(st)):
+        print("  io controller switched on in %s" % short(k))
     desk = desktop()
     print("windowed comms: %s  focused: %s %s%s" % (sorted(desk["windowed_comms"]), desk["focus"],
                                                     desk["fcomm"],
@@ -5622,13 +8117,19 @@ def freeze_biggest(skip):
     facts = veto_facts(fstate, fcg[0] if fcg else None, all_win_pids, marks, m_init["scopes"], markers_ok=True)
     best = None
     seen = set()
+    rules = mem_rules()
 
     def consider(name, family, need_scope):
         nonlocal best
-        if name in skip or name in seen:
+        if name in skip or rules.get(name) == "pin" or name in seen:
             return
         seen.add(name)
-        kb = sum(rss_kb(p) for p in family)
+        drm_kb = drm_family_kb(family)
+        # Emergency OOM freeze path: fast status VmRSS (avoid ~350ms smaps_rollup)
+        # with RssShmem overlap capped at drm_kb stripped so UMA isn't doubled.
+        rss_sum = sum(rss_kb(p) for p in family)
+        shmem_sum = sum(shmem_kb(p) for p in family)
+        kb = max(0, rss_sum - min(shmem_sum, drm_kb)) + drm_kb
         if kb < MIN_FREEZE_MB * 1024 or any(pid_stopped(p) for p in family):
             return
         scopes = family_scopes(family)
@@ -5929,19 +8430,66 @@ def cmd_watch(lifeline):
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stopping.__setitem__(0, True))
 
+    sock2 = [_socket(".socket2.sock")]
+    sock2_buf = [b""]
+
+    def handle_focus_wakeup():
+        fstate = focus_state()
+        if not fstate or fstate is FOCUS_UNKNOWN:
+            return
+        gov.on_focus(fstate)
+        if auto_paused:
+            cg = proc_cgroup(fstate)
+            cg_p = cg[0] if cg else None
+            cname = comm(fstate)
+            for idx, ap in enumerate(auto_paused):
+                if (ap.name == cname or any(p == fstate for p, _ in ap.pids)
+                        or (cg_p and cg_p in ap.scopes)):
+                    last_frozen.pop(ap.name, None)
+                    if ap.resume():
+                        auto_paused.pop(idx)
+                        sys.stderr.write("watch: user focused %s — resumed immediately\n" % ap.name)
+                    break
+
     def nap(secs):
         end = time.monotonic() + secs
         while not stopping[0]:
             left = end - time.monotonic()
             if left <= 0:
                 return
-            if not lifeline:
-                time.sleep(left)
+            rfds = []
+            if lifeline:
+                rfds.append(0)
+            if sock2[0] is not None:
+                rfds.append(sock2[0])
+            if not rfds:
+                time.sleep(min(left, 0.1))
                 continue
             try:
-                r = select.select([0], [], [], left)[0]
-                if r and not os.read(0, 256):
+                r = select.select(rfds, [], [], min(left, 0.25))[0]
+                if 0 in r and not os.read(0, 256):
                     stopping[0] = True
+                    return
+                if sock2[0] is not None and sock2[0] in r:
+                    chunk = sock2[0].recv(4096)
+                    if not chunk:
+                        try:
+                            sock2[0].close()
+                        except OSError:
+                            pass
+                        sock2[0] = None
+                        sock2_buf[0] = b""
+                    else:
+                        sock2_buf[0] = (sock2_buf[0] + chunk)[-8192:]
+                        woke = False
+                        while b"\n" in sock2_buf[0]:
+                            line, sock2_buf[0] = sock2_buf[0].split(b"\n", 1)
+                            if line.startswith((b"activewindow>>", b"activewindowv2>>",
+                                                b"workspace>>", b"workspacev2>>",
+                                                b"focusedmon>>", b"focusedmonv2>>")):
+                                woke = True
+                        if woke:
+                            handle_focus_wakeup()
             except (OSError, InterruptedError):
                 pass
 
@@ -5958,6 +8506,11 @@ def cmd_watch(lifeline):
     anr_mode = "auto"
     while True:
         if stopping[0]:
+            if sock2[0] is not None:
+                try:
+                    sock2[0].close()
+                except OSError:
+                    pass
             release_everything()
             return
         memo_reset()
@@ -5965,7 +8518,11 @@ def cmd_watch(lifeline):
             # Thresholds and modes are prefs: re-read every 2 s, not every tick.
             crit_avail, cpu_max = crit_avail_pct(), crit_cpu_pct()
             anr_mode = pref_str("anrMode", "auto")
+            if sock2[0] is None and tick % 20 == 0:
+                sock2[0] = _socket(".socket2.sock")
         total, avail, some, full = mem_info()[:4]
+        s_us, f_us = mem_psi_totals()
+        gov.sample_fast(total, avail, s_us, f_us)
         pct, crit = pressure(total, avail, full, crit_avail)
         mem_crit = crit
         # Governor every 2 s: squeeze background work early so the freeze
@@ -6895,6 +9452,8 @@ def main(args):
         cmd_gpus()
     elif cmd == "pref" and len(args) == 3:
         cmd_pref(args[1], args[2])
+    elif cmd == "rule" and len(args) == 3:
+        cmd_rule(args[1], args[2])
     elif cmd == "shell-reset" and args[1:] in ([], ["force"], ["list"]):
         if args[1:] == ["list"]:
             cmd_shell_reset_list()

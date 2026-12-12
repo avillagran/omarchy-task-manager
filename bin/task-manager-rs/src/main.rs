@@ -142,6 +142,42 @@ fn run_bounded(prog: &str, args: &[&str], secs: u64) -> bool {
     }
 }
 
+/// Run a helper with a deadline and return its stdout (at most `cap` bytes)
+/// when it exits successfully. Absolute paths only: no PATH lookup.
+fn run_capture(prog: &str, args: &[&str], timeout_ms: u64, cap: usize) -> Option<String> {
+    use std::io::Read;
+    if !prog.starts_with('/') || !std::path::Path::new(prog).is_file() {
+        return None;
+    }
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut out = Vec::new();
+    child.stdout.take()?.take(cap as u64).read_to_end(&mut out).ok()?;
+    String::from_utf8(out).ok()
+}
+
 #[derive(Clone)]
 struct Win {
     pid: u64,
@@ -157,6 +193,7 @@ struct Win {
     monitor: String,
     pinned: bool,
     fullscreen: bool,
+    focus_history_id: i64,
 }
 
 /// One monitor from `j/monitors`. `client.monitor` is this `id` (NOT the
@@ -292,6 +329,10 @@ fn parse_wins(v: &Value, mons: &[Mon]) -> Vec<Win> {
                 monitor,
                 pinned: c.get("pinned").and_then(Value::as_bool).unwrap_or(false),
                 fullscreen: veil::fs_covering(c.get("fullscreen")),
+                focus_history_id: c
+                    .get("focusHistoryID")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(i64::MAX),
             })
         })
         .collect()
@@ -496,12 +537,49 @@ fn parse_drm_fdinfo(text: &str) -> Option<(String, u64)> {
     Some((format!("{driver}:{client_id}"), resident_kb))
 }
 
-/// Resident DRM/GEM unified GPU memory in KiB across an app's process family.
-/// Pre-filters via `/proc/PID/fd/*` symlinks so non-DRM FDs are never opened;
-/// deduplicates shared DRM clients by `(driver, client-id)`.
-fn drm_family_kb(pids: &[u64]) -> u64 {
-    let mut by_client: BTreeMap<String, u64> = BTreeMap::new();
-    for &pid in pids.iter().take(64) {
+/// Attribute each deduplicated `(driver, client-id)` DRM resident total to a
+/// single owning pid (the first pid holding that client, so sorted pid lists
+/// assign inherited FDs to the parent). The sum of values equals the family
+/// DRM total without double-counting shared clients.
+fn drm_clients_to_per_pid(entries: &[(u64, String, u64)]) -> BTreeMap<u64, u64> {
+    let mut by_client: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for (pid, key, kb) in entries {
+        match by_client.get_mut(key) {
+            Some((_, prev_kb)) => {
+                if *kb > *prev_kb {
+                    *prev_kb = *kb;
+                }
+            }
+            None => {
+                by_client.insert(key.clone(), (*pid, *kb));
+            }
+        }
+    }
+    let mut per_pid: BTreeMap<u64, u64> = BTreeMap::new();
+    for (owner, kb) in by_client.values() {
+        let e = per_pid.entry(*owner).or_insert(0);
+        *e = e.saturating_add(*kb);
+    }
+    per_pid
+}
+
+/// Resident DRM/GEM unified GPU memory in KiB per owning pid across a process
+/// family. Pre-filters via `/proc/PID/fd/*` symlinks so non-DRM FDs are never
+/// opened; deduplicates shared DRM clients by `(driver, client-id)`.
+fn drm_per_pid_kb(pids: &[u64]) -> BTreeMap<u64, u64> {
+    let mut selected: Vec<u64> = pids.to_vec();
+    selected.sort_unstable();
+    selected.dedup();
+    if selected.len() > 64 {
+        // Prioritize largest RSS members so Chromium/Electron's --type=gpu-process
+        // is never dropped when a browser has > 64 renderer tabs, then re-sort
+        // ascending so inherited FDs attribute to the lowest/parent pid.
+        selected.sort_by_cached_key(|p| std::cmp::Reverse(rss_kb(*p)));
+        selected.truncate(64);
+        selected.sort_unstable();
+    }
+    let mut entries: Vec<(u64, String, u64)> = Vec::new();
+    for pid in selected {
         let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else {
             continue;
         };
@@ -523,14 +601,89 @@ fn drm_family_kb(pids: &[u64]) -> u64 {
                 continue;
             };
             if let Some((key, kb)) = parse_drm_fdinfo(&info) {
-                let e = by_client.entry(key).or_insert(0);
-                if kb > *e {
-                    *e = kb;
-                }
+                entries.push((pid, key, kb));
             }
         }
     }
-    by_client.values().copied().fold(0u64, u64::saturating_add)
+    drm_clients_to_per_pid(&entries)
+}
+
+/// Resident DRM/GEM unified GPU memory in KiB across an app's process family.
+fn drm_family_kb(pids: &[u64]) -> u64 {
+    drm_per_pid_kb(pids)
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Parse `Pss:` (in kB) from `/proc/PID/smaps_rollup`.
+///
+/// Using PSS deduplicates shared binaries/libraries across multi-process
+/// families (Chromium, Electron, Firefox, Steam) and skips `VM_PFNMAP`
+/// `/dev/dri/*` GEM mappings that `/proc/PID/status` `VmRSS`/`RssShmem` counts
+/// on unified-memory drivers (e.g. Apple Silicon `aurora`), preventing double
+/// counting when `gpu_mb` is added.
+fn parse_smaps_rollup_pss_kb(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("Pss:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Parse `(VmRSS, VmSwap, RssShmem)` in kB from `/proc/PID/status`.
+fn parse_status_kb(text: &str) -> (u64, u64, u64) {
+    let field = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (field("VmRSS:"), field("VmSwap:"), field("RssShmem:"))
+}
+
+/// Combine per-process `(pss_kb, vmrss_kb, rss_shmem_kb)` for a family whose
+/// resident DRM memory is `drm_kb`: prefer `smaps_rollup` PSS (already
+/// deduplicated and excluding `VM_PFNMAP` DRM mappings); for any process that
+/// fell back to `VmRSS`, strip `RssShmem` overlap capped at `drm_kb` so
+/// unified GPU memory is not counted twice.
+fn family_mem_kb_from(procs: &[(Option<u64>, u64, u64)], drm_kb: u64) -> u64 {
+    let mut total: u64 = 0;
+    let mut fallback_shmem: u64 = 0;
+    for &(pss, vmrss, shmem) in procs {
+        if let Some(p) = pss {
+            total = total.saturating_add(p);
+        } else {
+            total = total.saturating_add(vmrss);
+            fallback_shmem = fallback_shmem.saturating_add(shmem);
+        }
+    }
+    total.saturating_sub(fallback_shmem.min(drm_kb))
+}
+
+fn pss_kb(pid: u64) -> Option<u64> {
+    with_pid(pid, |e| {
+        *e.pss.get_or_insert_with(|| {
+            read_capped(&format!("/proc/{pid}/smaps_rollup"), CAP_STATUS)
+                .as_deref()
+                .and_then(parse_smaps_rollup_pss_kb)
+        })
+    })
+}
+
+fn family_mem_kb(pids: &[u64], drm_kb: u64) -> u64 {
+    let samples: Vec<(Option<u64>, u64, u64)> = pids
+        .iter()
+        .map(|&p| {
+            if let Some(pss) = pss_kb(p) {
+                (Some(pss), 0, 0)
+            } else {
+                let (rss, _, shmem) = status_kb(p);
+                (None, rss, shmem)
+            }
+        })
+        .collect();
+    family_mem_kb_from(&samples, drm_kb)
 }
 
 fn rss_kb(pid: u64) -> u64 {
@@ -545,21 +698,14 @@ fn comm(pid: u64) -> String {
     })
 }
 
-/// (VmRSS, VmSwap) in kB, from one read of /proc/PID/status.
-fn status_kb(pid: u64) -> (u64, u64) {
+/// (VmRSS, VmSwap, RssShmem) in kB, from one read of /proc/PID/status.
+fn status_kb(pid: u64) -> (u64, u64, u64) {
     with_pid(pid, |e| {
         *e.status.get_or_insert_with(|| {
             let Some(s) = read_capped(&format!("/proc/{pid}/status"), CAP_STATUS) else {
-                return (0, 0);
+                return (0, 0, 0);
             };
-            let field = |k: &str| {
-                s.lines()
-                    .find_map(|l| l.strip_prefix(k))
-                    .and_then(|v| v.split_whitespace().next())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0)
-            };
-            (field("VmRSS:"), field("VmSwap:"))
+            parse_status_kb(&s)
         })
     })
 }
@@ -572,7 +718,8 @@ const PID_TTL: std::time::Duration = std::time::Duration::from_millis(250);
 #[derive(Default)]
 struct PidMemo {
     comm: Option<String>,
-    status: Option<(u64, u64)>,
+    status: Option<(u64, u64, u64)>,
+    pss: Option<Option<u64>>,
 }
 
 thread_local! {
@@ -1575,6 +1722,29 @@ fn cg_reclaim(cgpath: &str, bytes: u64, swappiness: u32) -> Reclaimed {
     }
 }
 
+/// File-cache-only reclaim (`swappiness=0`): used when zram is full so cold
+/// file pages can still be reclaimed from low-priority scopes with zero disk-swap spill.
+fn cg_reclaim_file_only(cgpath: &str, bytes: u64) -> Reclaimed {
+    if bytes == 0 || !cg_path_ok(cgpath) || !swappiness_supported() {
+        return Reclaimed::default();
+    }
+    let before = mem_current(cgpath);
+    let path = format!("{CGROOT}{cgpath}/memory.reclaim");
+    let payload = format!("{bytes} swappiness=0");
+    match safefs::write_kernel_io(&path, &payload) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(EINVAL) => {
+            SWAPPINESS_SUPPORTED.store(false, std::sync::atomic::Ordering::Relaxed);
+            return Reclaimed::default();
+        }
+        Err(_) => {}
+    }
+    Reclaimed {
+        freed: credited_drop(before, mem_current(cgpath), bytes),
+        swapped: 0,
+    }
+}
+
 /// Swap growth credited to a reclaim: never more than the cgroup held.
 fn swapped_growth(before: u64, after: u64, held: u64) -> u64 {
     after.saturating_sub(before).min(held)
@@ -1656,6 +1826,187 @@ pub fn zram_stats() -> (u64, u64) {
 
 fn zram_free_mb() -> u64 {
     zram_stats().1
+}
+
+/// Non-zram (disk/swapfile) swap currently in use, in MiB.
+pub fn disk_swap_used_mb_from(swaps: &str) -> u64 {
+    let mut used_kb = 0u64;
+    for line in swaps.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(name) = cols.next() else { continue };
+        if name.contains("zram") {
+            continue;
+        }
+        let _ty = cols.next();
+        let _size = cols.next();
+        let used = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        used_kb = used_kb.saturating_add(used);
+    }
+    used_kb / 1024
+}
+
+pub fn disk_swap_used_mb() -> u64 {
+    read_trim("/proc/swaps").map(|s| disk_swap_used_mb_from(&s)).unwrap_or(0)
+}
+
+/// Parse `/sys/block/zram*/mm_stat`: `(orig_data_size, compr_data_size, mem_used_total)` in bytes.
+pub fn parse_zram_mm_stat(text: &str) -> Option<(u64, u64, u64)> {
+    let mut cols = text.split_whitespace();
+    let orig = cols.next()?.parse::<u64>().ok()?;
+    let compr = cols.next()?.parse::<u64>().ok()?;
+    let used = cols.next()?.parse::<u64>().ok()?;
+    Some((orig, compr, used))
+}
+
+/// Sum `(orig_data_size, mem_used_total)` in exact bytes across zram devices (`zram0..zram3`).
+pub fn zram_mm_bytes() -> Option<(u64, u64)> {
+    let mut found = false;
+    let mut orig = 0u64;
+    let mut used = 0u64;
+    for i in 0..4 {
+        let Some(text) = read_trim(&format!("/sys/block/zram{i}/mm_stat")) else {
+            continue;
+        };
+        if let Some((o, _, u)) = parse_zram_mm_stat(&text) {
+            found = true;
+            orig = orig.saturating_add(o);
+            used = used.saturating_add(u);
+        }
+    }
+    found.then_some((orig, used))
+}
+
+fn zram_active_algo() -> String {
+    let Some(text) = read_trim("/sys/block/zram0/comp_algorithm") else {
+        return String::new();
+    };
+    for tok in text.split_whitespace() {
+        if let Some(a) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return cap_str(a);
+        }
+    }
+    String::new()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompStats {
+    pub kind: &'static str,
+    pub orig_mb: u64,
+    pub used_mb: u64,
+    pub cap_mb: u64,
+    pub free_mb: u64,
+    pub algo: String,
+}
+
+impl CompStats {
+    pub fn ratio(&self) -> f64 {
+        if self.used_mb > 0 && self.orig_mb > 0 {
+            (self.orig_mb as f64 / self.used_mb as f64).clamp(1.0, 20.0)
+        } else {
+            2.0
+        }
+    }
+    pub fn to_json(&self) -> Value {
+        json!({
+            "kind": self.kind,
+            "orig_mb": self.orig_mb,
+            "used_mb": self.used_mb,
+            "cap_mb": self.cap_mb,
+            "free_mb": self.free_mb,
+            "algo": self.algo.as_str()
+        })
+    }
+}
+
+/// Live RAM-compression ledger from `/sys/block/zram*/mm_stat` (or `Zswap`/`Zswapped` in `/proc/meminfo`).
+pub fn comp_stats() -> Option<CompStats> {
+    let (cap_mb, free_mb) = zram_stats();
+    if cap_mb > 0 {
+        let (orig_b, used_b) = zram_mm_bytes().unwrap_or((0, 0));
+        return Some(CompStats {
+            kind: "zram",
+            orig_mb: orig_b / (1024 * 1024),
+            used_mb: used_b / (1024 * 1024),
+            cap_mb,
+            free_mb,
+            algo: zram_active_algo(),
+        });
+    }
+    let mi = read_trim("/proc/meminfo")?;
+    let mut zswap_kb = 0u64;
+    let mut zswapped_kb = 0u64;
+    for line in mi.lines() {
+        let kb = |r: &str| r.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        if let Some(r) = line.strip_prefix("Zswap:") {
+            zswap_kb = kb(r);
+        } else if let Some(r) = line.strip_prefix("Zswapped:") {
+            zswapped_kb = kb(r);
+        }
+    }
+    if zswap_kb > 0 || zswapped_kb > 0 {
+        return Some(CompStats {
+            kind: "zswap",
+            orig_mb: zswapped_kb / 1024,
+            used_mb: zswap_kb / 1024,
+            cap_mb: 0,
+            free_mb: 0,
+            algo: read_trim("/sys/module/zswap/parameters/compressor").unwrap_or_default(),
+        });
+    }
+    None
+}
+
+/// O(1) resident unified GPU memory (MiB) on Apple Silicon (`aurora`/`asahi`)
+/// or integrated AMD APUs (skipped on discrete GPUs with dedicated VRAM > 1 GiB).
+pub fn uma_gpu_mb() -> u64 {
+    let Ok(rd) = fs::read_dir("/sys/class/drm") else {
+        return 0;
+    };
+    let mut total_bytes = 0u64;
+    for ent in rd.flatten().take(16) {
+        let name = ent.file_name();
+        let Some(ns) = name.to_str() else { continue };
+        if !ns.starts_with("card") || ns.contains('-') {
+            continue;
+        }
+        let dev = format!("/sys/class/drm/{ns}/device");
+        // Apple Silicon `aurora`/`asahi`: `gpu_memory` reports space-separated resident bytes.
+        if let Some(gm) = read_trim(&format!("{dev}/gpu_memory")) {
+            total_bytes = total_bytes.saturating_add(gpu::agx_resident_bytes(&gm));
+            continue;
+        }
+        // Integrated AMD APU: `mem_info_gtt_used` when dedicated VRAM <= 1 GiB.
+        if let (Some(vt), Some(gu)) = (
+            read_trim(&format!("{dev}/mem_info_vram_total")).and_then(|s| s.parse::<u64>().ok()),
+            read_trim(&format!("{dev}/mem_info_gtt_used")).and_then(|s| s.parse::<u64>().ok()),
+        ) {
+            if vt <= 1024 * 1024 * 1024 {
+                total_bytes = total_bytes.saturating_add(gu);
+            }
+        }
+    }
+    total_bytes / (1024 * 1024)
+}
+
+/// Cumulative PSI `(some_total_us, full_total_us)` from `/proc/pressure/memory`.
+pub fn mem_psi_totals() -> (u64, u64) {
+    let mut some = 0u64;
+    let mut full = 0u64;
+    if let Some(p) = read_trim("/proc/pressure/memory") {
+        for line in p.lines() {
+            for tok in line.split_whitespace() {
+                if let Some(v) = tok.strip_prefix("total=") {
+                    let n = v.parse::<u64>().unwrap_or(0);
+                    if line.starts_with("some") {
+                        some = n;
+                    } else if line.starts_with("full") {
+                        full = n;
+                    }
+                }
+            }
+        }
+    }
+    (some, full)
 }
 
 fn zswap_status() -> (bool, bool, bool) {
@@ -1794,19 +2145,32 @@ fn file_cache_mb() -> u64 {
 /// combines Linux `MemAvailable` with compressible zram swap headroom when
 /// memory stalls are low. Purely informational (watchdog/governor safety
 /// thresholds still act on strict `avail_pct`).
-fn effective_avail_pct(total_mb: u64, avail_mb: u64, swap_free_mb: u64, zram_backed: bool, psi_some: f64) -> f64 {
+fn effective_avail_pct_with_ratio(
+    total_mb: u64,
+    avail_mb: u64,
+    swap_free_mb: u64,
+    zram_backed: bool,
+    psi_some: f64,
+    ratio: f64,
+) -> f64 {
     if total_mb == 0 {
         return 0.0;
     }
     let base = (avail_mb as f64 / total_mb as f64) * 100.0;
+    let eff_gain = (1.0 - 1.0 / ratio.clamp(1.2, 8.0)).clamp(0.15, 0.85);
     let credit_mb = if zram_backed && swap_free_mb > 0 && psi_some < 10.0 {
-        let cap = (swap_free_mb / 2).min(total_mb / 4) as f64;
+        let cap = ((swap_free_mb as f64) * eff_gain).min((total_mb / 4) as f64);
         cap * (1.0 - (psi_some.max(0.0) / 10.0))
     } else {
         0.0
     };
     let eff = ((avail_mb as f64 + credit_mb) / total_mb as f64) * 100.0;
     eff.max(base).min(99.0)
+}
+
+#[cfg(test)]
+fn effective_avail_pct(total_mb: u64, avail_mb: u64, swap_free_mb: u64, zram_backed: bool, psi_some: f64) -> f64 {
+    effective_avail_pct_with_ratio(total_mb, avail_mb, swap_free_mb, zram_backed, psi_some, 2.0)
 }
 
 /// (mem_total_mb, mem_avail_mb, psi_some_avg10, psi_full_avg10, swap_total_mb, swap_used_mb)
@@ -2004,7 +2368,7 @@ fn swap_kb(pid: u64) -> u64 {
     status_kb(pid).1
 }
 
-fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64]) -> Vec<BgRec> {
+fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64], use_pss: bool) -> Vec<BgRec> {
     use std::os::unix::fs::MetadataExt;
     let uid = current_uid();
     let self_pid = std::process::id() as u64;
@@ -2066,12 +2430,18 @@ fn collect_background(by_pid: &BTreeMap<u64, Vec<Win>>, marks: &[u64]) -> Vec<Bg
             // squeezed to near zero and the row must NOT vanish. The floor
             // weighs rss+swap TOGETHER so a fully-swapped sleeper (tiny RSS,
             // hundreds of MB in swap — the classic idle server) still lists.
+            // Pre-filtering with cheap VmRSS (always >= PSS) skips smaps_rollup
+            // for tiny background processes.
             if rkb + skb < MIN_BG_RSS_KB && !frozen {
+                return None;
+            }
+            let mem_kb = if use_pss { family_mem_kb(&pids, 0) } else { rkb };
+            if mem_kb + skb < MIN_BG_RSS_KB && !frozen {
                 return None;
             }
             Some(BgRec {
                 name,
-                rss_mb: rkb / 1024,
+                rss_mb: mem_kb / 1024,
                 swap_mb: skb / 1024,
                 procs: pids.len(),
                 pid: biggest,
@@ -2177,12 +2547,26 @@ fn cmd_state(brief: bool) {
         if EXCLUDE_COMMS.contains(&c.as_str()) {
             continue;
         }
-        // ONE row per app: RSS/procs cover the whole comm family (the
+        // ONE row per app: PSS/procs cover the whole comm family (the
         // "background" scope-mates are inside this row's tree).
         let family = comm_family(*pid);
         let scopes = family_scopes(&family);
-        let rss_total_kb: u64 = family.iter().map(|p| rss_kb(*p)).sum();
-        let gpu_mb = if brief { 0 } else { drm_family_kb(&family) / 1024 };
+        let drm_kb = if brief { 0 } else { drm_family_kb(&family) };
+        let rss_total_kb: u64 = if brief {
+            family.iter().map(|p| rss_kb(*p)).sum()
+        } else {
+            family_mem_kb(&family, drm_kb)
+        };
+        let gpu_mb = drm_kb / 1024;
+        let swap_mb: u64 = if brief {
+            0
+        } else {
+            scopes
+                .iter()
+                .map(|(cg, _)| read_trim(&format!("{CGROOT}{cg}/memory.swap.current")).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0))
+                .sum::<u64>()
+                / (1024 * 1024)
+        };
         let (mechanism, unit, frozen) = if !scopes.is_empty() {
             // Frozen = kernel says so OR we marked the unit (covers the
             // async freeze transition, when RSS may already be squeezed
@@ -2206,6 +2590,7 @@ fn cmd_state(brief: bool) {
             mechanism,
             rss_total_kb / 1024,
             gpu_mb,
+            swap_mb,
             frozen,
             unit,
             family.len(),
@@ -2216,7 +2601,7 @@ fn cmd_state(brief: bool) {
 
     let mut out = String::from("\"apps\":[");
     let mut first = true;
-    for (pid, wins, mechanism, rss_mb, gpu_mb, frozen, unit, nprocs) in &apps {
+    for (pid, wins, mechanism, rss_mb, gpu_mb, swap_mb, frozen, unit, nprocs) in &apps {
         if !first {
             out.push(',');
         }
@@ -2224,7 +2609,7 @@ fn cmd_state(brief: bool) {
         let wins_json: Vec<String> = wins.iter().take(64).map(win_json).collect();
         let c = comm(*pid);
         out.push_str(&format!(
-            "{{\"pid\":{pid},\"start\":{},\"name\":\"{}\",\"title\":\"{}\",\"class\":\"{}\",\"rss_mb\":{rss_mb},\"gpu_mb\":{gpu_mb},\"unit\":\"{}\",\"mechanism\":\"{mechanism}\",\"frozen\":{frozen},\"windows\":{},\"procs\":{nprocs},\"wins\":[{}]}}",
+            "{{\"pid\":{pid},\"start\":{},\"name\":\"{}\",\"title\":\"{}\",\"class\":\"{}\",\"rss_mb\":{rss_mb},\"gpu_mb\":{gpu_mb},\"swap_mb\":{swap_mb},\"unit\":\"{}\",\"mechanism\":\"{mechanism}\",\"frozen\":{frozen},\"windows\":{},\"procs\":{nprocs},\"wins\":[{}]}}",
             start_time(*pid).unwrap_or(0),
             json_escape(&c),
             json_escape(&wins[0].title),
@@ -2236,7 +2621,7 @@ fn cmd_state(brief: bool) {
     }
     out.push(']');
 
-    let background = if brief { Vec::new() } else { collect_background(&by_pid, &our_marks) };
+    let background = if brief { Vec::new() } else { collect_background(&by_pid, &our_marks, true) };
     let mut bg_json = String::from("\"background\":[");
     let mut first = true;
     for b in &background {
@@ -2311,8 +2696,16 @@ fn cmd_state(brief: bool) {
     let (total, avail, psi, psi_full, swap_total, swap_used) = mem_info();
     let file_cache = file_cache_mb();
     let (zswap_avail, zswap_on, zram_backed) = zswap_status();
+    let comp = comp_stats();
+    let comp_ratio = comp.as_ref().map(CompStats::ratio).unwrap_or(2.0);
+    let comp_json = comp
+        .as_ref()
+        .map(|c| c.to_json().to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let swap_disk_used = disk_swap_used_mb();
+    let uma_gpu = if brief { 0 } else { uma_gpu_mb() };
     let (avail_pct, critical) = pressure(total, avail, psi, psi_full);
-    let eff_avail_pct = effective_avail_pct(total, avail, zram_free_mb(), zram_backed, psi);
+    let eff_avail_pct = effective_avail_pct_with_ratio(total, avail, zram_free_mb(), zram_backed, psi, comp_ratio);
     let now_json = match now_from_history() {
         Some((c, m)) => format!("{{\"cpu\":{c:.1},\"mem\":{m:.1}}}"),
         None => "null".to_string(),
@@ -2381,7 +2774,7 @@ fn cmd_state(brief: bool) {
     let swappiness = vm_swappiness();
     let default_max_ram = governor::MemProfile::for_total_mb(total).default_max_ram_pct;
     println!(
-        "{{\"engine\":\"rust\",\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"effective_avail_pct\":{eff_avail_pct:.1},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json}}}",
+        "{{\"engine\":\"rust\",\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"effective_avail_pct\":{eff_avail_pct:.1},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swap_disk_used_mb\":{swap_disk_used},\"uma_gpu_mb\":{uma_gpu},\"comp\":{comp_json},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json}}}",
         mons_json.join(",")
     );
 }
@@ -2902,12 +3295,48 @@ const PREF_KEYS: &[(&str, &str)] = &[
     ("governorProfile", "gov_profile"),
     ("govReclaim", "bool"),
     ("govAppNap", "bool"),
+    // Performance Lab (v0.6): rootless runtime knobs, restored on toggle-off,
+    // on focus and on exit. Defaults live in governor::LabPrefs.
+    ("govIoQos", "bool"),
+    ("govTimerslack", "bool"),
+    ("govFrameGuard", "bool"),
+    ("govFocusBoost", "bool"),
     ("govSessionBoost", "session_boost"),
     ("smoothGraphs", "bool"),
     ("anrMode", "anr_mode"),
     ("monitorSurface", "surface"),
     ("monitorLabels", "bool"),
+    ("memRules", "rules_map"),
 ];
+
+pub fn valid_rule_comm(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && !governor::GENERIC_COMMS.contains(&s)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+pub fn validate_mem_rules(v: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = v.as_object() else {
+        return out;
+    };
+    for (k, val) in obj.iter().take(32) {
+        if !valid_rule_comm(k) {
+            continue;
+        }
+        if let Some(mode) = val.as_str().filter(|m| matches!(*m, "pin" | "eager")) {
+            out.insert(k.clone(), mode.to_string());
+        }
+    }
+    out
+}
+
+pub fn mem_rules() -> BTreeMap<String, String> {
+    let prefs = read_prefs();
+    prefs.get("memRules").map(validate_mem_rules).unwrap_or_default()
+}
 
 /// Validate one pref value; Some(json value) when acceptable.
 fn pref_value(kind: &str, value: &str) -> Option<Value> {
@@ -2955,11 +3384,23 @@ fn read_prefs() -> Value {
     let mut out = json!({});
     for (k, kind) in PREF_KEYS {
         let Some(x) = v.get(k) else { continue };
+        if *kind == "rules_map" {
+            let clean = validate_mem_rules(x);
+            if !clean.is_empty() {
+                let mut m = json::Map::new();
+                for (rk, rv) in clean {
+                    m.insert(rk, Value::String(rv));
+                }
+                out[*k] = Value::Object(m);
+            }
+            continue;
+        }
         let ok = match (*kind, x) {
             ("bool", Value::Bool(_)) => true,
-            ("mode" | "sort" | "px" | "engine" | "gov_profile" | "anr_mode" | "surface", Value::String(s)) => {
-                pref_value(kind, s).is_some()
-            }
+            (
+                "mode" | "sort" | "px" | "engine" | "gov_profile" | "session_boost" | "anr_mode" | "surface",
+                Value::String(s),
+            ) => pref_value(kind, s).is_some(),
             ("ram" | "cpu", n) => n.as_u64().is_some_and(|n| pref_value(kind, &n.to_string()).is_some()),
             _ => false,
         };
@@ -3156,11 +3597,12 @@ fn cmd_procs(t: Target) {
     let _ = verify(t);
     let pid = t.pid;
     let members = comm_family(pid);
+    let drm_by_pid = drm_per_pid_kb(&members);
     // Hierarchy beats raw size: the browser main process first, then
-    // renderers by RSS (the actual tab cost), then service roles, with
+    // renderers by PSS+GPU (the actual tab cost), then service roles, with
     // zygote/crashpad anchors last. Processes with no role (every non-Chromium
-    // app) share rank 1 and stay purely RSS-ordered, as before.
-    let mut rows: Vec<(u64, String, u64, String, String)> = members
+    // app) share rank 1 and stay purely memory-ordered, as before.
+    let mut rows: Vec<(u64, String, u64, u64, String, String)> = members
         .iter()
         .map(|p| {
             let state = read_capped(&format!("/proc/{p}/stat"), CAP_STATUS)
@@ -3169,10 +3611,13 @@ fn cmd_procs(t: Target) {
                 .filter(|c| c.is_ascii_alphabetic())
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "?".into());
+            let pid_drm_kb = drm_by_pid.get(p).copied().unwrap_or(0);
+            let mem_kb = family_mem_kb(&[*p], pid_drm_kb);
             (
                 *p,
                 comm(*p),
-                rss_kb(*p) / 1024,
+                mem_kb / 1024,
+                pid_drm_kb / 1024,
                 state,
                 if *p == pid {
                     "browser".to_string()
@@ -3195,13 +3640,13 @@ fn cmd_procs(t: Target) {
             _ => 1, // unknown roles sort with renderers, sized
         }
     }
-    rows.sort_by(|a, b| role_rank(&a.4).cmp(&role_rank(&b.4)).then(b.2.cmp(&a.2)));
+    rows.sort_by(|a, b| role_rank(&a.5).cmp(&role_rank(&b.5)).then((b.2 + b.3).cmp(&(a.2 + a.3))));
     rows.truncate(40);
     let json: Vec<String> = rows
         .iter()
-        .map(|(p, c, r, s, role)| {
+        .map(|(p, c, r, g, s, role)| {
             format!(
-                "{{\"pid\":{p},\"start\":{},\"comm\":\"{}\",\"role\":\"{}\",\"rss_mb\":{r},\"state\":\"{s}\"}}",
+                "{{\"pid\":{p},\"start\":{},\"comm\":\"{}\",\"role\":\"{}\",\"rss_mb\":{r},\"gpu_mb\":{g},\"state\":\"{s}\"}}",
                 start_time(*p).unwrap_or(0),
                 json_escape(c),
                 json_escape(role)
@@ -3227,6 +3672,31 @@ fn cmd_pref(key: &str, value: &str) {
     // Same lock as Python: protect the whole read/modify/replace operation.
     let mut v = read_prefs();
     v[key] = val;
+    let _ = d.write_atomic(PREFS, v.to_string().as_bytes());
+}
+
+/// Set or clear a per-app memory rule (`pin` | `eager` | `smart`), atomic under `prefs.lock`.
+fn cmd_rule(comm_name: &str, mode: &str) {
+    if !valid_rule_comm(comm_name) || !matches!(mode, "pin" | "eager" | "smart") {
+        return;
+    }
+    let Some(d) = state_dir() else { return };
+    let Some(_lock) = lock_wait(&d, "prefs.lock", LOCK_WAIT) else {
+        eprintln!("task-manager: preferences lock unavailable");
+        return;
+    };
+    let mut v = read_prefs();
+    let mut rules = v.get("memRules").map(validate_mem_rules).unwrap_or_default();
+    if mode == "smart" {
+        rules.remove(comm_name);
+    } else if rules.len() < 32 || rules.contains_key(comm_name) {
+        rules.insert(comm_name.to_string(), mode.to_string());
+    }
+    let mut m = json::Map::new();
+    for (rk, rv) in rules {
+        m.insert(rk, Value::String(rv));
+    }
+    v["memRules"] = Value::Object(m);
     let _ = d.write_atomic(PREFS, v.to_string().as_bytes());
 }
 
@@ -3656,11 +4126,26 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
     }
     let mut best: Option<Cand> = None;
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let rules = mem_rules();
     let mut consider = |name: String, family: Vec<u64>, need_scope: bool| {
-        if skip.contains(&name) || !seen.insert(name.clone()) {
+        if skip.contains(&name)
+            || rules.get(&name).map(String::as_str) == Some("pin")
+            || !seen.insert(name.clone())
+        {
             return;
         }
-        let kb: u64 = family.iter().map(|p| rss_kb(*p)).sum();
+        let drm_kb = drm_family_kb(&family);
+        // Emergency OOM freeze path: use fast /proc/PID/status VmRSS (3-4 ms)
+        // rather than smaps_rollup (~350 ms), stripping RssShmem overlap capped
+        // at drm_kb so UMA GPU memory is not double-counted.
+        let mut rss_sum: u64 = 0;
+        let mut shmem_sum: u64 = 0;
+        for &p in &family {
+            let (r, _, sh) = status_kb(p);
+            rss_sum = rss_sum.saturating_add(r);
+            shmem_sum = shmem_sum.saturating_add(sh);
+        }
+        let kb = rss_sum.saturating_sub(shmem_sum.min(drm_kb)).saturating_add(drm_kb);
         if kb < MIN_FREEZE_MB * 1024 || family.iter().any(|p| pid_stopped(*p)) {
             return;
         }
@@ -3697,7 +4182,7 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
         }
         consider(c, comm_family(*pid), false);
     }
-    for bg in collect_background(&by_pid, &marks) {
+    for bg in collect_background(&by_pid, &marks, false) {
         // Auto-freeze only via scope (atomic, reversible) — no signal stops.
         if bg.mechanism == "scope" {
             consider(bg.name.clone(), comm_family(bg.pid), true);
@@ -3843,7 +4328,7 @@ fn sample_history(
     // share a windowed app's scope (a browser's "Isolated Web Co") also
     // count toward that app's row, so the row shows the whole app.
     let marks = marker_pids();
-    for bg in collect_background(&by_pid, &marks) {
+    for bg in collect_background(&by_pid, &marks, false) {
         let family = comm_family(bg.pid);
         if !bg.unit.is_empty() && groups.iter().any(|g| g.0 == bg.unit) {
             add(&mut groups, bg.unit.clone(), 0.0, family.clone());
@@ -4088,12 +4573,70 @@ fn cmd_watch(lifeline: bool) {
     let mut last_sweep: Option<std::time::Instant> = None;
     let mut anr_mode = pref_str("anrMode", "auto");
     let mut tick = 0u32;
+
+    // Event-driven focus wakeup via Hyprland socket2: un-naps focused apps in
+    // < 1 ms instead of waiting for the 2 s governor tick, and immediately
+    // thaws an auto-paused window when the user switches back to it.
+    let (focus_tx, focus_rx) = std::sync::mpsc::sync_channel::<()>(4);
+    let _focus_thread = std::thread::Builder::new()
+        .name("tm-focus".into())
+        .spawn(move || {
+            let mut backoff_ms = 250u64;
+            while !stopping() {
+                let tx = focus_tx.clone();
+                let ok = hypr::try_events(|line| {
+                    if line.starts_with("activewindow>>")
+                        || line.starts_with("activewindowv2>>")
+                        || line.starts_with("workspace>>")
+                        || line.starts_with("workspacev2>>")
+                        || line.starts_with("focusedmon>>")
+                        || line.starts_with("focusedmonv2>>")
+                    {
+                        let _ = tx.try_send(());
+                    }
+                    !stopping()
+                });
+                if stopping() {
+                    break;
+                }
+                if ok {
+                    backoff_ms = 250;
+                } else {
+                    backoff_ms = (backoff_ms * 2).min(5000);
+                }
+                nap(backoff_ms);
+            }
+        });
+
+    let handle_focus_wakeup = |gov: &mut governor::Governor, auto_paused: &mut Vec<AutoPause>, last_frozen: &mut BTreeMap<String, std::time::Instant>| {
+        if let FocusState::Window(pid) = focus_state() {
+            gov.on_focus(pid);
+            if !auto_paused.is_empty() {
+                let cg = proc_cgroup(pid).map(|(c, _)| c);
+                let cname = comm(pid);
+                if let Some(idx) = auto_paused.iter().position(|ap| {
+                    ap.name == cname
+                        || ap.owned.pids.iter().any(|(p, _)| *p == pid)
+                        || cg.as_ref().is_some_and(|c| ap.owned.scopes.iter().any(|s| s == c))
+                }) {
+                    last_frozen.remove(&auto_paused[idx].name);
+                    if auto_paused[idx].resume() {
+                        let paused = auto_paused.remove(idx);
+                        eprintln!("watch: user focused {} — resumed immediately", paused.name);
+                    }
+                }
+            }
+        }
+    };
+
     loop {
         if stopping() {
             release_everything();
             std::process::exit(0);
         }
         let (total, avail, psi_some, psi_full, _, _) = mem_info();
+        let (psi_some_us, psi_full_us) = mem_psi_totals();
+        gov.sample_fast(total, avail, psi_some_us, psi_full_us);
         let (pct, mut crit) = pressure(total, avail, psi_some, psi_full);
         let mem_crit = crit;
         // Governor every 2s: squeeze background work early so the freeze
@@ -4230,13 +4773,36 @@ fn cmd_watch(lifeline: bool) {
         if tick % 4 == 0 {
             sample_history(&mut hist, &mut prev_stat, &mut prev_apps);
         }
-        nap(500);
+        // Sleep up to 500 ms, waking immediately on Hyprland focus events so
+        // napped or auto-paused apps wake in < 1 ms instead of waiting 2 s.
+        let wake_at = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            if stopping() {
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= wake_at {
+                break;
+            }
+            let step = (wake_at - now).min(std::time::Duration::from_millis(100));
+            match focus_rx.recv_timeout(step) {
+                Ok(()) => {
+                    // Drain bursts of simultaneous workspace+activewindow events.
+                    while focus_rx.try_recv().is_ok() {}
+                    handle_focus_wakeup(&mut gov, &mut auto_paused, &mut last_frozen);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    nap(step.as_millis() as u64);
+                }
+            }
+        }
     }
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: task-manager <state [--brief]|freeze T|thaw T|focus T|kill T|freeze-pid T|thaw-pid T|kill-pid T|procs T|governor-explain|governor-release|reclaim|pref K V|popup [0|1]|binds|veil-lock|veil-sync [--force-z]|shell-reset [force|list]|history|watch [--lifeline]|follow>  (T = PID or PID:START)"
+        "usage: task-manager <state [--brief]|freeze T|thaw T|focus T|kill T|freeze-pid T|thaw-pid T|kill-pid T|procs T|governor-explain|governor-release|reclaim|pref K V|rule COMM MODE|popup [0|1]|binds|veil-lock|veil-sync [--force-z]|shell-reset [force|list]|history|watch [--lifeline]|follow>  (T = PID or PID:START)"
     );
     std::process::exit(1)
 }
@@ -4387,6 +4953,7 @@ fn main() {
         "history" => cmd_history(),
         "gpus" if args.len() == 2 => gpu::cmd_gpus(),
         "pref" if args.len() == 4 => cmd_pref(&args[2], &args[3]),
+        "rule" if args.len() == 4 => cmd_rule(&args[2], &args[3]),
         "shell-reset" => match args.get(2).map(String::as_str) {
             Some("list") => shell::cmd_shell_reset_list(),
             Some("force") => shell::cmd_shell_reset(true),
@@ -4615,6 +5182,50 @@ mod tests {
         assert!(pref_value("ram", "100").is_none());
         assert!(pref_value("cpu", "0").is_some());
         assert!(super::PREF_KEYS.contains(&("autoOpenOnPressure", "bool")));
+    }
+
+    #[test]
+    fn performance_lab_prefs_are_validated_bools() {
+        for key in ["govIoQos", "govTimerslack", "govFrameGuard", "govFocusBoost"] {
+            let (_, kind) = super::PREF_KEYS
+                .iter()
+                .find(|(k, _)| *k == key)
+                .unwrap_or_else(|| panic!("{key} not registered"));
+            assert_eq!(*kind, "bool", "{key}");
+            assert_eq!(pref_value(kind, "1").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(pref_value(kind, "true").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(pref_value(kind, "0").and_then(|v| v.as_bool()), Some(false));
+            assert_eq!(pref_value(kind, "false").and_then(|v| v.as_bool()), Some(false));
+            assert!(pref_value(kind, "on").is_none());
+            assert!(pref_value(kind, "2").is_none());
+            assert!(pref_value(kind, "").is_none());
+        }
+        // Defaults: I/O QoS and timer coalescing on, frame guard and focus boost off.
+        let d = crate::governor::LabPrefs::DEFAULT;
+        assert!(d.io_qos && d.timerslack && !d.frame_guard && !d.focus_boost);
+    }
+
+    /// `state` -> `governor` contract shared with the Python engine and the
+    /// QML (v0.7 Performance Lab fields, next to every v0.6 one).
+    #[test]
+    fn state_governor_contract_v07() {
+        let v = crate::json::from_str(&crate::governor::status_json()).unwrap();
+        for k in ["io_qos_count", "io_psi_some10", "frame_guard_active", "focus_boost_active", "io_delegated", "btrfs_root", "sched_ext"] {
+            assert!(v.get(k).is_some(), "v0.6 field {k} missing");
+        }
+        assert!(v["root_io_sched"].as_str().is_some(), "root_io_sched: string");
+        assert!(v["io_max_count"].as_u64().is_some(), "io_max_count: integer");
+        assert!(v["sched_ext_ops"].is_null() || v["sched_ext_ops"].as_str().is_some(), "sched_ext_ops: string|null");
+        assert!(
+            v["frame_guard_reason"].is_null() || v["frame_guard_reason"].as_str().is_some(),
+            "frame_guard_reason: string|null"
+        );
+    }
+
+    #[test]
+    fn run_capture_refuses_relative_programs() {
+        assert!(crate::run_capture("powerprofilesctl", &["get"], 100, 64).is_none());
+        assert!(crate::run_capture("/nonexistent/powerprofilesctl", &["get"], 100, 64).is_none());
     }
 
     #[test]
@@ -5361,6 +5972,60 @@ mod tests {
     }
 
     #[test]
+    fn smaps_rollup_pss_and_gpu_dedup() {
+        // Real Apple Silicon (aurora) Chrome GPU process shape: smaps_rollup
+        // skips VM_PFNMAP /dev/dri/* GEM mappings, while /proc/PID/status
+        // counts them in RssShmem and VmRSS.
+        let rollup = "\
+00010000-fffff6734000 ---p 00000000 00:00 0                              [rollup]
+Rss:              104400 kB
+Pss:               59894 kB
+Pss_Dirty:         41912 kB
+Pss_Anon:          42672 kB
+Pss_File:          16846 kB
+Pss_Shmem:           376 kB
+";
+        assert_eq!(super::parse_smaps_rollup_pss_kb(rollup), Some(59894));
+        assert_eq!(super::parse_smaps_rollup_pss_kb(""), None);
+        assert_eq!(super::parse_smaps_rollup_pss_kb("Pss_Dirty:\t41912 kB\n"), None);
+
+        let status = "Name:\tchrome\nVmRSS:\t487968 kB\nRssAnon:\t42736 kB\nRssFile:\t61152 kB\nRssShmem:\t384080 kB\nVmSwap:\t71504 kB\n";
+        assert_eq!(super::parse_status_kb(status), (487968, 71504, 384080));
+        assert_eq!(super::parse_status_kb("VmRSS:\t1200 kB\nVmSwap:\t0 kB\n"), (1200, 0, 0));
+
+        // When smaps_rollup is readable, family_mem_kb_from sums PSS directly:
+        // shared binaries are deduplicated and DRM VM_PFNMAP buffers are not in
+        // PSS, so adding drm_kb afterwards does not double-count GPU memory.
+        let drm_kb = 446 * 1024;
+        let procs = vec![
+            (Some(132 * 1024), 191 * 1024, 1024),
+            (Some(497 * 1024), 559 * 1024, 8 * 1024),
+            (Some(58 * 1024), 476 * 1024, 375 * 1024),
+        ];
+        assert_eq!(super::family_mem_kb_from(&procs, drm_kb), (132 + 497 + 58) * 1024);
+
+        // Fallback when smaps_rollup is unreadable: subtract RssShmem overlap
+        // capped at drm_kb so unified GPU buffers are still not double-counted.
+        let fallback = vec![(None, 476 * 1024, 375 * 1024)];
+        assert_eq!(super::family_mem_kb_from(&fallback, drm_kb), (476 - 375) * 1024);
+        // Non-GPU shmem beyond drm_kb is preserved.
+        let extra_shmem = vec![(None, 500 * 1024, 300 * 1024)];
+        assert_eq!(super::family_mem_kb_from(&extra_shmem, 100 * 1024), 400 * 1024);
+
+        // Shared DRM clients across pids are attributed to a single owner pid
+        // so per-pid sums match the family total.
+        let entries = vec![
+            (100, "aurora:266".to_string(), 400 * 1024),
+            (101, "aurora:266".to_string(), 420 * 1024),
+            (102, "aurora:267".to_string(), 50 * 1024),
+        ];
+        let per_pid = super::drm_clients_to_per_pid(&entries);
+        assert_eq!(per_pid.get(&100), Some(&(420 * 1024)));
+        assert_eq!(per_pid.get(&101), None);
+        assert_eq!(per_pid.get(&102), Some(&(50 * 1024)));
+    }
+
+    #[test]
     fn drm_fdinfo_parses_unified_gpu_memory_and_units() {
         let asahi = "pos:\t0\ndrm-driver:\tasahi\ndrm-client-id:\t42\ndrm-resident-memory:\t294912 KiB\ndrm-shared-memory:\t8192 KiB\n";
         assert_eq!(super::parse_drm_fdinfo(asahi), Some(("asahi:42".to_string(), 294912)));
@@ -5392,5 +6057,25 @@ mod tests {
         assert_eq!(super::zram_free_mb_from(swaps), (7864316 - 1048576) / 1024);
         let disk_only = "Filename\tType\tSize\tUsed\tPriority\n/swap/swapfile\tfile\t16777212\t0\t10\n";
         assert_eq!(super::zram_free_mb_from(disk_only), 0);
+    }
+
+    #[test]
+    fn v05_zram_mm_stat_disk_swap_and_mem_rules() {
+        let mm = "7864320000 3500000000 3774873600 0 3774873600 123 456 789\n";
+        assert_eq!(super::parse_zram_mm_stat(mm), Some((7864320000, 3500000000, 3774873600)));
+        assert_eq!(super::parse_zram_mm_stat("bad"), None);
+
+        let swaps = "Filename\tType\tSize\tUsed\tPriority\n\
+                     /dev/zram0\tpartition\t7864316\t7840000\t100\n\
+                     /swap/swapfile\tfile\t16777212\t4404019\t10\n";
+        assert_eq!(super::disk_swap_used_mb_from(swaps), 4404019 / 1024);
+
+        // memRules validation rejects generic shells and invalid modes.
+        let raw = json!({"chrome": "eager", "obsidian": "pin", "bash": "pin", "firefox": "bogus"});
+        let clean = super::validate_mem_rules(&raw);
+        assert_eq!(clean.get("chrome").map(String::as_str), Some("eager"));
+        assert_eq!(clean.get("obsidian").map(String::as_str), Some("pin"));
+        assert!(!clean.contains_key("bash"));
+        assert!(!clean.contains_key("firefox"));
     }
 }

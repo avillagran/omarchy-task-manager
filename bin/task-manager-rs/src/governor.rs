@@ -34,13 +34,14 @@
 
 use crate::json::{Map, Value};
 use crate::{
-    cg_reclaim, cg_write, clients, comm, file_cache_mb, focus_state, marker_units, mem_info,
-    monitors, pref_num, pref_str, read_trim, runtime, swap_free_mb, user_root, vm_swappiness,
+    cg_reclaim, cg_reclaim_file_only, cg_write, clients, comm, comp_stats, disk_swap_used_mb,
+    file_cache_mb, focus_state, marker_units, mem_info, mem_rules, monitors, pref_num, pref_str,
+    proc_cgroup, read_trim, runtime, swap_free_mb, user_root, vm_swappiness, zram_mm_bytes,
     FocusState, CGROOT, EXCLUDE_COMMS, SWAPPINESS_ANON_ONLY,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MIB: u64 = 1024 * 1024;
 /// A limited leaf stalling this much on its own memory (memory.pressure
@@ -127,6 +128,142 @@ const BUILD_COMMS: &[&str] = &[
     "rustc", "cargo", "cc1", "cc1plus", "clang", "clang++", "ld", "lld", "mold", "cmake",
     "ninja", "javac", "gradle", "tsc", "esbuild", "webpack", "vite", "claude", "codex", "gemini",
 ];
+
+/// Browsers and Electron/Chromium apps: highest cold-anon yield (idle tabs,
+/// V8 heaps, cached DOMs) and prime beneficiaries of cold-tab reclaim and
+/// rootless UserNS timer coalescing.
+pub const BROWSER_ELECTRON_COMMS: &[&str] = &[
+    "chrome",
+    "chromium",
+    "brave",
+    "vivaldi-bin",
+    "vivaldi",
+    "msedge",
+    "firefox",
+    "firefox-bin",
+    "zen-bin",
+    "zen",
+    "librewolf",
+    "opera",
+    "thorium",
+    "helium",
+    "Web Content",
+    "Isolated Web Co",
+    "WebExtensions",
+    "electron",
+    "discord",
+    "Discord",
+    "vesktop",
+    "slack",
+    "signal-desktop",
+    "code",
+    "cursor",
+    "windsurf",
+    "obsidian",
+    "spotify",
+    "t3code",
+    "element-desktop",
+    "notion",
+    "teams",
+    "claude-desktop",
+];
+
+/// Rootless UserNS timer coalescing targets (nanoseconds).
+pub const TIMERSLACK_ELEVATED_NS: u64 = 50_000_000; // 50 ms
+pub const TIMERSLACK_NAPPED_NS: u64 = 100_000_000; // 100 ms
+const RECLAIM_ALLOWANCE_MIN: u64 = 8 * MIB;
+const RECLAIM_ALLOWANCE_STEP: u64 = 16 * MIB;
+const INCOMPRESSIBLE_COOLDOWN: Duration = Duration::from_secs(300);
+const REFAULT_BACKOFF_COOLDOWN: Duration = Duration::from_secs(20);
+const EVENT_RING_MAX: usize = 12;
+
+/// Lockless per-scope counters parsed from `<cgroup>/memory.stat`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScopeStat {
+    pub anon: u64,
+    pub inactive_anon: u64,
+    pub active_anon: u64,
+    pub file: u64,
+    pub inactive_file: u64,
+    pub refault_anon: u64,
+    pub restore_anon: u64,
+    pub pgscan_proactive: u64,
+    pub pgsteal_proactive: u64,
+}
+
+pub fn parse_memory_stat(text: &str) -> ScopeStat {
+    let mut s = ScopeStat::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(' ') else {
+            continue;
+        };
+        let Ok(n) = v.trim().parse::<u64>() else {
+            continue;
+        };
+        match k {
+            "anon" => s.anon = n,
+            "inactive_anon" => s.inactive_anon = n,
+            "active_anon" => s.active_anon = n,
+            "file" => s.file = n,
+            "inactive_file" => s.inactive_file = n,
+            "workingset_refault_anon" => s.refault_anon = n,
+            "workingset_restore_anon" => s.restore_anon = n,
+            "pgscan_proactive" => s.pgscan_proactive = n,
+            "pgsteal_proactive" => s.pgsteal_proactive = n,
+            _ => {}
+        }
+    }
+    s
+}
+
+fn read_scope_stat(rel: &str) -> ScopeStat {
+    read_trim(&format!("{CGROOT}{rel}/memory.stat"))
+        .map(|s| parse_memory_stat(&s))
+        .unwrap_or_default()
+}
+
+pub fn is_browser_or_electron(comms: &[String], unit: &str) -> bool {
+    let ul = unit.to_ascii_lowercase();
+    if ul.contains("browser-prewarm")
+        || ul.contains("chrome")
+        || ul.contains("chromium")
+        || ul.contains("firefox")
+        || ul.contains("electron")
+        || ul.contains("discord")
+        || ul.contains("slack")
+        || ul.contains("obsidian")
+        || ul.contains("t3code")
+        || ul.contains("signal")
+        || ul.contains("spotify")
+    {
+        return true;
+    }
+    comms.iter().any(|c| {
+        BROWSER_ELECTRON_COMMS.iter().any(|b| c.eq_ignore_ascii_case(b))
+            || c.starts_with("Chrome_")
+            || c.starts_with("Web Content")
+            || c.starts_with("Isolated Web")
+    })
+}
+
+/// Resolve a leaf's user memory rule (`"pin"` beats `"eager"` if a scope holds both).
+pub fn leaf_rule<'a>(comms: &[String], rules: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    if rules.is_empty() {
+        return None;
+    }
+    let mut found: Option<&'a str> = None;
+    for c in comms {
+        if let Some(r) = rules.get(c) {
+            if r == "pin" {
+                return Some("pin");
+            }
+            if r == "eager" {
+                found = Some("eager");
+            }
+        }
+    }
+    found
+}
 
 // ---------- RAM-adaptive profile ----------
 
@@ -466,6 +603,7 @@ pub struct ReclaimPolicy {
 }
 
 /// `app_focused`: the leaf or its app (same comm) holds the focus.
+#[cfg(test)]
 pub fn policy(class: Class, level: Level, app_focused: bool, p: &MemProfile) -> Policy {
     let none = Policy { squeeze: false, reclaim: None };
     if level == Level::Calm {
@@ -500,6 +638,112 @@ pub fn policy(class: Class, level: Level, app_focused: bool, p: &MemProfile) -> 
         Class::Interactive => {
             let idle = if crit { p.idle_critical_s } else { p.idle_elevated_s };
             Policy { squeeze: false, reclaim: r(swp, idle, false, true, 2) }
+        }
+    }
+}
+
+/// Extended desktop + memory facts for v0.5 `policy_v2`.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyCtx<'a> {
+    pub class: Class,
+    pub level: Level,
+    pub app_focused: bool,
+    pub app_visible: bool,
+    pub browser_electron: bool,
+    pub rule: Option<&'a str>,
+    pub inactive_anon: u64,
+}
+
+/// v0.5 Browser/Electron-first policy:
+/// * `"pin"` (HOT) rule: never squeezed or reclaimed at any level.
+/// * Visible unfocused apps (e.g. second monitor or tiled side-by-side) are
+///   protected from Elevated reclaim unless explicitly marked `"eager"`.
+/// * Focused Browser/Electron scopes with large cold `inactive_anon`
+///   (>= 256 MiB on <= 8 GB, >= 384 MiB on > 8 GB) gently compress cold tabs
+///   using `swappiness=max` (further gated by zero refaults & `γ = 0.35`).
+/// * Hidden Browser/Electron scopes reclaim twice as fast as generic apps.
+/// * `"eager"` rule halves idle delay (<= 15 s Elevated, 0 s Critical) and
+///   permits gentle reclaim even while visible on another monitor.
+pub fn policy_v2(ctx: &PolicyCtx<'_>, p: &MemProfile) -> Policy {
+    let none = Policy { squeeze: false, reclaim: None };
+    if ctx.rule == Some("pin") || ctx.class == Class::Protected || ctx.level == Level::Calm {
+        return none;
+    }
+    let crit = ctx.level == Level::Critical;
+    let eager = ctx.rule == Some("eager");
+    let swp = if crit { SWAPPINESS_CRITICAL } else { SWAPPINESS_ELEVATED };
+    let focused_cold_min = if p.total_mb <= 8192 { 256 * MIB } else { 384 * MIB };
+    let r = |swappiness, min_idle_s, gentle, per_idle_cap, prio| {
+        Some(ReclaimPolicy { swappiness, min_idle_s, gentle, per_idle_cap, prio })
+    };
+    match ctx.class {
+        Class::Protected => none,
+        Class::Foreground => {
+            if ctx.browser_electron && ctx.inactive_anon >= focused_cold_min {
+                Policy { squeeze: false, reclaim: r(SWAPPINESS_ELEVATED, 0, true, true, 1) }
+            } else {
+                none
+            }
+        }
+        Class::Batch => Policy { squeeze: true, reclaim: r(SWAPPINESS_ELEVATED, 0, false, false, 0) },
+        Class::Service => {
+            let reclaim = match (ctx.app_focused, crit, eager) {
+                (true, true, _) => r(swp, 0, true, true, 1),
+                (true, false, _) => None,
+                (false, true, _) => r(SWAPPINESS_ELEVATED, 0, true, true, 1),
+                (false, false, true) => r(SWAPPINESS_ELEVATED, (p.idle_elevated_s / 4).min(15), true, true, 1),
+                (false, false, false) => r(SWAPPINESS_ELEVATED, p.idle_elevated_s / 2, true, true, 1),
+            };
+            Policy { squeeze: crit && !ctx.app_focused, reclaim }
+        }
+        Class::Helper => {
+            let reclaim = if ctx.app_focused {
+                if crit || (ctx.browser_electron && ctx.inactive_anon >= focused_cold_min) {
+                    r(SWAPPINESS_ELEVATED, 0, true, true, 1)
+                } else {
+                    None
+                }
+            } else if ctx.app_visible && !crit && !eager {
+                None
+            } else if crit {
+                r(swp, 0, ctx.app_visible && !eager, true, 0)
+            } else {
+                let idle = if eager {
+                    (p.idle_elevated_s / 4).min(15)
+                } else if ctx.browser_electron {
+                    (p.idle_elevated_s / 3).min(20)
+                } else {
+                    p.idle_elevated_s / 2
+                };
+                r(swp, idle, ctx.app_visible, true, 0)
+            };
+            Policy { squeeze: false, reclaim }
+        }
+        Class::Interactive => {
+            if ctx.app_focused {
+                return none;
+            }
+            // Bug W3 fix: a visible unfocused window (second monitor / tiled
+            // side-by-side) is spared at Elevated unless marked eager.
+            if ctx.app_visible && !crit && !eager {
+                return none;
+            }
+            let mut idle = if crit {
+                if ctx.browser_electron {
+                    (p.idle_critical_s / 2).min(10)
+                } else {
+                    p.idle_critical_s
+                }
+            } else if ctx.browser_electron {
+                (p.idle_elevated_s / 2).min(30)
+            } else {
+                p.idle_elevated_s
+            };
+            if eager {
+                idle = if crit { 0 } else { (idle / 2).min(15) };
+            }
+            let gentle = ctx.app_visible && !eager;
+            Policy { squeeze: false, reclaim: r(swp, idle, gentle, true, 2) }
         }
     }
 }
@@ -572,6 +816,353 @@ pub fn next_high(
         Some(h) if target >= h => HighAction::Keep,
         None if target >= cur => HighAction::Keep,
         _ => HighAction::Set(target),
+    }
+}
+
+/// Windup-free `memory.high` variant: adds a cold-page floor
+/// `cur - (inactive_anon / 2 + inactive_file)` so `memory.high` never winds up
+/// below a scope's active working set when `memory.stat` is available.
+pub fn next_high_v2(
+    cur: u64,
+    high: Option<u64>,
+    level: Level,
+    squeeze: bool,
+    self_psi: f64,
+    peak: u64,
+    stat: &ScopeStat,
+    p: &MemProfile,
+) -> HighAction {
+    let act = next_high(cur, high, level, squeeze, self_psi, peak, p);
+    if !squeeze || self_psi >= SELF_PSI_HOLD {
+        return act;
+    }
+    let HighAction::Set(target) = act else {
+        return act;
+    };
+    if stat.anon == 0 && stat.file == 0 {
+        return HighAction::Set(target);
+    }
+    let cold = (stat.inactive_anon / 2).saturating_add(stat.inactive_file);
+    let ws_floor = cur.saturating_sub(cold);
+    let clamped = target.max(ws_floor);
+    match high {
+        Some(h) if clamped >= h => HighAction::Keep,
+        None if clamped >= cur => HighAction::Keep,
+        _ => HighAction::Set(clamped),
+    }
+}
+
+/// Per-scope closed-loop AIMD reclaim controller + working-set & compressibility guard.
+#[derive(Clone, Debug)]
+pub struct ScopeLoopState {
+    pub prev_refault_anon: u64,
+    pub prev_restore_anon: u64,
+    pub prev_pgscan: u64,
+    pub prev_pgsteal: u64,
+    pub last_sample: Option<Instant>,
+    pub refault_ewma_fast: f64,
+    pub refault_ewma_slow: f64,
+    pub allowance_bytes: u64,
+    pub backoff_until: Option<Instant>,
+    pub incomp_until: Option<Instant>,
+    pub working_set_bytes: u64,
+}
+
+impl Default for ScopeLoopState {
+    fn default() -> Self {
+        Self {
+            prev_refault_anon: 0,
+            prev_restore_anon: 0,
+            prev_pgscan: 0,
+            prev_pgsteal: 0,
+            last_sample: None,
+            refault_ewma_fast: 0.0,
+            refault_ewma_slow: 0.0,
+            allowance_bytes: RECLAIM_CHUNK_ELEVATED,
+            backoff_until: None,
+            incomp_until: None,
+            working_set_bytes: 0,
+        }
+    }
+}
+
+impl ScopeLoopState {
+    /// Update two-speed EWMA refault telemetry from `memory.stat`.
+    pub fn observe(&mut self, stat: &ScopeStat, now: Instant) {
+        if let Some(prev_at) = self.last_sample {
+            let dt = now.duration_since(prev_at).as_secs_f64().max(0.25);
+            let d_refault = stat.refault_anon.saturating_sub(self.prev_refault_anon);
+            let d_restore = stat.restore_anon.saturating_sub(self.prev_restore_anon);
+            let rate = (d_refault.saturating_add(d_restore)) as f64 / dt;
+            self.refault_ewma_fast = self.refault_ewma_fast * 0.6 + rate * 0.4;
+            self.refault_ewma_slow = self.refault_ewma_slow * 0.94 + rate * 0.06;
+            if self.refault_ewma_fast >= 4.0 || d_refault > 64 || d_restore > 64 {
+                self.allowance_bytes = (self.allowance_bytes / 2).max(RECLAIM_ALLOWANCE_MIN);
+                self.backoff_until = Some(now + REFAULT_BACKOFF_COOLDOWN);
+            }
+        }
+        self.prev_refault_anon = stat.refault_anon;
+        self.prev_restore_anon = stat.restore_anon;
+        self.prev_pgscan = stat.pgscan_proactive;
+        self.prev_pgsteal = stat.pgsteal_proactive;
+        self.last_sample = Some(now);
+    }
+
+    pub fn in_backoff(&self, now: Instant) -> bool {
+        self.backoff_until.is_some_and(|t| now < t)
+    }
+
+    pub fn in_incomp_cooldown(&self, now: Instant) -> bool {
+        self.incomp_until.is_some_and(|t| now < t)
+    }
+
+    /// Record outcome of one proactive reclaim write and adjust AIMD allowance
+    /// + zram compressibility cooldown.
+    pub fn on_reclaim_result(
+        &mut self,
+        before_stat: &ScopeStat,
+        after_stat: &ScopeStat,
+        zram_before: Option<(u64, u64)>,
+        zram_after: Option<(u64, u64)>,
+        swapped: u64,
+        now: Instant,
+    ) {
+        let d_scan = after_stat.pgscan_proactive.saturating_sub(before_stat.pgscan_proactive);
+        let d_steal = after_stat.pgsteal_proactive.saturating_sub(before_stat.pgsteal_proactive);
+        let d_refault = after_stat.refault_anon.saturating_sub(before_stat.refault_anon);
+        let eff = if d_scan >= 64 { d_steal as f64 / d_scan as f64 } else { 1.0 };
+
+        if d_refault > 32 || eff < 0.20 || swapped == 0 {
+            self.allowance_bytes = (self.allowance_bytes / 2).max(RECLAIM_ALLOWANCE_MIN);
+            if d_refault > 32 {
+                self.backoff_until = Some(now + REFAULT_BACKOFF_COOLDOWN);
+            }
+        } else if eff >= 0.25 && self.refault_ewma_fast < 1.0 {
+            self.allowance_bytes = (self.allowance_bytes + RECLAIM_ALLOWANCE_STEP).min(RECLAIM_CHUNK_CRITICAL);
+        }
+
+        if let (Some((o0, u0)), Some((o1, u1))) = (zram_before, zram_after) {
+            let d_orig = o1.saturating_sub(o0);
+            let d_used = u1.saturating_sub(u0);
+            if d_orig >= 8 * MIB && d_used > 0 && (d_orig as f64 / d_used as f64) < 1.15 {
+                self.incomp_until = Some(now + INCOMPRESSIBLE_COOLDOWN);
+                self.allowance_bytes = RECLAIM_ALLOWANCE_MIN;
+            }
+        }
+    }
+
+    /// Bounded safe reclaim chunk for this scope, respecting cold `inactive_anon`,
+    /// working-set floor, and AIMD allowance.
+    pub fn bound_chunk(
+        &self,
+        base_chunk: u64,
+        stat: &ScopeStat,
+        lvl: Level,
+        focused_browser: bool,
+        budget_left: u64,
+    ) -> u64 {
+        if base_chunk == 0 || budget_left == 0 {
+            return 0;
+        }
+        if focused_browser && (self.refault_ewma_fast >= 0.5 || self.refault_ewma_slow >= 1.0) {
+            return 0;
+        }
+        // When memory.stat is unavailable (unit tests / older kernels), trust base_chunk.
+        if stat.anon == 0 && stat.inactive_anon == 0 {
+            return base_chunk.min(self.allowance_bytes).min(budget_left);
+        }
+        let gamma = if focused_browser {
+            0.35
+        } else if lvl == Level::Critical {
+            0.80
+        } else {
+            0.50
+        };
+        let cold_cap = (stat.inactive_anon as f64 * gamma) as u64;
+        if cold_cap < 4 * MIB {
+            return 0;
+        }
+        let ws_cap = if lvl == Level::Critical || self.working_set_bytes == 0 {
+            u64::MAX
+        } else {
+            stat.anon.saturating_sub(self.working_set_bytes)
+        };
+        base_chunk
+            .min(self.allowance_bytes)
+            .min(cold_cap)
+            .min(ws_cap)
+            .min(budget_left)
+    }
+}
+
+/// Holt double-exponential smoothing tracker for rapid allocation spikes +
+/// 5-minute PSI stall ring (`stall_ms_5m`) computed from lag-free `total=` counters.
+#[derive(Clone, Debug, Default)]
+pub struct HoltTracker {
+    pub level_mb: f64,
+    pub trend_mb_s: f64,
+    pub samples: u32,
+    pub last_sample: Option<Instant>,
+    pub prev_psi_us: Option<(u64, u64)>,
+    pub inst_psi_some_pct: f64,
+    pub ring: VecDeque<(Instant, u64, u64)>,
+    pub total_mb: u64,
+}
+
+impl HoltTracker {
+    pub fn sample(
+        &mut self,
+        now: Instant,
+        total_mb: u64,
+        avail_mb: u64,
+        psi_some_us: u64,
+        psi_full_us: u64,
+    ) {
+        self.total_mb = total_mb;
+        let x = avail_mb as f64;
+        if let Some(prev_at) = self.last_sample {
+            let dt = now.duration_since(prev_at).as_secs_f64();
+            if dt >= 0.1 {
+                let prev_l = self.level_mb;
+                if self.samples <= 1 {
+                    self.level_mb = x;
+                    self.trend_mb_s = (x - prev_l) / dt;
+                } else {
+                    let alpha = 0.5;
+                    let beta = 0.35;
+                    let new_l = alpha * x + (1.0 - alpha) * (prev_l + self.trend_mb_s * dt);
+                    let slope = (new_l - prev_l) / dt;
+                    self.trend_mb_s = beta * slope + (1.0 - beta) * self.trend_mb_s;
+                    self.level_mb = new_l;
+                }
+                self.samples = self.samples.saturating_add(1);
+
+                if let Some((ps0, pf0)) = self.prev_psi_us {
+                    let ds = psi_some_us.saturating_sub(ps0);
+                    let df = psi_full_us.saturating_sub(pf0);
+                    self.inst_psi_some_pct = (ds as f64 / (dt * 1_000_000.0) * 100.0).clamp(0.0, 100.0);
+                    self.ring.push_back((now, ds, df));
+                }
+            }
+        } else {
+            self.level_mb = x;
+            self.trend_mb_s = 0.0;
+            self.samples = 1;
+        }
+        self.last_sample = Some(now);
+        self.prev_psi_us = Some((psi_some_us, psi_full_us));
+        let cutoff = Duration::from_secs(300);
+        while let Some(&(t, _, _)) = self.ring.front() {
+            if now.duration_since(t) > cutoff {
+                self.ring.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Estimated seconds until `avail_mb` hits `critical_enter`, or `None` when not draining.
+    pub fn tte_critical_s(&self, p: &MemProfile) -> Option<f64> {
+        if self.total_mb == 0 || self.trend_mb_s >= -32.0 {
+            return None;
+        }
+        let crit_mb = self.total_mb as f64 * (p.critical_enter / 100.0);
+        if self.level_mb <= crit_mb {
+            return Some(0.0);
+        }
+        Some((self.level_mb - crit_mb) / (-self.trend_mb_s))
+    }
+
+    /// Early predictive escalation when memory is draining > 256 MiB/s and
+    /// would hit critical within 4 seconds.
+    pub fn predictive_level(&self, p: &MemProfile) -> Option<Level> {
+        if self.trend_mb_s > -256.0 {
+            return None;
+        }
+        let tte = self.tte_critical_s(p)?;
+        if tte < 2.0 {
+            Some(Level::Critical)
+        } else if tte < 4.0 {
+            Some(Level::Elevated)
+        } else {
+            None
+        }
+    }
+
+    /// `(some_ms, full_ms)` total memory stall over the last 5 minutes.
+    pub fn stall_ms_5m(&self) -> (u64, u64) {
+        let mut some_us = 0u64;
+        let mut full_us = 0u64;
+        for &(_, ds, df) in &self.ring {
+            some_us = some_us.saturating_add(ds);
+            full_us = full_us.saturating_add(df);
+        }
+        (some_us / 1000, full_us / 1000)
+    }
+}
+
+/// Structured live Explain event persisted in `governor.json` (max 12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GovEvent {
+    pub ts: u64,
+    pub kind: String,
+    pub app: String,
+    pub mb: u64,
+    pub reason: String,
+}
+
+impl GovEvent {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ts": self.ts,
+            "kind": crate::cap_str(&self.kind),
+            "app": crate::cap_str(&self.app),
+            "mb": self.mb,
+            "reason": crate::cap_str(&self.reason),
+        })
+    }
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `push_event` unless the same kind/app was reported in the last minute
+/// (a cap held across many ticks is one story, not one per tick).
+fn push_event_dedup(ring: &mut VecDeque<GovEvent>, kind: &str, app: &str, mb: u64, reason: &str) {
+    let ts = unix_secs();
+    if ring.iter().any(|e| e.kind == kind && e.app == app && ts.saturating_sub(e.ts) <= 60) {
+        return;
+    }
+    push_event(ring, kind, app, mb, reason);
+}
+
+fn push_event(ring: &mut VecDeque<GovEvent>, kind: &str, app: &str, mb: u64, reason: &str) {
+    let ts = unix_secs();
+    if kind == "compress" || kind == "filecache" {
+        if let Some(last) = ring.back_mut() {
+            if last.kind == kind && last.app == app && ts.saturating_sub(last.ts) <= 60 {
+                last.mb = last.mb.saturating_add(mb);
+                last.ts = ts;
+                if !reason.is_empty() {
+                    last.reason = reason.to_string();
+                }
+                return;
+            }
+        }
+    }
+    ring.push_back(GovEvent {
+        ts,
+        kind: kind.to_string(),
+        app: app.to_string(),
+        mb,
+        reason: reason.to_string(),
+    });
+    while ring.len() > EVENT_RING_MAX {
+        ring.pop_front();
     }
 }
 
@@ -1186,7 +1777,13 @@ fn has_controller(rel: &str, file: &str, name: &str) -> bool {
     read_trim(&format!("{CGROOT}{rel}/{file}")).is_some_and(|s| s.split_whitespace().any(|c| c == name))
 }
 
-/// True when no child of `rel` carries a CPU setting (weight, quota, clamp)
+/// True when a `sched_ext` BPF scheduler (e.g. `scx_lavd`, `scx_bpfland`) is active:
+/// yield CPU QoS writes so we never fight the external scheduler.
+pub fn sched_ext_active() -> bool {
+    read_trim("/sys/kernel/sched_ext/state").as_deref() == Some("enabled")
+}
+
+/// True when no child of `rel` carries a CPU setting (weight, quota, clamp, idle)
 /// other than the defaults: switching the controller off would drop it.
 fn children_cpu_default(rel: &str) -> bool {
     let Ok(rd) = fs::read_dir(format!("{CGROOT}{rel}")) else {
@@ -1198,6 +1795,7 @@ fn children_cpu_default(rel: &str) -> bool {
         }
         let child = format!("{rel}/{}", e.file_name().to_string_lossy());
         if read_cpu_weight(&child).is_some_and(|w| w != 100)
+            || read_cpu_idle(&child).is_some_and(|i| i != 0)
             || read_uclamp_max(&child).is_some_and(|u| u != "max")
             || read_trim(&format!("{CGROOT}{child}/cpu.max")).is_some_and(|m| !m.starts_with("max"))
         {
@@ -1232,6 +1830,103 @@ fn read_cpu_weight(rel: &str) -> Option<u64> {
 
 fn write_cpu_weight(rel: &str, value: &str) -> bool {
     cg_write(rel, "cpu.weight", value)
+}
+
+fn read_cpu_idle(rel: &str) -> Option<u64> {
+    read_trim(&format!("{CGROOT}{rel}/cpu.idle")).and_then(|s| s.parse().ok())
+}
+
+fn write_cpu_idle(rel: &str, value: &str) -> bool {
+    cg_write(rel, "cpu.idle", value)
+}
+
+/// Target `timerslack_ns` for a hidden, unfocused, non-exempt scope (None =
+/// leave it alone). `on` is the govTimerslack pref: off, nothing is
+/// coalesced and everything owned is restored by `apply_timerslack`.
+pub fn timerslack_want(on: bool, napped: bool, browser_electron: bool, level: Level, idle_s: u64, p: &MemProfile) -> Option<u64> {
+    if !on {
+        None
+    } else if napped || (browser_electron && level == Level::Critical) {
+        Some(TIMERSLACK_NAPPED_NS)
+    } else if browser_electron && level == Level::Elevated && idle_s >= (p.idle_elevated_s / 3).min(20) {
+        Some(TIMERSLACK_ELEVATED_NS)
+    } else {
+        None
+    }
+}
+
+/// Owned per-thread `timerslack_ns` overrides (rootless on user-namespace
+/// Chromium/Electron renderers): `"pid:tid:start"` -> `(orig_ns, wrote_ns)`.
+type OwnedSlack = BTreeMap<String, (u64, u64)>;
+
+fn read_timerslack_ns(pid: u32, _tid: u32) -> Option<u64> {
+    read_trim(&format!("/proc/{pid}/timerslack_ns")).and_then(|s| s.parse().ok())
+}
+
+fn write_timerslack_ns(pid: u32, _tid: u32, ns: u64) -> bool {
+    crate::safefs::write_kernel_io(&format!("/proc/{pid}/timerslack_ns"), &ns.to_string()).is_ok()
+}
+
+fn load_saved_timerslack_tids(v: &Value) -> OwnedSlack {
+    let mut out = BTreeMap::new();
+    let Some(obj) = v.get("saved_timerslack_tids").and_then(|x| x.as_object()) else {
+        return out;
+    };
+    for (k, entry) in obj.iter().take(1024) {
+        if parse_tid_key(k).is_none() {
+            continue;
+        }
+        let Some(wrote) = entry.get("wrote").and_then(|x| x.as_u64()).filter(|&x| x >= 1_000_000 && x <= 1_000_000_000) else {
+            continue;
+        };
+        let orig = entry.get("orig").and_then(|x| x.as_u64()).filter(|&x| x > 0 && x <= 1_000_000_000).unwrap_or(50_000);
+        out.insert(k.clone(), (orig, wrote));
+    }
+    out
+}
+
+fn saved_slack_json(saved: &OwnedSlack) -> Value {
+    let m: Map = saved
+        .iter()
+        .map(|(k, (o, w))| (k.clone(), json!({"orig": *o, "wrote": *w})))
+        .collect();
+    Value::Object(m)
+}
+
+fn release_timerslack_tids_with<FStart, FGet, FSet>(
+    saved: &OwnedSlack,
+    mut start_of: FStart,
+    mut get_slack: FGet,
+    mut set_slack: FSet,
+) -> (usize, OwnedSlack)
+where
+    FStart: FnMut(u32, u32) -> Option<u64>,
+    FGet: FnMut(u32, u32) -> Option<u64>,
+    FSet: FnMut(u32, u32, u64) -> bool,
+{
+    let mut n = 0;
+    let mut rem = BTreeMap::new();
+    for (k, &(orig, wrote)) in saved {
+        let Some((pid, tid, start)) = parse_tid_key(k) else {
+            continue;
+        };
+        if start_of(pid, tid) != Some(start) {
+            continue;
+        }
+        if get_slack(pid, tid) != Some(wrote) {
+            continue;
+        }
+        if set_slack(pid, tid, orig) {
+            n += 1;
+        } else {
+            rem.insert(k.clone(), (orig, wrote));
+        }
+    }
+    (n, rem)
+}
+
+fn release_timerslack_tids(saved: &OwnedSlack) -> (usize, OwnedSlack) {
+    release_timerslack_tids_with(saved, thread_start_time, read_timerslack_ns, write_timerslack_ns)
 }
 
 fn read_uclamp_max(rel: &str) -> Option<String> {
@@ -1283,7 +1978,7 @@ fn label(rel: &str, pids: &[u64]) -> String {
 }
 
 /// What the compositor says right now: window pids, their non-generic
-/// comms, the focused pid and its comm.
+/// comms, the focused pid and its comm, and MRU focusHistoryID ranks.
 struct Desktop {
     blind: bool,
     windowed: BTreeSet<u64>,
@@ -1291,6 +1986,9 @@ struct Desktop {
     /// Pids (and their non-generic comms) with a window on screen.
     visible: BTreeSet<u64>,
     visible_comms: BTreeSet<String>,
+    /// Minimum `focusHistoryID` per windowed pid (0 = focused, higher = older).
+    focus_rank: BTreeMap<u64, i64>,
+    focus_rank_comm: BTreeMap<String, i64>,
     focus_state: FocusState,
     focus: Option<u64>,
     focus_comm: Option<String>,
@@ -1300,6 +1998,21 @@ fn desktop() -> Desktop {
     let mons = monitors();
     let wins = clients(&mons);
     let windowed: BTreeSet<u64> = wins.iter().map(|w| w.pid).collect();
+    let mut focus_rank: BTreeMap<u64, i64> = BTreeMap::new();
+    let mut focus_rank_comm: BTreeMap<String, i64> = BTreeMap::new();
+    for w in &wins {
+        focus_rank
+            .entry(w.pid)
+            .and_modify(|r| *r = (*r).min(w.focus_history_id))
+            .or_insert(w.focus_history_id);
+        let c = comm(w.pid);
+        if !GENERIC_COMMS.contains(&c.as_str()) {
+            focus_rank_comm
+                .entry(c)
+                .and_modify(|r| *r = (*r).min(w.focus_history_id))
+                .or_insert(w.focus_history_id);
+        }
+    }
     let active: Vec<(i64, i64)> = mons.iter().map(|m| (m.ws, m.special_ws)).collect();
     let visible: BTreeSet<u64> = wins
         .iter()
@@ -1325,7 +2038,18 @@ fn desktop() -> Desktop {
     let focus_state = focus_state();
     let focus = focus_state.pid();
     let focus_comm = focus.map(comm).filter(|c| !GENERIC_COMMS.contains(&c.as_str()));
-    Desktop { blind, windowed, windowed_comms, visible, visible_comms, focus_state, focus, focus_comm }
+    Desktop {
+        blind,
+        windowed,
+        windowed_comms,
+        visible,
+        visible_comms,
+        focus_rank,
+        focus_rank_comm,
+        focus_state,
+        focus,
+        focus_comm,
+    }
 }
 
 impl Desktop {
@@ -1341,6 +2065,22 @@ impl Desktop {
     /// The leaf, or its app (same comm), has a window on screen.
     fn app_visible(&self, pids: &[u64], comms: &[String]) -> bool {
         pids.iter().any(|p| self.visible.contains(p)) || comms.iter().any(|c| self.visible_comms.contains(c))
+    }
+
+    /// Best MRU focus rank for this leaf (0 = focused, 1 = previous window, higher = older).
+    fn mru_rank(&self, pids: &[u64], comms: &[String]) -> i64 {
+        let mut best = i64::MAX;
+        for p in pids {
+            if let Some(&r) = self.focus_rank.get(p) {
+                best = best.min(r);
+            }
+        }
+        for c in comms {
+            if let Some(&r) = self.focus_rank_comm.get(c) {
+                best = best.min(r);
+            }
+        }
+        best
     }
 }
 
@@ -1456,19 +2196,24 @@ pub fn release_all() -> usize {
     let v = read_state();
     let saved = load_saved_u64(&v, "saved", "max");
     let saved_cpu = load_saved_u64(&v, "saved_cpu", "100");
+    let saved_cpu_idle = load_saved_u64(&v, "saved_cpu_idle", "0");
     let saved_uclamp = load_saved_str(&v, "saved_uclamp", "max");
     let saved_uclamp_min = load_saved_str(&v, "saved_uclamp_min", "0.00");
     let saved_session_tids = load_saved_session_tids(&v);
+    let saved_timerslack_tids = load_saved_timerslack_tids(&v);
     // memory.low written by an earlier version (the focused-app protection,
     // since removed): still restored so an upgrade leaves nothing behind.
     let saved_low = load_saved_u64(&v, "saved_low", "0");
     let saved_ctrl = load_saved_ctrl(&v);
+    let mut lab = PerfLab::load(&v);
     let skip: BTreeSet<String> = marker_units().into_iter().collect();
     let mut rem_saved: Owned = BTreeMap::new();
     let mut rem_cpu: Owned = BTreeMap::new();
+    let mut rem_cpu_idle: Owned = BTreeMap::new();
     let mut rem_uclamp: OwnedStr = BTreeMap::new();
     let mut rem_uclamp_min: OwnedStr = BTreeMap::new();
     let mut rem_session_tids: OwnedTids = BTreeMap::new();
+    let mut rem_timerslack_tids: OwnedSlack = BTreeMap::new();
     let mut rem_low: Owned = BTreeMap::new();
     let mut rem_ctrl: BTreeSet<String> = BTreeSet::new();
     let mut n = 0;
@@ -1492,6 +2237,16 @@ pub fn release_all() -> usize {
             n += 1;
         } else {
             rem_cpu.insert(rel.clone(), (orig.clone(), *wrote));
+        }
+    }
+    for (rel, (orig, wrote)) in &saved_cpu_idle {
+        if read_cpu_idle(rel) != Some(*wrote) {
+            continue;
+        }
+        if write_cpu_idle(rel, orig) {
+            n += 1;
+        } else {
+            rem_cpu_idle.insert(rel.clone(), (orig.clone(), *wrote));
         }
     }
     for (rel, (orig, wrote)) in &saved_uclamp {
@@ -1521,6 +2276,14 @@ pub fn release_all() -> usize {
         n += restored;
         rem_session_tids = rem;
     }
+    if !saved_timerslack_tids.is_empty() {
+        let (restored, rem) = release_timerslack_tids(&saved_timerslack_tids);
+        n += restored;
+        rem_timerslack_tids = rem;
+    }
+    if !lab.is_empty() {
+        n += lab.release_all(&mut LiveLab { persist: false });
+    }
     for (rel, (orig, wrote)) in &saved_low {
         if read_mem_low(rel) != Some(*wrote) {
             continue;
@@ -1547,17 +2310,33 @@ pub fn release_all() -> usize {
         "enabled": true,
         "saved": saved_json(&rem_saved),
         "saved_cpu": saved_json(&rem_cpu),
+        "saved_cpu_idle": saved_json(&rem_cpu_idle),
         "saved_uclamp": saved_str_json(&rem_uclamp),
         "saved_uclamp_min": saved_str_json(&rem_uclamp_min),
         "saved_session_uclamp_tids": saved_tids_json(&rem_session_tids),
+        "saved_timerslack_tids": saved_slack_json(&rem_timerslack_tids),
         "saved_ctrl": ctrl_json(&rem_ctrl),
         "limited": Vec::<Value>::new(),
         "napped": Vec::<Value>::new(),
+        "events": Vec::<Value>::new(),
+        "stall_ms_5m": json!({"some": 0, "full": 0}),
+        "nudge": Value::Null,
         "filecache_guard": false,
         "refault_mb_s": 0.0,
         "cpu_busy": false,
-        "reclaimed_mb": 0
+        "reclaimed_mb": 0,
+        "io_qos_count": 0usize,
+        "io_psi_some10": 0.0,
+        "frame_guard_active": false,
+        "focus_boost_active": lab.saved_power_profile.is_some(),
+        "io_delegated": io_delegated(),
+        "btrfs_root": btrfs_root(),
+        "root_io_sched": crate::sys::read_root_block_io().1,
+        "io_max_count": lab.io_max_count(),
+        "sched_ext_ops": crate::sys::read_sched_ext_ops(),
+        "frame_guard_reason": Value::Null
     });
+    lab.write_into(&mut out);
     if !rem_low.is_empty() {
         out["saved_low"] = saved_json(&rem_low);
     }
@@ -1565,13 +2344,1756 @@ pub fn release_all() -> usize {
     n
 }
 
+// ---------- Performance Lab (v0.6) ----------
+//
+// Four rootless runtime knobs, each one recorded in governor.json with the
+// value it replaced BEFORE it is written, and restored on toggle-off, when
+// the app gets the focus, when the condition clears, and by `release_all`:
+//
+// * govIoQos: background scopes hammering the disk (or any disk-active
+//   background scope under I/O / memory contention) get the idle I/O class
+//   (`io.prio.class` when the io controller is delegated, and ioprio_set(2)
+//   on their own-UID processes, keyed by `pid:start` so a reused pid is
+//   never touched).
+// * govTimerslack: gates the existing timerslack_ns coalescing.
+// * govFrameGuard: runtime Hyprland options only (never the user's files):
+//   direct scanout while enabled, blur/shadows off while the machine is
+//   under load, back 10 s after it calms down.
+// * govFocusBoost: focused app weight 500 instead of 300, and on AC power
+//   only, `balanced` -> `performance` while the foreground keeps the CPUs
+//   busy, back 15 s after it stops (or at once on battery).
+
+/// Focused-app cpu.weight with govFocusBoost on.
+pub const CPU_WEIGHT_FOCUS_BOOST: u64 = 500;
+/// Sustained disk throughput (bytes/s) that marks a background scope as a disk hog.
+pub const IO_HAMMER_BPS: f64 = 4.0 * MIB as f64;
+/// Ticks at or above IO_HAMMER_BPS before a scope counts as hammering.
+pub const IO_HAMMER_TICKS: u32 = 2;
+/// Throughput that makes a background scope worth demoting under contention.
+pub const IO_ACTIVE_BPS: f64 = 512.0 * 1024.0;
+/// System I/O pressure (`some avg10`, %) that counts as contention.
+pub const IO_PSI_QOS: f64 = 2.0;
+/// System I/O pressure that arms the frame guard.
+pub const IO_PSI_FRAME_GUARD: f64 = 5.0;
+/// Desktop/victim I/O pressure at which a background disk writer earns an
+/// `io.max` write cap on schedulers without idle-class write isolation
+/// (`none`, `kyber`, `mq-deadline`).
+pub const IO_PSI_IO_MAX: f64 = 5.0;
+/// Severe I/O pressure: cap background writers whatever the scheduler.
+pub const IO_PSI_IO_MAX_SEVERE: f64 = 15.0;
+/// `io.max` write cap on a background disk hog (32 MiB/s).
+pub const IO_MAX_WBPS: u64 = 32 * MIB;
+/// Consecutive ticks under IO_PSI_QOS before every `io.max` cap is lifted.
+pub const IO_MAX_CALM_TICKS: u32 = 2;
+/// Ticks a cap can be held below severe pressure before a probe lift re-checks
+/// real contention.
+pub const IO_MAX_PROBE_TICKS: u32 = 15;
+/// Cooldown ticks after a probe lift (~12 s > PSI avg10's 10 s window) so
+/// stale avg10 does not immediately re-cap the writer.
+pub const IO_MAX_PROBE_COOLDOWN_TICKS: u32 = 6;
+/// Root disk / scheduler are re-read every this many ticks (udev may switch
+/// the elevator at runtime).
+const BLOCK_REFRESH_TICKS: u32 = 15;
+/// Frame guard: GPU busy (%) held for FG_GPU_TICKS ticks arms it.
+pub const FG_GPU_BUSY_PCT: f64 = 80.0;
+pub const FG_GPU_TICKS: u32 = 2;
+/// Frame guard: total CPU utilisation (%) held for FG_CPU_TICKS ticks arms it.
+pub const FG_CPU_PCT: f64 = 85.0;
+pub const FG_CPU_TICKS: u32 = 3;
+/// Own-UID processes demoted per scope, and in total.
+pub const IOPRIO_PIDS_PER_SCOPE: usize = 32;
+const IOPRIO_PIDS_MAX: usize = 1024;
+/// Calm needed before blur/shadows come back.
+pub const FRAME_GUARD_CALM: Duration = Duration::from_secs(10);
+/// Time without foreground CPU load before the power profile comes back.
+pub const FOCUS_BOOST_IDLE: Duration = Duration::from_secs(15);
+/// `powerprofilesctl get` is a Python start-up: asked at most this often.
+const POWER_RECHECK: Duration = Duration::from_secs(30);
+const POWERPROFILESCTL: &str = "/usr/bin/powerprofilesctl";
+
+pub const HYPR_DIRECT_SCANOUT: &str = "render:direct_scanout";
+pub const HYPR_BLUR: &str = "decoration:blur:enabled";
+pub const HYPR_SHADOW: &str = "decoration:shadow:enabled";
+
+/// The only Hyprland options the frame guard touches: (key, bool-typed,
+/// value we hold while it is ours).
+const HYPR_KEYS: &[(&str, bool, i64)] = &[
+    (HYPR_DIRECT_SCANOUT, false, 1),
+    (HYPR_BLUR, true, 0),
+    (HYPR_SHADOW, true, 0),
+];
+
+fn hypr_spec(key: &str) -> Option<(bool, i64)> {
+    HYPR_KEYS.iter().find(|(k, _, _)| *k == key).map(|(_, b, w)| (*b, *w))
+}
+
+/// Range check of a saved original (direct_scanout is 0..=2, the rest bools).
+fn hypr_orig_ok(key: &str, v: i64) -> bool {
+    match hypr_spec(key) {
+        Some((true, _)) => v == 0 || v == 1,
+        Some((false, _)) => (0..=2).contains(&v),
+        None => false,
+    }
+}
+
+/// Runtime Lua for one option (`render:direct_scanout` ->
+/// `hl.config({ render = { direct_scanout = 1 } })`), built from the fixed
+/// key table and an int only.
+pub fn hypr_lua(key: &str, v: i64) -> Option<String> {
+    let (is_bool, _) = hypr_spec(key)?;
+    let val = if is_bool {
+        (if v != 0 { "true" } else { "false" }).to_string()
+    } else {
+        v.clamp(0, 2).to_string()
+    };
+    let parts: Vec<&str> = key.split(':').collect();
+    let (last, path) = parts.split_last()?;
+    let mut s = String::from("hl.config({ ");
+    for p in path {
+        s.push_str(p);
+        s.push_str(" = { ");
+    }
+    s.push_str(&format!("{last} = {val}"));
+    for _ in path {
+        s.push_str(" }");
+    }
+    s.push_str(" })");
+    Some(s)
+}
+
+/// Valid `io.prio.class` policies (Linux 5.14+ blk-ioprio).
+const IO_PRIO_CLASSES: &[&str] = &["no-change", "none-to-rt", "promote-to-rt", "restrict-to-be", "idle"];
+
+/// The four Performance Lab switches (prefs.json, validated as bools).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LabPrefs {
+    pub io_qos: bool,
+    pub timerslack: bool,
+    pub frame_guard: bool,
+    pub focus_boost: bool,
+}
+
+impl LabPrefs {
+    pub const DEFAULT: LabPrefs = LabPrefs { io_qos: true, timerslack: true, frame_guard: false, focus_boost: false };
+
+    pub fn current() -> LabPrefs {
+        let on = |k: &str, d: bool| pref_num(k, if d { 1.0 } else { 0.0 }) > 0.0;
+        let d = LabPrefs::DEFAULT;
+        LabPrefs {
+            io_qos: on("govIoQos", d.io_qos),
+            timerslack: on("govTimerslack", d.timerslack),
+            frame_guard: on("govFrameGuard", d.frame_guard),
+            focus_boost: on("govFocusBoost", d.focus_boost),
+        }
+    }
+}
+
+/// Focused-app weight: 500 with govFocusBoost, 300 otherwise.
+pub fn focus_weight(boost: bool) -> u64 {
+    if boost {
+        CPU_WEIGHT_FOCUS_BOOST
+    } else {
+        CPU_WEIGHT_FOREGROUND
+    }
+}
+
+/// `rbytes + wbytes` summed over every device line of a cgroup `io.stat`
+/// (None when no line carries them).
+pub fn parse_io_stat_bytes(text: &str) -> Option<u64> {
+    let mut total: Option<u64> = None;
+    for line in text.lines() {
+        for tok in line.split_whitespace().skip(1) {
+            let n = tok
+                .strip_prefix("rbytes=")
+                .or_else(|| tok.strip_prefix("wbytes="))
+                .and_then(|v| v.parse::<u64>().ok());
+            if let Some(n) = n {
+                total = Some(total.unwrap_or(0).saturating_add(n));
+            }
+        }
+    }
+    total
+}
+
+/// `read_bytes + write_bytes` of a `/proc/<pid>/io` (bytes that really hit
+/// the block layer, not the page cache).
+pub fn parse_proc_io_bytes(text: &str) -> Option<u64> {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let r = field("read_bytes:");
+    let w = field("write_bytes:");
+    if r.is_none() && w.is_none() {
+        return None;
+    }
+    Some(r.unwrap_or(0).saturating_add(w.unwrap_or(0)))
+}
+
+/// `wbytes` summed over every device line of a cgroup `io.stat`.
+pub fn parse_io_stat_wbytes(text: &str) -> Option<u64> {
+    let mut total: Option<u64> = None;
+    for line in text.lines() {
+        for tok in line.split_whitespace().skip(1) {
+            if let Some(n) = tok.strip_prefix("wbytes=").and_then(|v| v.parse::<u64>().ok()) {
+                total = Some(total.unwrap_or(0).saturating_add(n));
+            }
+        }
+    }
+    total
+}
+
+/// `write_bytes` of a `/proc/<pid>/io`.
+pub fn parse_proc_io_wbytes(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("write_bytes:"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// The `wbps=` value of `dev`'s line in a cgroup `io.max` text (`max` or a
+/// number); None when the device has no line (no limit at all).
+pub fn io_max_wbps(text: &str, dev: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        if it.next()? != dev {
+            return None;
+        }
+        it.find_map(|t| t.strip_prefix("wbps=")).map(str::to_string)
+    })
+}
+
+/// The `io.max` line we write to cap a scope, and the one that lifts it.
+pub fn io_max_cap_line(dev: &str) -> String {
+    format!("{dev} wbps={IO_MAX_WBPS}")
+}
+
+pub fn io_max_release_line(dev: &str) -> String {
+    format!("{dev} wbps=max")
+}
+
+/// Whether a background disk writer (already an I/O QoS target) gets the
+/// `io.max` write cap this tick. `none` and `kyber` do not implement
+/// `IOPRIO_CLASS_IDLE` at all, and `mq-deadline` (Apple Silicon ANS NVMe) does
+/// not isolate buffered writeback from `kworker` flush threads; only `bfq`
+/// enforces idle-class write throttling reliably. So on `none`/`kyber`/
+/// `mq-deadline` a sustained writer is capped once the disk is contended
+/// (I/O pressure >= 5%, or memory pressure with I/O pressure >= 2%); on `bfq`
+/// only under severe I/O pressure (>= 15%). Both triggers need I/O pressure >=
+/// IO_PSI_QOS, the level under which `io_max_calm_tick` lifts the caps, so the
+/// two never fight.
+pub fn io_max_want(sched: &str, io_psi: f64, level: Level, writes_hot: bool) -> bool {
+    if !writes_hot {
+        return false;
+    }
+    if io_psi >= IO_PSI_IO_MAX_SEVERE {
+        return true;
+    }
+    matches!(sched, "none" | "kyber" | "mq-deadline")
+        && (io_psi >= IO_PSI_IO_MAX || (level != Level::Calm && io_psi >= IO_PSI_QOS))
+}
+
+/// Highest `utilN` (%) of an Asahi AGX `agx_stats` text.
+pub fn parse_agx_util_pct(text: &str) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+        if matches!(k, "util1" | "util2" | "util3" | "util4") {
+            if let Some(u) = v.parse::<f64>().ok().filter(|u| u.is_finite()) {
+                let u = u.clamp(0.0, 100.0);
+                best = Some(best.map_or(u, |b: f64| b.max(u)));
+            }
+        }
+    }
+    best
+}
+
+/// Busiest GPU (%) from cheap sysfs counters: Asahi `agx_stats`, amdgpu /
+/// others' `gpu_busy_percent`. None when no GPU exposes one.
+fn gpu_busy_pct() -> Option<f64> {
+    let rd = fs::read_dir("/sys/class/drm").ok()?;
+    let mut best: Option<f64> = None;
+    for e in rd.flatten().take(64) {
+        let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
+        let Some(num) = name.strip_prefix("card") else { continue };
+        if num.is_empty() || !num.bytes().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let dev = format!("/sys/class/drm/{name}/device");
+        let pct = crate::read_capped(&format!("{dev}/agx_stats"), 8192)
+            .and_then(|t| parse_agx_util_pct(&t))
+            .or_else(|| {
+                read_trim(&format!("{dev}/gpu_busy_percent"))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|u| u.is_finite())
+                    .map(|u| u.clamp(0.0, 100.0))
+            });
+        if let Some(p) = pct {
+            best = Some(best.map_or(p, |b: f64| b.max(p)));
+        }
+    }
+    best
+}
+
+/// Total CPU utilisation (%) between two `(busy, all)` jiffy readings.
+pub fn cpu_util_pct(prev: (u64, u64), cur: (u64, u64)) -> Option<f64> {
+    let all = cur.1.checked_sub(prev.1).filter(|d| *d > 0)?;
+    let busy = cur.0.saturating_sub(prev.0).min(all);
+    Some(busy as f64 * 100.0 / all as f64)
+}
+
+/// Sustained GPU / CPU load for the frame guard (consecutive-tick streaks).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FgLoad {
+    pub gpu_ticks: u32,
+    pub cpu_ticks: u32,
+    pub gpu_pct: f64,
+    pub cpu_pct: f64,
+}
+
+impl FgLoad {
+    /// One reading per tick (None = not available: the streak ends).
+    pub fn observe(&mut self, gpu_pct: Option<f64>, cpu_pct: Option<f64>) {
+        self.gpu_pct = gpu_pct.unwrap_or(0.0);
+        self.cpu_pct = cpu_pct.unwrap_or(0.0);
+        self.gpu_ticks = if self.gpu_pct >= FG_GPU_BUSY_PCT { self.gpu_ticks.saturating_add(1) } else { 0 };
+        self.cpu_ticks = if self.cpu_pct >= FG_CPU_PCT { self.cpu_ticks.saturating_add(1) } else { 0 };
+    }
+
+    /// `"gpu 86%"` / `"cpu 91%"` once a streak is long enough.
+    pub fn trigger(&self) -> Option<String> {
+        if self.gpu_ticks >= FG_GPU_TICKS {
+            Some(format!("gpu {:.0}%", self.gpu_pct))
+        } else if self.cpu_ticks >= FG_CPU_TICKS {
+            Some(format!("cpu {:.0}%", self.cpu_pct))
+        } else {
+            None
+        }
+    }
+
+    /// Neither the GPU nor the CPU is over its threshold right now.
+    pub fn quiet(&self) -> bool {
+        self.gpu_ticks == 0 && self.cpu_ticks == 0
+    }
+
+    pub fn reset(&mut self) {
+        *self = FgLoad::default();
+    }
+}
+
+pub fn round2(x: f64) -> f64 {
+    if x.is_finite() {
+        (x * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+/// System I/O pressure `some avg10` (2 decimals) of a `/proc/pressure/io` text.
+pub fn parse_io_psi_some10(text: &str) -> f64 {
+    round2(psi_some_avg10(text).unwrap_or(0.0).clamp(0.0, 100.0))
+}
+
+fn io_psi_some10() -> f64 {
+    read_trim("/proc/pressure/io").map(|s| parse_io_psi_some10(&s)).unwrap_or(0.0)
+}
+
+/// Read `io.pressure` (`some avg10`, %) for a cgroup, or None if unavailable.
+fn read_cg_io_psi(rel: &str) -> Option<f64> {
+    if !rel.starts_with('/') || rel.contains("..") || rel.contains('\0') {
+        return None;
+    }
+    read_trim(&format!("{CGROOT}{rel}/io.pressure")).and_then(|s| psi_some_avg10(&s))
+}
+
+/// Contention experienced by desktop victims (`session.slice` + focused app),
+/// excluding a solitary background writer's own dirty-page iowait. Falls back
+/// to system-wide `sys_psi` only if neither cgroup `io.pressure` is readable.
+pub fn victim_io_psi(session_psi: Option<f64>, focus_psi: Option<f64>, sys_psi: f64) -> f64 {
+    match (session_psi, focus_psi) {
+        (Some(s), Some(f)) => s.max(f),
+        (Some(s), None) => s,
+        (None, Some(f)) => f,
+        (None, None) => sys_psi,
+    }
+}
+
+/// The filesystem type mounted at `/` (the last mount wins, like the kernel).
+pub fn root_fstype(mounts: &str) -> Option<String> {
+    mounts
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let _dev = it.next()?;
+            let mnt = it.next()?;
+            let fs = it.next()?;
+            (mnt == "/").then(|| fs.to_string())
+        })
+        .last()
+}
+
+fn btrfs_root() -> bool {
+    // /proc/mounts is a symlink (the safe reader never follows one).
+    crate::read_capped("/proc/self/mounts", 256 * 1024)
+        .and_then(|m| root_fstype(&m))
+        .is_some_and(|f| f == "btrfs")
+}
+
+/// The io controller is available to our delegated subtree.
+fn io_delegated() -> bool {
+    has_controller(&user_root(), "cgroup.controllers", "io")
+}
+
+/// One `/sys/class/power_supply` entry: (type, scope, online).
+pub type Supply = (String, Option<String>, Option<u8>);
+
+/// On AC power: a system (non-`Device`) Mains/USB supply is online, or the
+/// machine has no system battery at all (a desktop). A laptop whose adapter
+/// state cannot be read counts as on battery.
+pub fn on_ac_from(supplies: &[Supply]) -> bool {
+    let system = |s: &Supply| s.1.as_deref() != Some("Device");
+    if supplies
+        .iter()
+        .any(|s| system(s) && (s.0 == "Mains" || s.0.starts_with("USB")) && s.2 == Some(1))
+    {
+        return true;
+    }
+    !supplies.iter().any(|s| system(s) && s.0 == "Battery")
+}
+
+fn power_supplies() -> Vec<Supply> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir("/sys/class/power_supply") else {
+        return out;
+    };
+    for e in rd.flatten().take(32) {
+        let dir = e.path();
+        let Some(dir) = dir.to_str() else { continue };
+        let Some(kind) = read_trim(&format!("{dir}/type")) else { continue };
+        let scope = read_trim(&format!("{dir}/scope"));
+        let online = read_trim(&format!("{dir}/online")).and_then(|s| s.parse::<u8>().ok());
+        out.push((kind, scope, online));
+    }
+    out
+}
+
+/// Bytes moved since the previous sample, over the keys present in both
+/// (key 0 = the whole cgroup from io.stat, other keys = pids): a pid that
+/// came or went, or a counter that went backwards, contributes nothing.
+pub fn io_delta_bytes(prev: &BTreeMap<u32, u64>, cur: &BTreeMap<u32, u64>) -> u64 {
+    cur.iter()
+        .filter_map(|(k, c)| prev.get(k).map(|p| c.saturating_sub(*p)))
+        .fold(0u64, |a, b| a.saturating_add(b))
+}
+
+/// Per-scope disk throughput tracker.
+#[derive(Clone, Debug, Default)]
+pub struct IoTrack {
+    last: Option<(Instant, BTreeMap<u32, u64>)>,
+    pub rate_bps: f64,
+    pub hot_ticks: u32,
+    wlast: Option<(Instant, BTreeMap<u32, u64>)>,
+    /// Write-only throughput (what an `io.max` wbps cap acts on).
+    pub wrate_bps: f64,
+    pub whot_ticks: u32,
+}
+
+impl IoTrack {
+    pub fn observe(&mut self, sample: BTreeMap<u32, u64>, now: Instant) {
+        if let Some((at, prev)) = &self.last {
+            let dt = now.duration_since(*at).as_secs_f64();
+            if dt >= 0.2 {
+                self.rate_bps = io_delta_bytes(prev, &sample) as f64 / dt;
+                if self.rate_bps >= IO_HAMMER_BPS {
+                    self.hot_ticks = self.hot_ticks.saturating_add(1);
+                } else {
+                    self.hot_ticks = 0;
+                }
+            } else {
+                return; // too close to the last reading to be a rate
+            }
+        }
+        self.last = Some((now, sample));
+    }
+
+    pub fn hammering(&self) -> bool {
+        self.hot_ticks >= IO_HAMMER_TICKS
+    }
+
+    /// Same as `observe`, for write bytes only.
+    pub fn observe_writes(&mut self, sample: BTreeMap<u32, u64>, now: Instant) {
+        if let Some((at, prev)) = &self.wlast {
+            let dt = now.duration_since(*at).as_secs_f64();
+            if dt < 0.2 {
+                return;
+            }
+            self.wrate_bps = io_delta_bytes(prev, &sample) as f64 / dt;
+            if self.wrate_bps >= IO_HAMMER_BPS {
+                self.whot_ticks = self.whot_ticks.saturating_add(1);
+            } else {
+                self.whot_ticks = 0;
+            }
+        }
+        self.wlast = Some((now, sample));
+    }
+
+    /// Writing >= IO_HAMMER_BPS for IO_HAMMER_TICKS ticks.
+    pub fn writes_hammering(&self) -> bool {
+        self.whot_ticks >= IO_HAMMER_TICKS
+    }
+}
+
+/// Own-UID processes of a scope, the biggest first, at most `cap`.
+fn own_pids(pids: &[u64], cap: usize) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = crate::sys::uid();
+    let mut own: Vec<u32> = pids
+        .iter()
+        .filter_map(|p| u32::try_from(*p).ok())
+        .filter(|p| *p > 0 && fs::metadata(format!("/proc/{p}")).is_ok_and(|m| m.uid() == uid))
+        .collect();
+    if own.len() > cap {
+        own.sort_by_key(|p| std::cmp::Reverse(crate::rss_kb(*p as u64)));
+        own.truncate(cap);
+    }
+    own
+}
+
+/// Disk counters of a scope: io.stat when the io controller is on there,
+/// else `/proc/<pid>/io` of its own-UID processes (resolved into `own`,
+/// reused for ioprio when the scope becomes a target).
+/// Returns (read + write bytes, write bytes), keyed alike.
+fn io_sample(rel: &str, pids: &[u64], own: &mut Option<Vec<u32>>) -> (BTreeMap<u32, u64>, BTreeMap<u32, u64>) {
+    let mut m = BTreeMap::new();
+    let mut w = BTreeMap::new();
+    if let Some(st) = read_trim(&format!("{CGROOT}{rel}/io.stat")) {
+        if let Some(n) = parse_io_stat_bytes(&st) {
+            m.insert(0, n);
+            w.insert(0, parse_io_stat_wbytes(&st).unwrap_or(0));
+            return (m, w);
+        }
+    }
+    for &p in own.get_or_insert_with(|| own_pids(pids, IOPRIO_PIDS_PER_SCOPE)).iter() {
+        if let Some(t) = crate::read_capped(&format!("/proc/{p}/io"), 4096) {
+            if let Some(n) = parse_proc_io_bytes(&t) {
+                m.insert(p, n);
+                w.insert(p, parse_proc_io_wbytes(&t).unwrap_or(0));
+            }
+        }
+    }
+    (m, w)
+}
+
+/// What the governor knows about one scope, for `io_qos_want`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoFacts {
+    /// The scope or its app holds the focus.
+    pub focused: bool,
+    /// Session, our own daemon, protected comms, `pin` rules, terminals/audio.
+    pub protected: bool,
+    /// Its app has a window on screen.
+    pub visible: bool,
+    /// Some other app holds the focus.
+    pub other_focused: bool,
+    /// >= IO_HAMMER_BPS for IO_HAMMER_TICKS ticks.
+    pub hammering: bool,
+    /// >= IO_ACTIVE_BPS now.
+    pub active: bool,
+    /// Already demoted by us.
+    pub held: bool,
+}
+
+/// Whether a scope should run in the idle I/O class this tick. Never the
+/// focused app nor a protected scope. A disk hog is demoted while another
+/// app has the focus; under contention (I/O pressure or memory level) any
+/// disk-active background scope with no window on screen is. Once demoted it
+/// stays so until it stops hammering AND the system is calm again.
+pub fn io_qos_want(on: bool, f: IoFacts, io_psi: f64, level: Level) -> bool {
+    if !on || f.focused || f.protected {
+        return false;
+    }
+    if f.hammering && (f.other_focused || f.held) {
+        return true;
+    }
+    let contention = io_psi >= IO_PSI_QOS || level != Level::Calm;
+    contention && !f.visible && (f.active || f.held)
+}
+
+/// One scope the I/O QoS wants demoted this tick.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IoTarget {
+    pub pids: Vec<u32>,
+    pub label: String,
+    pub reason: String,
+    pub mb_s: u64,
+    /// Root disk `major:minor` to cap with `io.max` (see `io_max_want`).
+    pub io_max: Option<String>,
+    /// Explain reason of the cap (`"none io psi 17%"`).
+    pub io_max_reason: String,
+}
+
+/// Where the Performance Lab reads and writes; faked in tests.
+pub trait LabBackend {
+    fn io_prio_class_get(&mut self, rel: &str) -> Option<String>;
+    fn io_prio_class_set(&mut self, rel: &str, v: &str) -> bool;
+    /// The scope's whole `io.max` text (None: no such file / no io controller).
+    fn io_max_get(&mut self, rel: &str) -> Option<String>;
+    fn io_max_set(&mut self, rel: &str, line: &str) -> bool;
+    fn ioprio_get(&mut self, pid: u32) -> Option<i32>;
+    fn ioprio_set(&mut self, pid: u32, v: i32) -> bool;
+    fn start_time(&mut self, pid: u32) -> Option<u64>;
+    fn hypr_get(&mut self, key: &str) -> Option<i64>;
+    fn hypr_set(&mut self, key: &str, v: i64) -> bool;
+    fn hypr_sig(&mut self) -> Option<String>;
+    fn power_get(&mut self) -> Option<String>;
+    fn power_set(&mut self, profile: &str) -> bool;
+    /// Persist/clear the pre-boost power profile across reboots (disk state).
+    fn power_persist_orig(&mut self, _orig: Option<&str>) {}
+    fn on_ac(&mut self) -> bool;
+    /// `name` is listed in `rel`'s `file` (`cgroup.controllers` or
+    /// `cgroup.subtree_control`); `rel` may be `user@<uid>.service` itself.
+    fn cg_has_ctrl(&mut self, rel: &str, file: &str, name: &str) -> bool;
+    /// Write `+io` / `-io` to `rel`'s `cgroup.subtree_control` (Err: errno).
+    fn io_subtree_set(&mut self, rel: &str, v: &str) -> Result<(), i32>;
+    /// Record ownership (governor.json) before a write: false = do not write.
+    fn persist(&mut self, lab: &PerfLab) -> bool;
+}
+
+/// The real system. `persist: false` inside `release_all`, which writes the
+/// remaining state itself once at the end.
+pub struct LiveLab {
+    pub persist: bool,
+}
+
+impl LabBackend for LiveLab {
+    fn io_prio_class_get(&mut self, rel: &str) -> Option<String> {
+        if !crate::cg_path_ok(rel) {
+            return None;
+        }
+        read_trim(&format!("{CGROOT}{rel}/io.prio.class")).filter(|s| IO_PRIO_CLASSES.contains(&s.as_str()))
+    }
+    fn io_prio_class_set(&mut self, rel: &str, v: &str) -> bool {
+        IO_PRIO_CLASSES.contains(&v) && cg_write(rel, "io.prio.class", v)
+    }
+    fn io_max_get(&mut self, rel: &str) -> Option<String> {
+        if !crate::cg_path_ok(rel) {
+            return None;
+        }
+        crate::read_capped(&format!("{CGROOT}{rel}/io.max"), 16 * 1024)
+    }
+    fn io_max_set(&mut self, rel: &str, line: &str) -> bool {
+        // Only the two lines we ever write: `<maj:min> wbps=<cap|max>`.
+        let ok = line.split_once(' ').is_some_and(|(dev, v)| {
+            crate::sys::valid_maj_min(dev) && (v == "wbps=max" || v == format!("wbps={IO_MAX_WBPS}"))
+        });
+        ok && cg_write(rel, "io.max", line)
+    }
+    fn ioprio_get(&mut self, pid: u32) -> Option<i32> {
+        if pid == 0 {
+            return None;
+        }
+        crate::sys::ioprio_get(pid)
+    }
+    fn ioprio_set(&mut self, pid: u32, v: i32) -> bool {
+        pid != 0 && crate::sys::ioprio_set(pid, v)
+    }
+    fn start_time(&mut self, pid: u32) -> Option<u64> {
+        thread_start_time(pid, pid)
+    }
+    fn hypr_get(&mut self, key: &str) -> Option<i64> {
+        match hypr_spec(key)? {
+            (true, _) => crate::hypr::get_option_bool(key).map(i64::from),
+            (false, _) => crate::hypr::get_option_int(key),
+        }
+    }
+    fn hypr_set(&mut self, key: &str, v: i64) -> bool {
+        let Some(lua) = hypr_lua(key, v) else {
+            return false;
+        };
+        // Lua-config Hyprland (0.55+) answers `eval`; older builds only know
+        // `keyword`. Both are runtime-only: nothing is written to any file.
+        crate::hypr::eval(&lua)
+            || (crate::hypr::valid_option(key)
+                && crate::hypr::request_capped(&format!("keyword {key} {v}"), 4096)
+                    .is_some_and(|r| r.trim() == "ok"))
+    }
+    fn hypr_sig(&mut self) -> Option<String> {
+        crate::hypr::instance_signature()
+    }
+    fn power_get(&mut self) -> Option<String> {
+        crate::run_capture(POWERPROFILESCTL, &["get"], 3000, 256)
+            .map(|s| s.trim().to_string())
+            .filter(|s| matches!(s.as_str(), "balanced" | "performance" | "power-saver"))
+    }
+    fn power_set(&mut self, profile: &str) -> bool {
+        matches!(profile, "balanced" | "performance" | "power-saver")
+            && crate::run_capture(POWERPROFILESCTL, &["set", profile], 5000, 256).is_some()
+    }
+    fn power_persist_orig(&mut self, orig: Option<&str>) {
+        match orig {
+            Some(p) => write_persistent_power_orig(p),
+            None => clear_persistent_power_orig(),
+        }
+    }
+    fn on_ac(&mut self) -> bool {
+        on_ac_from(&power_supplies())
+    }
+    fn cg_has_ctrl(&mut self, rel: &str, file: &str, name: &str) -> bool {
+        io_ctrl_path_ok(rel)
+            && matches!(file, "cgroup.controllers" | "cgroup.subtree_control")
+            && has_controller(rel, file, name)
+    }
+    fn io_subtree_set(&mut self, rel: &str, v: &str) -> Result<(), i32> {
+        if !io_ctrl_path_ok(rel) || !matches!(v, "+io" | "-io") {
+            return Err(EINVAL);
+        }
+        crate::safefs::write_kernel_io(&format!("{CGROOT}{rel}/cgroup.subtree_control"), v)
+            .map_err(|e| e.raw_os_error().unwrap_or(EIO))
+    }
+    fn persist(&mut self, lab: &PerfLab) -> bool {
+        if !self.persist {
+            return true;
+        }
+        let mut v = read_state();
+        lab.write_into(&mut v);
+        write_state(&v)
+    }
+}
+
+const POWER_ORIG_FILE: &str = "focus-boost-orig";
+
+fn read_persistent_power_orig() -> Option<String> {
+    let dir = crate::safefs::state().ok()?;
+    let s = dir.read_string(POWER_ORIG_FILE)?;
+    let t = s.trim();
+    matches!(t, "balanced" | "power-saver").then(|| t.to_string())
+}
+
+fn write_persistent_power_orig(orig: &str) {
+    if !matches!(orig, "balanced" | "power-saver") {
+        return;
+    }
+    if let Ok(dir) = crate::safefs::state() {
+        let _ = dir.write_atomic(POWER_ORIG_FILE, orig.as_bytes());
+    }
+}
+
+fn clear_persistent_power_orig() {
+    if let Ok(dir) = crate::safefs::state() {
+        let _ = dir.remove(POWER_ORIG_FILE);
+    }
+}
+
+const ENOENT: i32 = 2;
+const EIO: i32 = 5;
+const EBUSY: i32 = 16;
+const EINVAL: i32 = 22;
+
+/// A cgroup whose `cgroup.subtree_control` the io controller propagation may
+/// write: one of ours, or `user@<uid>.service` itself (the delegation root).
+fn io_ctrl_path_ok(rel: &str) -> bool {
+    rel == user_root() || crate::cg_path_ok(rel)
+}
+
+/// Where `+io` has to be switched on for the leaf `scope` to get `io.max` /
+/// `io.prio.class`: `user@<uid>.service` down to the scope's parent slice
+/// (`user@<uid>.service` -> `app.slice` -> `app-graphical.slice`), top-down.
+/// Empty for anything not under `app.slice`.
+pub fn io_ctrl_chain(root: &str, scope: &str) -> Vec<String> {
+    let app = format!("{root}/app.slice");
+    if !scope.starts_with(&format!("{app}/")) || scope.contains('\0') {
+        return Vec::new();
+    }
+    let rest = &scope[root.len()..];
+    if rest.split('/').skip(1).any(|c| c.is_empty() || c == "." || c == "..") {
+        return Vec::new();
+    }
+    let parent = parent_of(scope);
+    let mut out = vec![root.to_string()];
+    let mut cur = root.to_string();
+    for comp in parent[root.len() + 1..].split('/') {
+        cur = format!("{cur}/{comp}");
+        out.push(cur.clone());
+    }
+    out
+}
+
+/// Cgroups whose io controller we switched on, from governor.json (missing
+/// key: none, so older files load unchanged).
+fn load_saved_io_ctrl(v: &Value) -> BTreeSet<String> {
+    v.get("saved_io_ctrl")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .take(256)
+                .filter_map(Value::as_str)
+                .filter(|k| io_ctrl_path_ok(k))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_pid_key(k: &str) -> Option<(u32, u64)> {
+    let (p, s) = k.split_once(':')?;
+    let pid = p.parse::<u32>().ok().filter(|p| *p > 0)?;
+    let start = s.parse::<u64>().ok()?;
+    Some((pid, start))
+}
+
+/// Owned state of the Performance Lab knobs (persisted in governor.json).
+#[derive(Clone, Debug, Default)]
+pub struct PerfLab {
+    /// cgroup -> (io.prio.class before us, value we wrote).
+    pub saved_io_prio: BTreeMap<String, (String, String)>,
+    /// `"pid:start"` -> (ioprio before us, ioprio we wrote).
+    pub saved_ioprio_pids: BTreeMap<String, (i32, i32)>,
+    /// Hyprland option -> its value before us.
+    pub saved_hypr_opts: BTreeMap<String, i64>,
+    /// Compositor instance the saved options belong to.
+    pub hypr_sig: Option<String>,
+    /// Power profile before the focus boost (only ever `balanced`).
+    pub saved_power_profile: Option<String>,
+    pub frame_guard_active: bool,
+    pub focus_boost_active: bool,
+    /// cgroup -> root disk `major:minor` we capped through `io.max` (lifted
+    /// with `<maj:min> wbps=max`).
+    pub saved_io_max: BTreeMap<String, String>,
+    /// Why the frame guard is on (`"gpu 86%"`, `"io psi 17%"`, `"critical"`).
+    pub frame_guard_reason: Option<String>,
+    /// Cgroups whose `cgroup.subtree_control` we gave `+io` (switched back
+    /// off with `-io`, deepest first; never one that had `io` before us).
+    pub saved_io_ctrl: BTreeSet<String>,
+    /// Cgroups where `+io` was refused (not retried until a release).
+    io_ctrl_failed: BTreeSet<String>,
+    /// Scopes in the idle I/O class (in memory: for the count and on_focus).
+    io_scopes: BTreeSet<String>,
+    io_scope_keys: BTreeMap<String, BTreeSet<String>>,
+    ioprio_failed: BTreeSet<String>,
+    io_prio_failed: BTreeSet<String>,
+    /// Scopes whose io.max is unavailable or someone else's (not retried).
+    io_max_failed: BTreeSet<String>,
+    /// Consecutive ticks under IO_PSI_QOS while some io.max cap is held.
+    io_calm_ticks: u32,
+    /// Consecutive ticks any io.max cap has been held (periodic probe prevents
+    /// moderate lingering PSI from holding a cap indefinitely).
+    io_hold_ticks: u32,
+    /// Post-probe cooldown ticks (> PSI avg10 window) before non-severe re-cap.
+    io_probe_cooldown: u32,
+    fg_calm_since: Option<Instant>,
+    fb_idle_since: Option<Instant>,
+    power_checked: Option<Instant>,
+}
+
+impl PerfLab {
+    /// Re-validated from governor.json: anything malformed is dropped.
+    pub fn load(v: &Value) -> PerfLab {
+        let mut lab = PerfLab::default();
+        if let Some(m) = v.get("saved_io_prio").and_then(Value::as_object) {
+            for (k, e) in m.iter().take(1024) {
+                if !crate::cg_path_ok(k) {
+                    continue;
+                }
+                let orig = e.get("orig").and_then(Value::as_str).filter(|o| IO_PRIO_CLASSES.contains(o));
+                let wrote = e.get("wrote").and_then(Value::as_str).filter(|o| IO_PRIO_CLASSES.contains(o));
+                if let (Some(o), Some(w)) = (orig, wrote) {
+                    lab.saved_io_prio.insert(k.clone(), (o.to_string(), w.to_string()));
+                }
+            }
+        }
+        if let Some(m) = v.get("saved_ioprio_pids").and_then(Value::as_object) {
+            for (k, e) in m.iter().take(IOPRIO_PIDS_MAX) {
+                if parse_pid_key(k).is_none() {
+                    continue;
+                }
+                let get = |n: &str| {
+                    e.get(n)
+                        .and_then(Value::as_i64)
+                        .and_then(|x| i32::try_from(x).ok())
+                        .filter(|x| crate::sys::ioprio_valid_unprivileged(*x))
+                };
+                if let (Some(o), Some(w)) = (get("orig"), get("wrote")) {
+                    lab.saved_ioprio_pids.insert(k.clone(), (o, w));
+                }
+            }
+        }
+        if let Some(m) = v.get("saved_hypr_opts").and_then(Value::as_object) {
+            for (k, e) in m {
+                let raw = e.as_i64().or_else(|| {
+                    e.get("orig").and_then(|o| {
+                        o.as_i64()
+                            .or_else(|| o.as_str().and_then(|s| s.parse::<i64>().ok()))
+                    })
+                });
+                if let Some(o) = raw.filter(|o| hypr_orig_ok(k, *o)) {
+                    lab.saved_hypr_opts.insert(k.clone(), o);
+                }
+            }
+        }
+        if let Some(m) = v.get("saved_io_max").and_then(Value::as_object) {
+            for (k, e) in m.iter().take(1024) {
+                if let Some(d) = e.as_str().filter(|d| crate::cg_path_ok(k) && crate::sys::valid_maj_min(d)) {
+                    lab.saved_io_max.insert(k.clone(), d.to_string());
+                }
+            }
+        }
+        lab.saved_io_ctrl = load_saved_io_ctrl(v);
+        lab.hypr_sig = v
+            .get("saved_hypr_sig")
+            .and_then(Value::as_str)
+            .filter(|s| crate::hypr::valid_signature(s))
+            .map(str::to_string);
+        lab.saved_power_profile = v
+            .get("saved_power_profile")
+            .and_then(|p| p.as_str().or_else(|| p.get("orig").and_then(Value::as_str)))
+            .filter(|p| matches!(*p, "balanced" | "power-saver"))
+            .map(str::to_string)
+            .or_else(|| {
+                if v.get("saved_power_profile").is_none_or(Value::is_null) {
+                    read_persistent_power_orig()
+                } else {
+                    None
+                }
+            });
+        lab.frame_guard_active = false;
+        lab.focus_boost_active = lab.saved_power_profile.is_some();
+        lab
+    }
+
+    /// Ownership fields into a governor.json object.
+    pub fn write_into(&self, v: &mut Value) {
+        let io: Map = self
+            .saved_io_prio
+            .iter()
+            .map(|(k, (o, w))| (k.clone(), json!({"orig": o, "wrote": w})))
+            .collect();
+        let pids: Map = self
+            .saved_ioprio_pids
+            .iter()
+            .map(|(k, (o, w))| (k.clone(), json!({"orig": *o, "wrote": *w})))
+            .collect();
+        let hypr: Map = self.saved_hypr_opts.iter().map(|(k, o)| (k.clone(), Value::from(*o))).collect();
+        v["saved_io_prio"] = Value::Object(io);
+        v["saved_ioprio_pids"] = Value::Object(pids);
+        v["saved_hypr_opts"] = Value::Object(hypr);
+        let iomax: Map = self.saved_io_max.iter().map(|(k, d)| (k.clone(), Value::from(d.as_str()))).collect();
+        v["saved_io_max"] = Value::Object(iomax);
+        v["saved_io_ctrl"] = ctrl_json(&self.saved_io_ctrl);
+        v["saved_hypr_sig"] = Value::from(self.hypr_sig.clone());
+        v["saved_power_profile"] = Value::from(self.saved_power_profile.clone());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.saved_io_prio.is_empty()
+            && self.saved_ioprio_pids.is_empty()
+            && self.saved_hypr_opts.is_empty()
+            && self.saved_power_profile.is_none()
+            && self.saved_io_max.is_empty()
+            && self.saved_io_ctrl.is_empty()
+    }
+
+    pub fn io_qos_count(&self) -> usize {
+        self.io_scopes.len()
+    }
+
+    pub fn io_held(&self, rel: &str) -> bool {
+        self.io_scopes.contains(rel) || self.saved_io_max.contains_key(rel)
+    }
+
+    /// Scopes under our `io.max` write cap.
+    pub fn io_max_count(&self) -> usize {
+        self.saved_io_max.len()
+    }
+
+    // ----- I/O QoS -----
+
+    /// Demote every target, restore every scope that is no longer one.
+    pub fn io_sync<B: LabBackend>(
+        &mut self,
+        b: &mut B,
+        targets: &BTreeMap<String, IoTarget>,
+        events: &mut VecDeque<GovEvent>,
+    ) {
+        let stale: Vec<String> = self
+            .io_scopes
+            .iter()
+            .chain(self.saved_io_prio.keys())
+            .chain(self.io_scope_keys.keys())
+            .chain(self.saved_io_max.keys())
+            .filter(|k| !targets.contains_key(*k))
+            .cloned()
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
+        for rel in stale {
+            self.io_release_scope(b, &rel, None);
+        }
+        // Pids owned by no scope (left by a previous run, or the pid moved).
+        let attached: BTreeSet<String> = self.io_scope_keys.values().flatten().cloned().collect();
+        let orphans: Vec<String> =
+            self.saved_ioprio_pids.keys().filter(|k| !attached.contains(*k)).cloned().collect();
+        if !orphans.is_empty() {
+            self.io_restore_keys(b, &orphans);
+            let _ = b.persist(self);
+        }
+        for (rel, t) in targets {
+            if self.io_ctrl_ensure(b, rel) {
+                // io.max may exist now where it was missing before.
+                self.io_max_failed.clear();
+            }
+            self.io_apply_scope(b, rel, t, events);
+        }
+        if self.ioprio_failed.len() > 4096 {
+            self.ioprio_failed.clear();
+        }
+    }
+
+    fn io_apply_scope<B: LabBackend>(
+        &mut self,
+        b: &mut B,
+        rel: &str,
+        t: &IoTarget,
+        events: &mut VecDeque<GovEvent>,
+    ) {
+        let newly = !self.io_scopes.contains(rel);
+        // 1. The scope's own io.prio.class, when the io controller is there.
+        if let Some((_, wrote)) = self.saved_io_prio.get(rel).cloned() {
+            if b.io_prio_class_get(rel).as_deref() != Some(wrote.as_str()) {
+                self.saved_io_prio.remove(rel); // changed by someone else: theirs now
+                let _ = b.persist(self);
+            }
+        } else if !self.io_prio_failed.contains(rel) {
+            if let Some(cur) = b.io_prio_class_get(rel).filter(|c| c != "idle") {
+                self.saved_io_prio.insert(rel.to_string(), (cur, "idle".to_string()));
+                if !b.persist(self) {
+                    self.saved_io_prio.remove(rel);
+                } else if !b.io_prio_class_set(rel, "idle") {
+                    self.saved_io_prio.remove(rel);
+                    self.io_prio_failed.insert(rel.to_string());
+                    let _ = b.persist(self);
+                }
+            }
+        }
+        // 2. ioprio_set(2) on its own-UID processes (pid:start keyed).
+        let mut keys = self.io_scope_keys.remove(rel).unwrap_or_default();
+        let mut gone = Vec::new();
+        for k in &keys {
+            let alive = parse_pid_key(k).is_some_and(|(p, s)| b.start_time(p) == Some(s));
+            let ours = alive
+                && self
+                    .saved_ioprio_pids
+                    .get(k)
+                    .is_some_and(|(_, w)| parse_pid_key(k).and_then(|(p, _)| b.ioprio_get(p)) == Some(*w));
+            if !ours {
+                gone.push(k.clone());
+            }
+        }
+        for k in &gone {
+            keys.remove(k);
+            self.saved_ioprio_pids.remove(k);
+        }
+        let mut pending: Vec<(String, u32, i32)> = Vec::new();
+        for &pid in t.pids.iter().take(IOPRIO_PIDS_PER_SCOPE) {
+            if keys.len() + pending.len() >= IOPRIO_PIDS_PER_SCOPE
+                || self.saved_ioprio_pids.len() + pending.len() >= IOPRIO_PIDS_MAX
+            {
+                break;
+            }
+            let Some(start) = b.start_time(pid) else { continue };
+            let key = format!("{pid}:{start}");
+            if keys.contains(&key) || self.saved_ioprio_pids.contains_key(&key) || self.ioprio_failed.contains(&key) {
+                continue;
+            }
+            let Some(cur) = b.ioprio_get(pid) else {
+                self.ioprio_failed.insert(key);
+                continue;
+            };
+            // Never take over a real-time task (we could not restore it) and
+            // leave one that already runs idle alone (nothing to own).
+            let class = crate::sys::ioprio_class(cur);
+            if class == crate::sys::IOPRIO_CLASS_RT
+                || class == crate::sys::IOPRIO_CLASS_IDLE
+                || !crate::sys::ioprio_valid_unprivileged(cur)
+            {
+                continue;
+            }
+            pending.push((key, pid, cur));
+        }
+        if !pending.is_empty() {
+            for (k, _, orig) in &pending {
+                self.saved_ioprio_pids.insert(k.clone(), (*orig, crate::sys::IOPRIO_IDLE));
+            }
+            if !b.persist(self) {
+                for (k, _, _) in &pending {
+                    self.saved_ioprio_pids.remove(k);
+                }
+            } else {
+                let mut failed = false;
+                for (k, pid, _) in pending {
+                    if b.ioprio_set(pid, crate::sys::IOPRIO_IDLE) {
+                        keys.insert(k);
+                    } else {
+                        failed = true;
+                        self.saved_ioprio_pids.remove(&k);
+                        self.ioprio_failed.insert(k);
+                    }
+                }
+                if failed {
+                    let _ = b.persist(self);
+                }
+            }
+        } else if !gone.is_empty() {
+            let _ = b.persist(self);
+        }
+        // 3. io.max write cap on the root disk: a `none` queue ignores both
+        // steps above (Apple Silicon ANS NVMe), and severe pressure needs more.
+        if let Some(dev) = t.io_max.as_deref() {
+            self.io_max_hold(b, rel, dev, &t.label, &t.io_max_reason, events);
+        } else if self.saved_io_max.contains_key(rel) {
+            // Kept until I/O pressure calms down (io_max_calm_tick).
+            self.io_max_verify(b, rel);
+        }
+        let held = !keys.is_empty() || self.saved_io_prio.contains_key(rel) || self.saved_io_max.contains_key(rel);
+        if !keys.is_empty() {
+            self.io_scope_keys.insert(rel.to_string(), keys);
+        }
+        if held {
+            self.io_scopes.insert(rel.to_string());
+            if newly {
+                eprintln!("governor: idle I/O class for {} ({})", t.label, t.reason);
+                push_event(events, "io_idle", &t.label, t.mb_s, &t.reason);
+            }
+        } else {
+            self.io_scopes.remove(rel);
+        }
+    }
+
+    /// Restore the given `pid:start` keys still holding what we wrote;
+    /// failures stay owned for a retry. Returns how many were restored.
+    fn io_restore_keys<B: LabBackend>(&mut self, b: &mut B, keys: &[String]) -> usize {
+        let mut n = 0;
+        for k in keys {
+            let Some((orig, wrote)) = self.saved_ioprio_pids.get(k).copied() else { continue };
+            let Some((pid, start)) = parse_pid_key(k) else {
+                self.saved_ioprio_pids.remove(k);
+                continue;
+            };
+            if b.start_time(pid) != Some(start) || b.ioprio_get(pid) != Some(wrote) {
+                self.saved_ioprio_pids.remove(k); // gone, reused or changed since: not ours
+                continue;
+            }
+            if b.ioprio_set(pid, orig) {
+                self.saved_ioprio_pids.remove(k);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Restore one scope's io.prio.class and process ioprio (plus any owned
+    /// key of a pid in `pids`, e.g. the scope's live pids on focus).
+    /// Returns true when something was restored.
+    pub fn io_release_scope<B: LabBackend>(&mut self, b: &mut B, rel: &str, pids: Option<&BTreeSet<u32>>) -> bool {
+        let mut n = 0;
+        let mut changed = false;
+        if let Some((orig, wrote)) = self.saved_io_prio.get(rel).cloned() {
+            changed = true;
+            if b.io_prio_class_get(rel).as_deref() != Some(wrote.as_str()) {
+                self.saved_io_prio.remove(rel);
+            } else if b.io_prio_class_set(rel, &orig) {
+                self.saved_io_prio.remove(rel);
+                n += 1;
+            }
+        }
+        if self.saved_io_max.contains_key(rel) {
+            changed = true;
+            if self.io_max_release(b, rel) {
+                n += 1;
+            }
+        }
+        let mut keys: BTreeSet<String> = self.io_scope_keys.remove(rel).unwrap_or_default();
+        if let Some(pids) = pids {
+            keys.extend(
+                self.saved_ioprio_pids
+                    .keys()
+                    .filter(|k| parse_pid_key(k).is_some_and(|(p, _)| pids.contains(&p)))
+                    .cloned(),
+            );
+        }
+        if !keys.is_empty() {
+            changed = true;
+            let keys: Vec<String> = keys.into_iter().collect();
+            n += self.io_restore_keys(b, &keys);
+            let left: BTreeSet<String> = keys.into_iter().filter(|k| self.saved_ioprio_pids.contains_key(k)).collect();
+            if !left.is_empty() {
+                self.io_scope_keys.insert(rel.to_string(), left);
+            }
+        }
+        if !self.saved_io_prio.contains_key(rel)
+            && !self.io_scope_keys.contains_key(rel)
+            && !self.saved_io_max.contains_key(rel)
+        {
+            self.io_scopes.remove(rel);
+        }
+        if changed {
+            let _ = b.persist(self);
+        }
+        n > 0
+    }
+
+    /// Restore every I/O knob we own. Returns how many were restored.
+    pub fn io_release_all<B: LabBackend>(&mut self, b: &mut B) -> usize {
+        let mut n = 0;
+        let rels: Vec<String> = self.saved_io_prio.keys().cloned().collect();
+        for rel in rels {
+            let Some((orig, wrote)) = self.saved_io_prio.get(&rel).cloned() else { continue };
+            if b.io_prio_class_get(&rel).as_deref() != Some(wrote.as_str()) {
+                self.saved_io_prio.remove(&rel);
+            } else if b.io_prio_class_set(&rel, &orig) {
+                self.saved_io_prio.remove(&rel);
+                n += 1;
+            }
+        }
+        let keys: Vec<String> = self.saved_ioprio_pids.keys().cloned().collect();
+        n += self.io_restore_keys(b, &keys);
+        let capped: Vec<String> = self.saved_io_max.keys().cloned().collect();
+        for rel in capped {
+            if self.io_max_release(b, &rel) {
+                n += 1;
+            }
+        }
+        // Last: io.prio.class / io.max above live in files the controller provides.
+        n += self.io_ctrl_release(b);
+        self.io_scope_keys.clear();
+        self.io_scopes = self.saved_io_prio.keys().chain(self.saved_io_max.keys()).cloned().collect();
+        self.ioprio_failed.clear();
+        self.io_prio_failed.clear();
+        self.io_max_failed.clear();
+        self.io_calm_ticks = 0;
+        let _ = b.persist(self);
+        n
+    }
+
+    /// Forget scopes that no longer exist (their settings died with them).
+    pub fn io_retain(&mut self, live: &BTreeSet<String>) {
+        self.io_scopes.retain(|k| live.contains(k));
+        self.io_scope_keys.retain(|k, _| live.contains(k));
+        self.saved_io_prio.retain(|k, _| still_there(k));
+        self.saved_io_max.retain(|k, _| still_there(k));
+        self.saved_io_ctrl.retain(|k| still_there(k));
+        self.io_prio_failed.retain(|k| live.contains(k));
+        self.io_max_failed.retain(|k| live.contains(k));
+    }
+
+    // ----- io controller propagation -----
+
+    /// Mirror of `Governor::enable_cpu_controller` for the io controller.
+    /// With `Delegate=io` on `user@.service`, `io` reaches
+    /// `user@<uid>.service/cgroup.controllers`, but a leaf scope only gets
+    /// `io.max` / `io.prio.class` once every slice above it lists `io` in its
+    /// `cgroup.subtree_control`. Writes `+io` top-down from
+    /// `user@<uid>.service` to the scope's parent slice wherever it is
+    /// missing, recording each cgroup before its write so release switches
+    /// it back off. Returns true when a `+io` was written.
+    fn io_ctrl_ensure<B: LabBackend>(&mut self, b: &mut B, rel: &str) -> bool {
+        let root = user_root();
+        if !b.cg_has_ctrl(&root, "cgroup.controllers", "io") {
+            return false; // not delegated: per-process ioprio only
+        }
+        if b.io_max_get(rel).is_some() && b.io_prio_class_get(rel).is_some() {
+            return false;
+        }
+        let mut wrote = false;
+        for node in io_ctrl_chain(&root, rel) {
+            if b.cg_has_ctrl(&node, "cgroup.subtree_control", "io") {
+                continue; // already on (ours or someone else's): untouched
+            }
+            if self.io_ctrl_failed.contains(&node) || !b.cg_has_ctrl(&node, "cgroup.controllers", "io") {
+                break;
+            }
+            self.saved_io_ctrl.insert(node.clone());
+            if !b.persist(self) {
+                self.saved_io_ctrl.remove(&node);
+                break;
+            }
+            match b.io_subtree_set(&node, "+io") {
+                Ok(()) => {
+                    wrote = true;
+                    eprintln!("governor: io controller on in {} (its apps get io.max / io.prio.class)", unit_of(&node));
+                }
+                Err(e) => {
+                    self.saved_io_ctrl.remove(&node);
+                    self.io_ctrl_failed.insert(node.clone());
+                    let _ = b.persist(self);
+                    eprintln!("governor: io controller refused in {} (errno {e})", unit_of(&node));
+                    break;
+                }
+            }
+        }
+        wrote
+    }
+
+    /// Write `-io` where we wrote `+io`, deepest cgroup first
+    /// (`app-graphical.slice` -> `app.slice` -> `user@<uid>.service`).
+    /// `EBUSY` (a child still uses io: someone else's now) and `ENOENT` (the
+    /// slice is gone) end ownership quietly; any other error keeps it for a
+    /// retry. The caller persists. Returns how many were switched off.
+    pub fn io_ctrl_release<B: LabBackend>(&mut self, b: &mut B) -> usize {
+        let mut nodes: Vec<String> = self.saved_io_ctrl.iter().cloned().collect();
+        nodes.sort_by(|a, c| c.matches('/').count().cmp(&a.matches('/').count()).then_with(|| c.cmp(a)));
+        let mut n = 0;
+        for node in nodes {
+            if !b.cg_has_ctrl(&node, "cgroup.subtree_control", "io") {
+                self.saved_io_ctrl.remove(&node); // already off, or gone
+                continue;
+            }
+            match b.io_subtree_set(&node, "-io") {
+                Ok(()) => {
+                    self.saved_io_ctrl.remove(&node);
+                    n += 1;
+                    eprintln!("governor: io controller off again in {}", unit_of(&node));
+                }
+                Err(EBUSY) | Err(ENOENT) => {
+                    self.saved_io_ctrl.remove(&node);
+                }
+                Err(_) => {}
+            }
+        }
+        self.io_ctrl_failed.clear();
+        n
+    }
+
+    // ----- io.max write cap -----
+
+    /// Cap `rel`'s writes to the root disk `dev` at IO_MAX_WBPS. Ownership is
+    /// recorded before the write; a limit someone else set is never touched.
+    fn io_max_hold<B: LabBackend>(
+        &mut self,
+        b: &mut B,
+        rel: &str,
+        dev: &str,
+        label: &str,
+        reason: &str,
+        events: &mut VecDeque<GovEvent>,
+    ) -> bool {
+        if !crate::sys::valid_maj_min(dev) {
+            return false;
+        }
+        if let Some(d) = self.saved_io_max.get(rel).cloned() {
+            if d == dev {
+                return self.io_max_verify(b, rel);
+            }
+            // The root disk changed under us: lift the old cap first.
+            self.io_max_release(b, rel);
+            let _ = b.persist(self);
+            if self.saved_io_max.contains_key(rel) {
+                return false;
+            }
+        }
+        if self.io_max_failed.contains(rel) {
+            return false;
+        }
+        let Some(text) = b.io_max_get(rel) else {
+            self.io_max_failed.insert(rel.to_string()); // no io controller on this scope
+            return false;
+        };
+        if io_max_wbps(&text, dev).is_some_and(|w| w != "max") {
+            self.io_max_failed.insert(rel.to_string()); // someone else's limit
+            return false;
+        }
+        self.saved_io_max.insert(rel.to_string(), dev.to_string());
+        if !b.persist(self) {
+            self.saved_io_max.remove(rel);
+            return false;
+        }
+        if !b.io_max_set(rel, &io_max_cap_line(dev)) {
+            self.saved_io_max.remove(rel);
+            self.io_max_failed.insert(rel.to_string());
+            let _ = b.persist(self);
+            return false;
+        }
+        eprintln!("governor: io.max {} wbps {} MiB/s for {label} ({reason})", dev, IO_MAX_WBPS / MIB);
+        push_event_dedup(events, "io_max", label, IO_MAX_WBPS / MIB, reason);
+        true
+    }
+
+    /// Still our cap? A value changed since is someone else's (or systemd
+    /// reset the io controller): drop ownership without permanently
+    /// blacklisting the scope.
+    fn io_max_verify<B: LabBackend>(&mut self, b: &mut B, rel: &str) -> bool {
+        let Some(dev) = self.saved_io_max.get(rel).cloned() else {
+            return false;
+        };
+        match b.io_max_get(rel) {
+            Some(t) if io_max_wbps(&t, &dev).as_deref() == Some(IO_MAX_WBPS.to_string().as_str()) => true,
+            Some(_) => {
+                self.saved_io_max.remove(rel);
+                let _ = b.persist(self);
+                false
+            }
+            None => true, // unreadable right now: kept, io_retain drops a dead scope
+        }
+    }
+
+    /// Lift one cap (`<maj:min> wbps=max`) if it still holds our value.
+    /// The caller persists.
+    fn io_max_release<B: LabBackend>(&mut self, b: &mut B, rel: &str) -> bool {
+        let Some(dev) = self.saved_io_max.get(rel).cloned() else {
+            return false;
+        };
+        match b.io_max_get(rel) {
+            Some(t) if io_max_wbps(&t, &dev).as_deref() == Some(IO_MAX_WBPS.to_string().as_str()) => {
+                if b.io_max_set(rel, &io_max_release_line(&dev)) {
+                    self.saved_io_max.remove(rel);
+                    true
+                } else {
+                    false // kept for a retry
+                }
+            }
+            _ => {
+                self.saved_io_max.remove(rel); // changed by someone else, or gone
+                false
+            }
+        }
+    }
+
+    pub fn io_max_in_cooldown(&self) -> bool {
+        self.io_probe_cooldown > 0
+    }
+
+    /// Lift every cap once victim I/O pressure stays under IO_PSI_QOS for
+    /// IO_MAX_CALM_TICKS ticks, or after a periodic probe window
+    /// (IO_MAX_PROBE_TICKS ~30s) while pressure is below IO_PSI_IO_MAX_SEVERE
+    /// (followed by IO_MAX_PROBE_COOLDOWN_TICKS so avg10 can settle).
+    pub fn io_max_calm_tick<B: LabBackend>(&mut self, b: &mut B, io_psi: f64) -> usize {
+        if self.saved_io_max.is_empty() {
+            self.io_calm_ticks = 0;
+            self.io_hold_ticks = 0;
+            self.io_probe_cooldown = self.io_probe_cooldown.saturating_sub(1);
+            return 0;
+        }
+        self.io_hold_ticks = self.io_hold_ticks.saturating_add(1);
+        let probe_due = self.io_hold_ticks >= IO_MAX_PROBE_TICKS && io_psi < IO_PSI_IO_MAX_SEVERE;
+        if io_psi < IO_PSI_QOS {
+            self.io_calm_ticks = self.io_calm_ticks.saturating_add(1);
+        } else {
+            self.io_calm_ticks = 0;
+        }
+        if self.io_calm_ticks < IO_MAX_CALM_TICKS && !probe_due {
+            return 0;
+        }
+        let was_probe = probe_due && self.io_calm_ticks < IO_MAX_CALM_TICKS;
+        self.io_calm_ticks = 0;
+        self.io_hold_ticks = 0;
+        if was_probe {
+            self.io_probe_cooldown = IO_MAX_PROBE_COOLDOWN_TICKS;
+        }
+        let rels: Vec<String> = self.saved_io_max.keys().cloned().collect();
+        let mut n = 0;
+        for r in &rels {
+            if self.io_max_release(b, r) {
+                n += 1;
+            }
+        }
+        let (prio, keys, capped) = (&self.saved_io_prio, &self.io_scope_keys, &self.saved_io_max);
+        self.io_scopes
+            .retain(|k| prio.contains_key(k) || keys.contains_key(k) || capped.contains_key(k));
+        let _ = b.persist(self);
+        if n > 0 && !was_probe {
+            eprintln!("governor: io pressure calm, lifted {n} io.max cap(s)");
+        }
+        n
+    }
+
+    // ----- frame guard -----
+
+    /// Own `key` at its held value. A value changed under us (a config
+    /// reload, the user) is theirs: ownership is dropped, and re-taken at the
+    /// next activation (each tick for direct scanout).
+    fn hypr_hold<B: LabBackend>(&mut self, b: &mut B, key: &str, sig: &str) -> bool {
+        let Some((_, want)) = hypr_spec(key) else {
+            return false;
+        };
+        let Some(live) = b.hypr_get(key) else {
+            return false;
+        };
+        if self.saved_hypr_opts.contains_key(key) {
+            if live == want {
+                return true;
+            }
+            self.saved_hypr_opts.remove(key);
+            let _ = b.persist(self);
+            return false;
+        }
+        if live == want || !hypr_orig_ok(key, live) {
+            return live == want;
+        }
+        let prev_sig = self.hypr_sig.clone();
+        self.saved_hypr_opts.insert(key.to_string(), live);
+        self.hypr_sig = Some(sig.to_string());
+        if !b.persist(self) {
+            self.saved_hypr_opts.remove(key);
+            self.hypr_sig = prev_sig;
+            return false;
+        }
+        if b.hypr_set(key, want) && b.hypr_get(key) == Some(want) {
+            return true;
+        }
+        // Not applied (or not verifiable): put back what we may have changed.
+        let _ = b.hypr_set(key, live);
+        self.saved_hypr_opts.remove(key);
+        let _ = b.persist(self);
+        false
+    }
+
+    /// Give one option back: only if it still holds our value.
+    fn hypr_release<B: LabBackend>(&mut self, b: &mut B, key: &str) -> bool {
+        let Some(orig) = self.saved_hypr_opts.get(key).copied() else {
+            return false;
+        };
+        let Some((_, want)) = hypr_spec(key) else {
+            self.saved_hypr_opts.remove(key);
+            return false;
+        };
+        match b.hypr_get(key) {
+            Some(live) if live == want => {
+                if b.hypr_set(key, orig) {
+                    self.saved_hypr_opts.remove(key);
+                    true
+                } else {
+                    false // kept for a retry
+                }
+            }
+            Some(_) => {
+                self.saved_hypr_opts.remove(key);
+                false
+            }
+            None => false, // compositor not answering: retry later
+        }
+    }
+
+    /// Restore every option we hold (a different compositor instance never
+    /// had our values: those are just forgotten).
+    pub fn hypr_release_all<B: LabBackend>(&mut self, b: &mut B) -> usize {
+        let mut n = 0;
+        if !self.saved_hypr_opts.is_empty() {
+            let sig = b.hypr_sig();
+            if sig.is_some() && sig != self.hypr_sig {
+                self.saved_hypr_opts.clear();
+            } else {
+                let keys: Vec<String> = self.saved_hypr_opts.keys().cloned().collect();
+                for k in keys {
+                    if self.hypr_release(b, &k) {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        if self.saved_hypr_opts.is_empty() {
+            self.hypr_sig = None;
+        }
+        self.frame_guard_active = false;
+        self.frame_guard_reason = None;
+        self.fg_calm_since = None;
+        let _ = b.persist(self);
+        n
+    }
+
+    /// One frame guard step. `load`: CPU busy, memory pressure or heavy I/O
+    /// pressure. `calm`: none of them (and I/O pressure low).
+    pub fn frame_guard_tick<B: LabBackend>(
+        &mut self,
+        b: &mut B,
+        on: bool,
+        load: bool,
+        calm: bool,
+        reason: &str,
+        now: Instant,
+        events: &mut VecDeque<GovEvent>,
+    ) {
+        if !on {
+            if !self.saved_hypr_opts.is_empty() || self.frame_guard_active {
+                self.hypr_release_all(b);
+            }
+            self.frame_guard_reason = None;
+            return;
+        }
+        let Some(sig) = b.hypr_sig() else {
+            return; // no compositor: nothing to guard
+        };
+        if !self.saved_hypr_opts.is_empty() && self.hypr_sig.as_deref() != Some(sig.as_str()) {
+            // The compositor restarted: our values died with the old instance.
+            self.saved_hypr_opts.clear();
+            self.frame_guard_active = false;
+            self.frame_guard_reason = None;
+            self.fg_calm_since = None;
+            self.hypr_sig = None;
+            let _ = b.persist(self);
+        }
+        self.hypr_hold(b, HYPR_DIRECT_SCANOUT, &sig);
+        if load {
+            self.fg_calm_since = None;
+            if !self.frame_guard_active {
+                self.hypr_hold(b, HYPR_BLUR, &sig);
+                self.hypr_hold(b, HYPR_SHADOW, &sig);
+                self.frame_guard_active = true;
+                self.frame_guard_reason = Some(reason.to_string());
+                eprintln!("governor: frame guard on ({reason}): blur and shadows off");
+                push_event(events, "frame_guard", "Hyprland", 0, reason);
+            } else if self.frame_guard_reason.is_none() {
+                self.frame_guard_reason = Some(reason.to_string());
+            }
+        } else if self.frame_guard_active {
+            if !calm {
+                self.fg_calm_since = None;
+                return;
+            }
+            let since = *self.fg_calm_since.get_or_insert(now);
+            if now.duration_since(since) >= FRAME_GUARD_CALM {
+                self.hypr_release(b, HYPR_BLUR);
+                self.hypr_release(b, HYPR_SHADOW);
+                let _ = b.persist(self);
+                if !self.saved_hypr_opts.contains_key(HYPR_BLUR) && !self.saved_hypr_opts.contains_key(HYPR_SHADOW) {
+                    self.frame_guard_active = false;
+                    self.frame_guard_reason = None;
+                    self.fg_calm_since = None;
+                    eprintln!("governor: frame guard off (calm): blur and shadows restored");
+                }
+            }
+        }
+    }
+
+    // ----- focus boost -----
+
+    /// Give the power profile back if it is still the one we set; one that
+    /// was changed since is the user's and is just forgotten.
+    pub fn power_release<B: LabBackend>(&mut self, b: &mut B) -> bool {
+        let Some(orig) = self.saved_power_profile.clone() else {
+            self.focus_boost_active = false;
+            return false;
+        };
+        let mut restored = false;
+        match b.power_get() {
+            Some(cur) if cur == "performance" => {
+                if b.power_set(&orig) {
+                    self.saved_power_profile = None;
+                    b.power_persist_orig(None);
+                    restored = true;
+                }
+            }
+            Some(_) => {
+                self.saved_power_profile = None;
+                b.power_persist_orig(None);
+            }
+            None => {} // daemon unreachable: kept for a retry
+        }
+        self.fb_idle_since = None;
+        self.power_checked = None;
+        self.focus_boost_active = self.saved_power_profile.is_some();
+        let _ = b.persist(self);
+        restored
+    }
+
+    /// One focus boost step. `busy`: the CPUs are contended while an app
+    /// has the focus.
+    pub fn focus_boost_tick<B: LabBackend>(
+        &mut self,
+        b: &mut B,
+        on: bool,
+        busy: bool,
+        app: &str,
+        now: Instant,
+        events: &mut VecDeque<GovEvent>,
+    ) {
+        if !on {
+            if self.saved_power_profile.is_some() {
+                self.power_release(b);
+            }
+            self.focus_boost_active = false;
+            self.fb_idle_since = None;
+            return;
+        }
+        let ac = b.on_ac();
+        if ac && busy {
+            self.fb_idle_since = None;
+            let due = self.power_checked.is_none_or(|t| now.duration_since(t) >= POWER_RECHECK);
+            if self.saved_power_profile.is_none() && due {
+                self.power_checked = Some(now);
+                if b.power_get().as_deref() == Some("balanced") {
+                    self.saved_power_profile = Some("balanced".to_string());
+                    if !b.persist(self) {
+                        self.saved_power_profile = None;
+                    } else {
+                        b.power_persist_orig(Some("balanced"));
+                        if b.power_set("performance") {
+                            eprintln!("governor: focus boost: power profile balanced -> performance");
+                            push_event(events, "focus_boost", app, 0, "ac + cpu busy");
+                        } else {
+                            self.saved_power_profile = None;
+                            b.power_persist_orig(None);
+                            let _ = b.persist(self);
+                        }
+                    }
+                }
+            }
+        } else if self.saved_power_profile.is_some() {
+            if !ac {
+                self.power_release(b);
+            } else {
+                let since = *self.fb_idle_since.get_or_insert(now);
+                if now.duration_since(since) >= FOCUS_BOOST_IDLE {
+                    self.power_release(b);
+                }
+            }
+        }
+        self.focus_boost_active = self.saved_power_profile.is_some();
+    }
+
+    /// Everything back (governor off, daemon start/stop).
+    pub fn release_all<B: LabBackend>(&mut self, b: &mut B) -> usize {
+        let mut n = self.io_release_all(b);
+        n += self.hypr_release_all(b);
+        if self.saved_power_profile.is_some() && self.power_release(b) {
+            n += 1;
+        }
+        self.focus_boost_active = self.saved_power_profile.is_some();
+        n
+    }
+}
+
+/// Frame guard inputs for one tick: (load, calm, reason). Load = CPU
+/// pressure, memory pressure, I/O pressure >= IO_PSI_FRAME_GUARD, or a
+/// sustained GPU / CPU utilisation streak; calm = none of them, with I/O
+/// pressure under IO_PSI_QOS and neither the GPU nor the CPU over its line.
+pub fn frame_guard_inputs(cpu_load: bool, cpu_psi: f64, lvl: Level, io_psi: f64, fg: &FgLoad) -> (bool, bool, String) {
+    let util = fg.trigger();
+    let load = cpu_load || lvl != Level::Calm || io_psi >= IO_PSI_FRAME_GUARD || util.is_some();
+    let calm = !cpu_load && lvl == Level::Calm && io_psi < IO_PSI_QOS && fg.quiet();
+    let reason = if lvl != Level::Calm {
+        lvl.as_str().to_string()
+    } else if io_psi >= IO_PSI_FRAME_GUARD {
+        format!("io psi {io_psi:.0}%")
+    } else if let Some(u) = util {
+        u
+    } else {
+        format!("cpu pressure {cpu_psi:.0}%")
+    };
+    (load, calm, reason)
+}
+
 // ---------- the controller ----------
 
 struct Cand {
     rel: String,
+    name: String,
     cur: u64,
     psi: f64,
     idle: Duration,
+    rank: i64,
+    stat: ScopeStat,
+    focused_browser: bool,
+    eager: bool,
     pol: ReclaimPolicy,
 }
 
@@ -1580,9 +4102,11 @@ pub struct Governor {
     profile: MemProfile,
     saved: Owned,
     saved_cpu: Owned,
+    saved_cpu_idle: Owned,
     saved_uclamp: OwnedStr,
     saved_uclamp_min: OwnedStr,
     saved_session_tids: OwnedTids,
+    saved_timerslack_tids: OwnedSlack,
     /// Slices whose cpu controller we switched on to weight their children.
     saved_ctrl: BTreeSet<String>,
     last_focus: BTreeMap<String, Instant>,
@@ -1590,6 +4114,14 @@ pub struct Governor {
     idle_reclaimed: BTreeMap<String, u64>,
     /// (peak memory.current, when it was set): decays after PEAK_WINDOW.
     recent_peak: BTreeMap<String, (u64, Instant)>,
+    /// Per-scope AIMD closed-loop state (two-speed EWMA, working set, incompressibility).
+    scope_loop: BTreeMap<String, ScopeLoopState>,
+    /// Holt predictive runway + 5-minute PSI stall ring.
+    holt: HoltTracker,
+    /// 12-entry merged Explain event ring for the HUD & tooltip.
+    events: VecDeque<GovEvent>,
+    /// Optional 1-verb Smart Nudge (`zram_full` | `runway`).
+    nudge: Value,
     started: Instant,
     /// Bytes that went to swap/zram through our reclaim requests.
     reclaimed_total: u64,
@@ -1607,6 +4139,31 @@ pub struct Governor {
     /// Session thread identities (`"pid:tid:start"`) where `sched_setattr` failed
     /// (e.g. `EPERM` on setuid helpers or `EINVAL` when `want > uclamp_max`).
     session_tid_failed: BTreeSet<String>,
+    /// Thread identities (`"pid:tid:start"`) where `timerslack_ns` write failed
+    /// (e.g. `EPERM` on non-user-namespace threads — never retried).
+    timerslack_failed: BTreeSet<String>,
+    /// Performance Lab knobs (I/O QoS, frame guard, focus boost).
+    lab: PerfLab,
+    /// Per-scope disk throughput.
+    io_track: BTreeMap<String, IoTrack>,
+    /// System I/O pressure, `some avg10` (%).
+    io_psi: f64,
+    io_delegated: bool,
+    btrfs_root: bool,
+    /// CPU contention (hysteresis) regardless of App Nap / sched_ext: drives
+    /// the frame guard and the focus boost.
+    cpu_load: bool,
+    /// Physical disk behind `/` (`major:minor`) and its active scheduler.
+    root_blk_dev: Option<String>,
+    root_io_sched: String,
+    /// Ticks until the root disk / scheduler are read again.
+    block_refresh: u32,
+    /// Running sched_ext scheduler (`lavd`...), None when disabled.
+    sched_ext_ops: Option<String>,
+    /// Sustained GPU / CPU utilisation streaks (frame guard triggers).
+    fg_load: FgLoad,
+    /// Last `/proc/stat` (busy, all) jiffies for the CPU utilisation.
+    cpu_prev: Option<(u64, u64)>,
 }
 
 impl Governor {
@@ -1623,13 +4180,19 @@ impl Governor {
             profile,
             saved: load_saved_u64(&rem, "saved", "max"),
             saved_cpu: load_saved_u64(&rem, "saved_cpu", "100"),
+            saved_cpu_idle: load_saved_u64(&rem, "saved_cpu_idle", "0"),
             saved_uclamp: load_saved_str(&rem, "saved_uclamp", "max"),
             saved_uclamp_min: load_saved_str(&rem, "saved_uclamp_min", "0.00"),
             saved_session_tids: load_saved_session_tids(&rem),
+            saved_timerslack_tids: load_saved_timerslack_tids(&rem),
             saved_ctrl: load_saved_ctrl(&rem),
             last_focus: BTreeMap::new(),
             idle_reclaimed: BTreeMap::new(),
             recent_peak: BTreeMap::new(),
+            scope_loop: BTreeMap::new(),
+            holt: HoltTracker::default(),
+            events: VecDeque::with_capacity(EVENT_RING_MAX),
+            nudge: Value::Null,
             started: Instant::now(),
             reclaimed_total: 0,
             cpu_busy: false,
@@ -1639,11 +4202,128 @@ impl Governor {
             qos_idle_ticks: 0,
             ctrl_failed: BTreeSet::new(),
             session_tid_failed: BTreeSet::new(),
+            timerslack_failed: BTreeSet::new(),
+            lab: PerfLab::load(&rem),
+            io_track: BTreeMap::new(),
+            io_psi: 0.0,
+            io_delegated: io_delegated(),
+            btrfs_root: btrfs_root(),
+            cpu_load: false,
+            root_blk_dev: None,
+            root_io_sched: String::new(),
+            block_refresh: 0,
+            sched_ext_ops: crate::sys::read_sched_ext_ops(),
+            fg_load: FgLoad::default(),
+            cpu_prev: None,
         }
     }
 
     pub fn level(&self) -> Level {
         self.level
+    }
+
+    /// Fast 500 ms telemetry update for Holt predictive runway and lag-free PSI stall proof.
+    pub fn sample_fast(&mut self, total_mb: u64, avail_mb: u64, psi_some_us: u64, psi_full_us: u64) {
+        self.holt
+            .sample(Instant::now(), total_mb, avail_mb, psi_some_us, psi_full_us);
+    }
+
+    /// Sub-millisecond focus wakeup called immediately on Hyprland `activewindow` events.
+    /// Restores any owned throttle/nap/idle/timerslack knobs on the newly focused scope
+    /// without waiting for the 2 s control tick.
+    pub fn on_focus(&mut self, pid: u64) {
+        let Some((rel, _)) = proc_cgroup(pid) else {
+            return;
+        };
+        if !crate::cg_path_ok(&rel) {
+            return;
+        }
+        let now = Instant::now();
+        self.last_focus.insert(rel.clone(), now);
+        self.idle_reclaimed.remove(&rel);
+        let stat = read_scope_stat(&rel);
+        if stat.active_anon > 0 {
+            self.scope_loop.entry(rel.clone()).or_default().working_set_bytes = stat.active_anon;
+        }
+
+        let mut woke = false;
+        // 1. Release memory.high if we owned it.
+        if let Some((orig, wrote)) = self.saved.get(&rel).cloned() {
+            if read_high(&rel) == Some(wrote) && write_high(&rel, &orig) {
+                self.saved.remove(&rel);
+                woke = true;
+            }
+        }
+        // 2. Restore cpu.idle=0 and cpu.uclamp.max=max on the scope & its parent slice.
+        let app_slice = format!("{}/app.slice", user_root());
+        let mut nodes = vec![rel.clone()];
+        let mut anc = parent_of(&rel);
+        while !anc.is_empty() && anc != app_slice && anc.starts_with(&format!("{app_slice}/")) {
+            nodes.push(anc.to_string());
+            anc = parent_of(anc);
+        }
+        for node in &nodes {
+            if self.saved_cpu_idle.contains_key(node) && self.apply_cpu_idle(node, false) {
+                woke = true;
+            }
+            if self.saved_uclamp.contains_key(node) {
+                self.apply_uclamp_max(node, None);
+                woke = true;
+            }
+            if let Some(wrote) = self.saved_cpu.get(node).map(|(_, w)| *w) {
+                if wrote < 100 {
+                    self.apply_cpu_weight(node, None);
+                    woke = true;
+                }
+            }
+        }
+        // 3. Immediately boost focused scope if pressured or CPU contended (unless sched_ext).
+        if !sched_ext_active() && (self.level != Level::Calm || self.cpu_busy) && pref_num("govAppNap", 1.0) > 0.0 {
+            let w = focus_weight(LabPrefs::current().focus_boost);
+            for node in &nodes {
+                if read_cpu_weight(node).is_some() {
+                    let _ = self.apply_cpu_weight(node, Some(w));
+                }
+            }
+        }
+        // 4. Restore any coalesced timerslack_ns on threads belonging to this scope.
+        let pids: BTreeSet<u32> = procs(&rel)
+            .into_iter()
+            .filter_map(|p| u32::try_from(p).ok())
+            .collect();
+        if !pids.is_empty() && !self.saved_timerslack_tids.is_empty() {
+            let mut to_restore: OwnedSlack = BTreeMap::new();
+            for (k, &v) in &self.saved_timerslack_tids {
+                if parse_tid_key(k).is_some_and(|(p, _, _)| pids.contains(&p)) {
+                    to_restore.insert(k.clone(), v);
+                }
+            }
+            if !to_restore.is_empty() {
+                let (restored, rem) = release_timerslack_tids(&to_restore);
+                for k in to_restore.keys() {
+                    if !rem.contains_key(k) {
+                        self.saved_timerslack_tids.remove(k);
+                    }
+                }
+                if restored > 0 {
+                    woke = true;
+                }
+            }
+        }
+        // 5. Give the focused scope its I/O priority back (io.prio.class and
+        // the ioprio of every owned pid in it).
+        // (Includes the io.max write cap: lifted with `<maj:min> wbps=max`.)
+        if (self.lab.io_held(&rel) || !self.lab.saved_ioprio_pids.is_empty())
+            && self.lab.io_release_scope(&mut LiveLab { persist: true }, &rel, Some(&pids))
+        {
+            woke = true;
+        }
+        if woke {
+            let _ = self.persist();
+            let app = comm(pid);
+            let label_str = if app.is_empty() { unit_of(&rel) } else { app };
+            push_event(&mut self.events, "unnap", &label_str, 0, "focused");
+        }
     }
 
     fn peak(&mut self, rel: &str, cur: u64, now: Instant) -> u64 {
@@ -1673,29 +4353,47 @@ impl Governor {
             self.level = Level::Calm;
             self.cpu_busy = false;
             self.fc_guard = false;
+            self.nudge = Value::Null;
             self.session_tid_failed.clear();
+            self.timerslack_failed.clear();
+            self.io_track.clear();
+            self.cpu_load = false;
+            self.fg_load.reset();
+            self.cpu_prev = None;
+            self.lab.frame_guard_active = false;
+            self.lab.frame_guard_reason = None;
+            self.lab.focus_boost_active = self.lab.saved_power_profile.is_some();
             if !self.saved.is_empty()
                 || !self.saved_cpu.is_empty()
+                || !self.saved_cpu_idle.is_empty()
                 || !self.saved_uclamp.is_empty()
                 || !self.saved_uclamp_min.is_empty()
                 || !self.saved_session_tids.is_empty()
+                || !self.saved_timerslack_tids.is_empty()
                 || !self.saved_ctrl.is_empty()
+                || !self.lab.is_empty()
             {
                 let _ = self.persist();
                 release_all();
                 let rem = read_state();
                 self.saved = load_saved_u64(&rem, "saved", "max");
                 self.saved_cpu = load_saved_u64(&rem, "saved_cpu", "100");
+                self.saved_cpu_idle = load_saved_u64(&rem, "saved_cpu_idle", "0");
                 self.saved_uclamp = load_saved_str(&rem, "saved_uclamp", "max");
                 self.saved_uclamp_min = load_saved_str(&rem, "saved_uclamp_min", "0.00");
                 self.saved_session_tids = load_saved_session_tids(&rem);
+                self.saved_timerslack_tids = load_saved_timerslack_tids(&rem);
                 self.saved_ctrl = load_saved_ctrl(&rem);
+                self.lab = PerfLab::load(&rem);
                 if self.saved.is_empty()
                     && self.saved_cpu.is_empty()
+                    && self.saved_cpu_idle.is_empty()
                     && self.saved_uclamp.is_empty()
                     && self.saved_uclamp_min.is_empty()
                     && self.saved_session_tids.is_empty()
+                    && self.saved_timerslack_tids.is_empty()
                     && self.saved_ctrl.is_empty()
+                    && self.lab.is_empty()
                 {
                     eprintln!("governor: disabled by pref, limits released");
                 }
@@ -1709,18 +4407,33 @@ impl Governor {
         let free_swp = swap_free_mb();
         let reclaim_on = pref_num("govReclaim", 1.0) > 0.0;
         let app_nap_on = pref_num("govAppNap", 1.0) > 0.0;
+        let lab = LabPrefs::current();
         let session_boost_mode = pref_str("govSessionBoost", "auto");
+        let rules = mem_rules();
+        let scx_on = sched_ext_active();
         let p = self.profile.tuned(&mode, swp, proactive_swp);
+        // Use the higher of 10 s avg10 and instantaneous PSI stall rate so
+        // sudden stalls escalate without waiting for the 10 s moving average.
+        let eff_psi_some = psi_some.max(self.holt.inst_psi_some_pct);
         // TM_GOV_LEVEL pins the level (testing), like the other TM_* knobs.
-        let lvl = match std::env::var("TM_GOV_LEVEL").as_deref() {
+        let mut lvl = match std::env::var("TM_GOV_LEVEL").as_deref() {
             Ok("calm") => Level::Calm,
             Ok("elevated") => Level::Elevated,
             Ok("critical") => Level::Critical,
-            _ => level(&p, avail_pct, psi_some, self.level),
+            _ => level(&p, avail_pct, eff_psi_some, self.level),
         };
+        if std::env::var("TM_GOV_LEVEL").is_err() {
+            if let Some(pred) = self.holt.predictive_level(&p) {
+                if (pred == Level::Critical && lvl != Level::Critical)
+                    || (pred == Level::Elevated && lvl == Level::Calm)
+                {
+                    lvl = pred;
+                }
+            }
+        }
         if lvl != self.level {
             eprintln!(
-                "governor: {} -> {} ({avail_pct:.1}% avail, psi_some {psi_some:.1})",
+                "governor: {} -> {} ({avail_pct:.1}% avail, psi_some {eff_psi_some:.1})",
                 self.level.as_str(),
                 lvl.as_str()
             );
@@ -1749,7 +4462,7 @@ impl Governor {
             self.fc_guard = fc_guard;
         }
         let cpu_psi = cpu_psi_some();
-        let cpu_busy = app_nap_on && cpu_busy_next(self.cpu_busy, cpu_psi, &mode);
+        let cpu_busy = app_nap_on && !scx_on && cpu_busy_next(self.cpu_busy, cpu_psi, &mode);
         if cpu_busy != self.cpu_busy {
             eprintln!(
                 "governor: cpu qos {} (cpu pressure {cpu_psi:.0}%)",
@@ -1757,9 +4470,44 @@ impl Governor {
             );
             self.cpu_busy = cpu_busy;
         }
+        self.cpu_load = cpu_busy_next(self.cpu_load, cpu_psi, &mode);
+        self.io_psi = io_psi_some10();
+        self.io_delegated = io_delegated();
+        self.sched_ext_ops = crate::sys::read_sched_ext_ops();
+        if self.block_refresh == 0 {
+            let (dev, sched) = crate::sys::read_root_block_io();
+            if dev != self.root_blk_dev || sched != self.root_io_sched {
+                eprintln!(
+                    "governor: root disk {} scheduler {}",
+                    dev.as_deref().unwrap_or("unknown"),
+                    if sched.is_empty() { "unknown" } else { sched.as_str() }
+                );
+            }
+            self.root_blk_dev = dev;
+            self.root_io_sched = sched;
+            self.block_refresh = BLOCK_REFRESH_TICKS;
+        }
+        self.block_refresh -= 1;
+        // Frame guard GPU / CPU streaks (only read while it is switched on).
+        if lab.frame_guard {
+            let st = crate::cpu_times();
+            let cur = (st.0, st.1);
+            let cpu_pct = self.cpu_prev.and_then(|prev| cpu_util_pct(prev, cur));
+            self.cpu_prev = Some(cur);
+            self.fg_load.observe(gpu_busy_pct(), cpu_pct);
+        } else {
+            self.fg_load.reset();
+            self.cpu_prev = None;
+        }
         let topo = cpu_topology();
         let ecore = topo.map(|(pct, _)| pct);
         let desk = desktop();
+        let session_io_psi = read_cg_io_psi(&format!("{}/session.slice", user_root()));
+        let focus_io_psi = desk
+            .focus
+            .and_then(proc_cgroup)
+            .and_then(|(frel, _)| read_cg_io_psi(&frel));
+        let cap_io_psi = victim_io_psi(session_io_psi, focus_io_psi, self.io_psi);
         let ours_frozen: BTreeSet<String> = marker_units().into_iter().collect();
 
         let mut limited: Vec<(String, String, u64, u64)> = Vec::new(); // (unit, label, cur, high)
@@ -1775,7 +4523,12 @@ impl Governor {
         // Every live leaf's CPU target (NONE = leave alone), and the
         // demoted ones with their pids (for the status list).
         let mut targets: BTreeMap<String, QosTarget> = BTreeMap::new();
+        let mut idle_targets: BTreeSet<String> = BTreeSet::new();
+        let mut slack_targets: BTreeMap<u32, u64> = BTreeMap::new(); // pid -> target timerslack_ns
+        let mut io_targets: BTreeMap<String, IoTarget> = BTreeMap::new();
+        let io_psi = self.io_psi;
         let mut demoted: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut biggest_hog: Option<(u64, String)> = None;
 
         for rel in leaves() {
             let pids = procs(&rel);
@@ -1785,6 +4538,17 @@ impl Governor {
             live.insert(rel.clone());
             let comms: Vec<String> = pids.iter().map(|p| comm(*p)).collect();
             let (class, _, app_focused) = desk.facts(&rel, &pids, &comms);
+            let app_visible = desk.app_visible(&pids, &comms);
+            let rule = leaf_rule(&comms, &rules);
+            let browser_electron = is_browser_or_electron(&comms, &unit_of(&rel));
+            let stat = read_scope_stat(&rel);
+            {
+                let ls = self.scope_loop.entry(rel.clone()).or_default();
+                ls.observe(&stat, now);
+                if app_focused && stat.active_anon > 0 {
+                    ls.working_set_bytes = stat.active_anon;
+                }
+            }
             if app_focused {
                 self.last_focus.insert(rel.clone(), now);
                 if !(class == Class::Helper && lvl == Level::Critical) {
@@ -1795,25 +4559,121 @@ impl Governor {
                 continue;
             }
             let cur = read_u64(&rel, "memory.current");
+            let lbl = label(&rel, &pids);
+            if !app_focused && class != Class::Protected && rule != Some("pin") && cur >= p.min_leaf_bytes() {
+                if biggest_hog.as_ref().is_none_or(|(b, _)| cur > *b) {
+                    biggest_hog = Some((cur, lbl.clone()));
+                }
+            }
             let since = self.last_focus.get(&rel).copied().unwrap_or(self.started);
             let idle = now.duration_since(since);
+            let exempt_nap = rule == Some("pin") || comms.iter().any(|c| EXCLUDE_COMMS.contains(&c.as_str()));
 
             // CPU QoS target; applied after the loop, where the leaf's
             // group meets the other apps (see plan_cpu_weights).
-            let qos = if desk.blind || !app_nap_on {
+            let qos = if desk.blind || !app_nap_on || scx_on {
                 QosTarget::NONE
             } else {
                 let facts = QosFacts {
                     app_focused,
-                    app_visible: desk.app_visible(&pids, &comms),
-                    exempt_from_nap: comms.iter().any(|c| EXCLUDE_COMMS.contains(&c.as_str())),
+                    app_visible,
+                    exempt_from_nap: exempt_nap,
                     idle_s: idle.as_secs(),
                 };
-                qos_policy(class, lvl, cpu_busy, facts, &p, &mode, ecore)
+                let t = qos_policy(class, lvl, cpu_busy, facts, &p, &mode, ecore);
+                if t.cpu_weight == Some(CPU_WEIGHT_FOREGROUND) {
+                    QosTarget { cpu_weight: Some(focus_weight(lab.focus_boost)), ..t }
+                } else {
+                    t
+                }
             };
             targets.insert(rel.clone(), qos);
             if qos.cpu_weight.is_some_and(|w| w < 100) {
                 demoted.push((rel.clone(), pids.clone()));
+            }
+
+            // SCHED_IDLE (`cpu.idle=1`): batch under Critical, or long-napped
+            // hidden apps, when not pinned / visible / sched_ext.
+            if !desk.blind && app_nap_on && !scx_on && !exempt_nap && !app_focused && !app_visible {
+                let want_idle = (class == Class::Batch && lvl == Level::Critical)
+                    || (qos.cpu_weight == Some(CPU_WEIGHT_NAPPED)
+                        && idle.as_secs()
+                            >= if lvl == Level::Critical {
+                                p.idle_critical_s.saturating_mul(2)
+                            } else {
+                                p.idle_elevated_s.saturating_mul(2)
+                            });
+                if want_idle {
+                    idle_targets.insert(rel.clone());
+                }
+            }
+
+            // Rootless UserNS timerslack_ns coalescing for hidden background
+            // Browser/Electron or napped scopes (works rootlessly on Chromium/
+            // Electron sandboxed renderers & Flatpak/bwrap!).
+            if !desk.blind && app_nap_on && !exempt_nap && !app_focused && !app_visible {
+                let napped = qos.cpu_weight == Some(CPU_WEIGHT_NAPPED);
+                let want_slack = timerslack_want(lab.timerslack, napped, browser_electron, lvl, idle.as_secs(), &p);
+                if let Some(ns) = want_slack {
+                    for &pid in &pids {
+                        if let Ok(p32) = u32::try_from(pid) {
+                            slack_targets.insert(p32, ns);
+                        }
+                    }
+                }
+            }
+
+            // I/O QoS: background disk hogs (and disk-active background
+            // scopes under contention) run in the idle I/O class.
+            let io_never = app_focused || class == Class::Protected || exempt_nap;
+            if io_never {
+                self.io_track.remove(&rel);
+            } else if lab.io_qos && !desk.blind {
+                let mut own: Option<Vec<u32>> = None;
+                let (sample, wsample) = io_sample(&rel, &pids, &mut own);
+                let tr = self.io_track.entry(rel.clone()).or_default();
+                tr.observe(sample, now);
+                tr.observe_writes(wsample, now);
+                let f = IoFacts {
+                    focused: app_focused,
+                    protected: false,
+                    visible: app_visible,
+                    other_focused: desk.focus.is_some(),
+                    hammering: tr.hammering(),
+                    active: tr.rate_bps >= IO_ACTIVE_BPS,
+                    held: self.lab.io_held(&rel),
+                };
+                if io_qos_want(true, f, io_psi, lvl) {
+                    let mb_s = (tr.rate_bps / MIB as f64).round() as u64;
+                    let reason = if f.hammering {
+                        format!("disk {mb_s} MB/s")
+                    } else if io_psi >= IO_PSI_QOS {
+                        format!("io pressure {io_psi:.1}%")
+                    } else {
+                        lvl.as_str().to_string()
+                    };
+                    // io.max write cap: only with the io controller delegated,
+                    // a known physical root disk, and real desktop victim
+                    // I/O contention (not the writer's own dirty-page iowait).
+                    let cap_allowed = !self.lab.io_max_in_cooldown() || cap_io_psi >= IO_PSI_IO_MAX_SEVERE;
+                    let io_max = match self.root_blk_dev.as_deref() {
+                        Some(dev)
+                            if self.io_delegated
+                                && cap_allowed
+                                && io_max_want(&self.root_io_sched, cap_io_psi, lvl, tr.writes_hammering()) =>
+                        {
+                            Some(dev.to_string())
+                        }
+                        _ => None,
+                    };
+                    let io_max_reason =
+                        format!("{} desktop io psi {:.0}%", self.root_io_sched, cap_io_psi).trim_start().to_string();
+                    let own = own.unwrap_or_else(|| own_pids(&pids, IOPRIO_PIDS_PER_SCOPE));
+                    io_targets.insert(
+                        rel.clone(),
+                        IoTarget { pids: own, label: lbl.clone(), reason, mb_s, io_max, io_max_reason },
+                    );
+                }
             }
 
             let high = read_high(&rel);
@@ -1833,35 +4693,60 @@ impl Governor {
                 continue;
             }
             let pol = if fc_guard {
-                Policy { squeeze: false, reclaim: calm_filecache_reclaim(class, app_focused, &p) }
+                if rule == Some("pin") || (app_visible && !app_focused && rule != Some("eager")) {
+                    Policy { squeeze: false, reclaim: None }
+                } else {
+                    Policy { squeeze: false, reclaim: calm_filecache_reclaim(class, app_focused, &p) }
+                }
             } else {
-                policy(class, lvl, app_focused, &p)
+                let ctx = PolicyCtx {
+                    class,
+                    level: lvl,
+                    app_focused,
+                    app_visible,
+                    browser_electron,
+                    rule,
+                    inactive_anon: stat.inactive_anon,
+                };
+                policy_v2(&ctx, &p)
             };
             // Blind: only releases are safe.
             if let (Some(r), false) = (pol.reclaim, desk.blind) {
                 if idle.as_secs() >= r.min_idle_s {
-                    cands.push(Cand { rel: rel.clone(), cur, psi, idle, pol: r });
+                    cands.push(Cand {
+                        rel: rel.clone(),
+                        name: lbl.clone(),
+                        cur,
+                        psi,
+                        idle,
+                        rank: desk.mru_rank(&pids, &comms),
+                        stat,
+                        focused_browser: app_focused && browser_electron,
+                        eager: rule == Some("eager"),
+                        pol: r,
+                    });
                 }
             }
             let squeeze = !desk.blind && pol.squeeze;
             if !squeeze && !ours {
                 continue;
             }
-            // Leaving an eligible class (e.g. the user focused it): free it
-            // at once, the user is waiting on it. Helpers are never squeezed
-            // (a throttled renderer livelocks the browser).
+            // Leaving an eligible class (e.g. the user focused or pinned it):
+            // free it at once, the user is waiting on it. Helpers are never
+            // squeezed (a throttled renderer livelocks the browser).
             let action = if ours
-                && matches!(class, Class::Foreground | Class::Interactive | Class::Helper | Class::Protected)
+                && (rule == Some("pin")
+                    || matches!(class, Class::Foreground | Class::Interactive | Class::Helper | Class::Protected))
             {
                 HighAction::Release
             } else {
                 let peak = self.peak(&rel, cur, now);
-                next_high(cur, high, lvl, squeeze, psi, peak, &p)
+                next_high_v2(cur, high, lvl, squeeze, psi, peak, &stat, &p)
             };
             match action {
                 HighAction::Keep => {
                     if let Some(h) = high {
-                        limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                        limited.push((unit_of(&rel), lbl, cur, h));
                     }
                 }
                 HighAction::Set(v) => {
@@ -1884,22 +4769,23 @@ impl Governor {
                             self.saved.remove(&rel);
                         }
                         if let Some(h) = high.filter(|_| ours) {
-                            limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                            limited.push((unit_of(&rel), lbl, cur, h));
                         }
                         continue;
                     }
                     if !ours {
                         eprintln!(
                             "governor: limiting {} ({}, {} MB) at {} MB [{}]",
-                            label(&rel, &pids),
+                            lbl,
                             unit_of(&rel),
                             cur / MIB,
                             v / MIB,
                             lvl.as_str()
                         );
+                        push_event(&mut self.events, "throttle", &lbl, v / MIB, lvl.as_str());
                     }
                     if write_high(&rel, &v.to_string()) {
-                        limited.push((unit_of(&rel), label(&rel, &pids), cur, v));
+                        limited.push((unit_of(&rel), lbl, cur, v));
                     } else {
                         if let Some(p) = prev {
                             self.saved.insert(rel.clone(), p);
@@ -1908,7 +4794,7 @@ impl Governor {
                         }
                         let _ = self.persist();
                         if let Some(h) = high.filter(|_| ours) {
-                            limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                            limited.push((unit_of(&rel), lbl, cur, h));
                         }
                     }
                 }
@@ -1921,21 +4807,49 @@ impl Governor {
                     if write_high(&rel, &orig) {
                         self.saved.remove(&rel);
                         let _ = self.persist();
-                        eprintln!("governor: released {} ({})", label(&rel, &pids), unit_of(&rel));
+                        eprintln!("governor: released {} ({})", lbl, unit_of(&rel));
                     } else if let Some(h) = high {
-                        limited.push((unit_of(&rel), label(&rel, &pids), cur, h));
+                        limited.push((unit_of(&rel), lbl, cur, h));
                     }
                 }
             }
         }
         // CPU QoS: each weight goes where its group meets the other apps.
         let app_slice = format!("{}/app.slice", user_root());
-        let plan = plan_cpu_weights(&targets, &app_slice);
-        let applied = self.apply_qos_plan(&plan, &app_slice);
+        let plan = if scx_on { BTreeMap::new() } else { plan_cpu_weights(&targets, &app_slice) };
+        let applied = self.apply_qos_plan(&plan, &idle_targets, &app_slice);
+        // Rootless UserNS timerslack_ns coalescing on hidden Browser/Electron renderers.
+        self.apply_timerslack(&slack_targets);
+        // Performance Lab: I/O QoS, frame guard, focus boost.
+        let mut live_lab = LiveLab { persist: true };
+        if lab.io_qos {
+            self.lab.io_sync(&mut live_lab, &io_targets, &mut self.events);
+            self.lab.io_max_calm_tick(&mut live_lab, cap_io_psi);
+        } else if !self.lab.saved_io_prio.is_empty()
+            || !self.lab.saved_ioprio_pids.is_empty()
+            || !self.lab.saved_io_max.is_empty()
+            || !self.lab.saved_io_ctrl.is_empty()
+            || self.lab.io_qos_count() > 0
+        {
+            let n = self.lab.io_release_all(&mut live_lab);
+            eprintln!("governor: I/O QoS off, restored {n} I/O priorit(ies) / io.max cap(s)");
+        }
+        if !lab.io_qos {
+            self.io_track.clear();
+        }
+        let (fg_load, fg_calm, fg_reason) = frame_guard_inputs(self.cpu_load, cpu_psi, lvl, io_psi, &self.fg_load);
+        self.lab
+            .frame_guard_tick(&mut live_lab, lab.frame_guard, fg_load, fg_calm, &fg_reason, now, &mut self.events);
+        let fg_app = desk.focus_comm.clone().unwrap_or_default();
+        let fb_busy = self.cpu_load && desk.focus.is_some();
+        self.lab
+            .focus_boost_tick(&mut live_lab, lab.focus_boost, fb_busy, &fg_app, now, &mut self.events);
         // Heterogeneous P+E CPUs: keep session.slice threads (compositor + shell)
         // above E-core capacity via sched_setattr(2) when permitted by pref and
         // topology (auto-skipped on <= 2 P-core SoCs such as MacBook Neo / A18 Pro).
-        self.apply_session_task_uclamp(session_uclamp_target(&session_boost_mode, topo));
+        // Under sched_ext the BPF scheduler places threads itself: never fight
+        // it with per-thread uclamp (memory, I/O and timer knobs still run).
+        self.apply_session_task_uclamp(if scx_on { None } else { session_uclamp_target(&session_boost_mode, topo) });
         // (unit, label, weight, uclamp) of the leaves a demotion covers.
         let mut napped: Vec<(String, String, u64, Option<u32>)> = Vec::new();
         for (rel, pids) in &demoted {
@@ -1953,60 +4867,157 @@ impl Governor {
         // Cgroups that vanished (scope ended) take their settings with them.
         self.saved.retain(|k, _| live.contains(k));
         self.saved_cpu.retain(|k, _| still_there(k));
+        self.saved_cpu_idle.retain(|k, _| still_there(k));
         self.saved_uclamp.retain(|k, _| still_there(k));
         self.saved_uclamp_min.retain(|k, _| still_there(k));
         self.saved_ctrl.retain(|k| still_there(k));
         self.last_focus.retain(|k, _| live.contains(k));
         self.idle_reclaimed.retain(|k, _| live.contains(k));
         self.recent_peak.retain(|k, _| live.contains(k));
+        self.scope_loop.retain(|k, _| live.contains(k));
+        self.io_track.retain(|k, _| live.contains(k));
+        self.lab.io_retain(&live);
 
-        // Proactive reclaim: batch work and helpers first, then idle apps;
-        // longest idle, then biggest.
-        cands.sort_by_key(|c| (c.pol.prio, std::cmp::Reverse(c.idle.as_secs() / 60), std::cmp::Reverse(c.cur)));
+        // Proactive reclaim: batch/helper first, then MRU-oldest / longest-idle /
+        // biggest cold `inactive_anon`.
+        cands.sort_by_key(|c| {
+            (
+                c.pol.prio,
+                std::cmp::Reverse(c.idle.as_secs() / 60),
+                std::cmp::Reverse(c.rank),
+                std::cmp::Reverse(c.stat.inactive_anon.max(c.cur / 4)),
+            )
+        });
         for c in cands {
             if budget == 0 {
                 break;
+            }
+            let in_backoff = self.scope_loop.get(&c.rel).is_some_and(|s| s.in_backoff(now));
+            let in_incomp = self.scope_loop.get(&c.rel).is_some_and(|s| s.in_incomp_cooldown(now));
+            if in_backoff || (in_incomp && lvl != Level::Critical) {
+                continue;
             }
             // Calm/Elevated proactive reclaim only targets fast zram headroom
             // (never spilling to disk swapfile); Critical still allows full swap
             // so the emergency safety net can prevent OOM lockups.
             let avail_swp = if lvl == Level::Critical { free_swp } else { proactive_swp };
-            if !crate::reclaim_possible(c.pol.swappiness, avail_swp) {
+            let can_anon = crate::reclaim_possible(c.pol.swappiness, avail_swp);
+            if !can_anon {
+                // Zram-full fallback: instead of silently doing nothing while zram is full,
+                // reclaim cold inactive_file via `swappiness=0` (0 bytes to disk swap!).
+                if lvl != Level::Calm && !c.focused_browser && c.stat.inactive_file >= 64 * MIB {
+                    let fchunk = (c.stat.inactive_file / 2)
+                        .min(RECLAIM_CHUNK_ELEVATED)
+                        .min(budget);
+                    if fchunk >= 8 * MIB {
+                        let r = cg_reclaim_file_only(&c.rel, fchunk);
+                        if r.freed >= MIB {
+                            push_event(&mut self.events, "filecache", &c.name, r.freed / MIB, "zram full");
+                        }
+                        budget = budget.saturating_sub(fchunk);
+                    }
+                }
                 continue;
             }
             let done = self.idle_reclaimed.get(&c.rel).copied().unwrap_or(0);
+            let cap_base = if c.eager {
+                p.idle_cap(c.cur, lvl).saturating_mul(3) / 2
+            } else {
+                p.idle_cap(c.cur, lvl)
+            };
             let left = if c.pol.per_idle_cap {
-                p.idle_cap(c.cur, lvl).saturating_sub(done).min(budget)
+                cap_base.saturating_sub(done).min(budget)
             } else {
                 budget
             };
-            let chunk = reclaim_chunk(c.cur, c.psi, left, lvl, c.pol.gentle, &p);
+            let base_chunk = reclaim_chunk(c.cur, c.psi, left, lvl, c.pol.gentle, &p);
+            let chunk = self
+                .scope_loop
+                .get(&c.rel)
+                .map(|ls| ls.bound_chunk(base_chunk, &c.stat, lvl, c.focused_browser, left))
+                .unwrap_or(base_chunk);
             if chunk == 0 {
                 continue;
             }
+            let z_before = zram_mm_bytes();
+            let res = cg_reclaim(&c.rel, chunk, c.pol.swappiness);
+            let z_after = zram_mm_bytes();
+            let after_stat = read_scope_stat(&c.rel);
+            self.scope_loop.entry(c.rel.clone()).or_default().on_reclaim_result(
+                &c.stat,
+                &after_stat,
+                z_before,
+                z_after,
+                res.swapped,
+                now,
+            );
             // EAGAIN (could not reclaim it all) is normal; count what really
             // went to swap/zram, not dropped file cache.
-            self.reclaimed_total += cg_reclaim(&c.rel, chunk, c.pol.swappiness).swapped;
+            self.reclaimed_total += res.swapped;
+            if res.swapped >= 4 * MIB {
+                let reason = if c.focused_browser {
+                    "cold tabs".to_string()
+                } else if c.idle.as_secs() >= 60 {
+                    format!("idle {}m", c.idle.as_secs() / 60)
+                } else {
+                    lvl.as_str().to_string()
+                };
+                push_event(&mut self.events, "compress", &c.name, res.swapped / MIB, &reason);
+            }
             if c.pol.per_idle_cap {
                 *self.idle_reclaimed.entry(c.rel.clone()).or_insert(0) += chunk;
             }
             budget = budget.saturating_sub(chunk);
         }
+
+        // Compute optional 1-verb Smart Nudge (`zram_full` or `runway`).
+        let hog_name = biggest_hog.map(|(_, n)| n).unwrap_or_default();
+        let disk_swp = disk_swap_used_mb();
+        let comp = comp_stats();
+        let zram_full = comp.as_ref().is_some_and(|c| c.kind == "zram" && c.cap_mb > 0 && c.free_mb <= 64);
+        self.nudge = if (zram_full && (disk_swp >= 256 || lvl != Level::Calm))
+            || (disk_swp >= 1024 && lvl == Level::Critical)
+        {
+            json!({
+                "kind": "zram_full",
+                "mb": disk_swp,
+                "app": crate::cap_str(&hog_name)
+            })
+        } else if let Some(tte) = self.holt.tte_critical_s(&p).filter(|&t| t < 15.0 && self.holt.trend_mb_s < -64.0) {
+            json!({
+                "kind": "runway",
+                "secs": tte.round().max(1.0) as u64,
+                "app": crate::cap_str(&hog_name)
+            })
+        } else {
+            Value::Null
+        };
+
         self.write_status(&limited, &napped, true);
     }
 
     /// Apply a CPU plan (node -> target): restore what is no longer
     /// targeted, switch the cpu controller on where a node inside
-    /// `app_slice` cannot be weighted yet, write the weights and clamps.
+    /// `app_slice` cannot be weighted yet, write the weights, clamps, and `cpu.idle`.
     /// Returns node -> (weight, uclamp) actually in force.
     fn apply_qos_plan(
         &mut self,
         plan: &BTreeMap<String, QosTarget>,
+        idle_targets: &BTreeSet<String>,
         app_slice: &str,
     ) -> BTreeMap<String, (u64, Option<u32>)> {
         let stale: Vec<String> = self.saved_cpu.keys().filter(|k| !plan.contains_key(*k)).cloned().collect();
         for rel in stale {
             self.apply_cpu_weight(&rel, None);
+        }
+        let stale_idle: Vec<String> = self
+            .saved_cpu_idle
+            .keys()
+            .filter(|k| !idle_targets.contains(*k))
+            .cloned()
+            .collect();
+        for rel in stale_idle {
+            self.apply_cpu_idle(&rel, false);
         }
         let stale: Vec<String> = self
             .saved_uclamp
@@ -2033,7 +5044,19 @@ impl Governor {
             let uclamp = self.apply_uclamp_max(node, t.uclamp_max_pct);
             applied.insert(node.clone(), (weight, uclamp));
         }
-        if plan.is_empty() && self.saved_cpu.is_empty() && self.saved_uclamp.is_empty() {
+        for node in idle_targets {
+            let parent = parent_of(node);
+            if read_cpu_idle(node).is_none() && (parent == app_slice || parent.starts_with(&prefix)) {
+                self.enable_cpu_controller(parent);
+            }
+            let _ = self.apply_cpu_idle(node, true);
+        }
+        if plan.is_empty()
+            && idle_targets.is_empty()
+            && self.saved_cpu.is_empty()
+            && self.saved_cpu_idle.is_empty()
+            && self.saved_uclamp.is_empty()
+        {
             self.qos_idle_ticks = self.qos_idle_ticks.saturating_add(1);
             if self.qos_idle_ticks >= QOS_IDLE_TICKS && !self.saved_ctrl.is_empty() {
                 let mut rem = BTreeSet::new();
@@ -2056,6 +5079,156 @@ impl Governor {
             self.qos_idle_ticks = 0;
         }
         applied
+    }
+
+    fn apply_cpu_idle(&mut self, rel: &str, want_idle: bool) -> bool {
+        let Some(live) = read_cpu_idle(rel) else {
+            if self.saved_cpu_idle.remove(rel).is_some() {
+                let _ = self.persist();
+            }
+            return false;
+        };
+        let ours = match self.saved_cpu_idle.get(rel) {
+            Some((_, w)) => live == *w,
+            None => false,
+        };
+        if !ours && self.saved_cpu_idle.remove(rel).is_some() {
+            let _ = self.persist();
+        }
+        if !want_idle {
+            if ours {
+                if let Some((orig, _)) = self.saved_cpu_idle.get(rel).cloned() {
+                    if write_cpu_idle(rel, &orig) {
+                        self.saved_cpu_idle.remove(rel);
+                        let _ = self.persist();
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if ours && live == 1 {
+            return true;
+        }
+        if !ours && live != 0 {
+            return false;
+        }
+        let prev = self.saved_cpu_idle.get(rel).cloned();
+        let orig = prev.as_ref().map(|(o, _)| o.clone()).unwrap_or_else(|| live.to_string());
+        self.saved_cpu_idle.insert(rel.to_string(), (orig, 1));
+        if !self.persist() {
+            if let Some(p) = prev {
+                self.saved_cpu_idle.insert(rel.to_string(), p);
+            } else {
+                self.saved_cpu_idle.remove(rel);
+            }
+            return false;
+        }
+        if write_cpu_idle(rel, "1") {
+            true
+        } else {
+            if let Some(p) = prev {
+                self.saved_cpu_idle.insert(rel.to_string(), p);
+            } else {
+                self.saved_cpu_idle.remove(rel);
+            }
+            let _ = self.persist();
+            false
+        }
+    }
+
+    /// Rootless UserNS `timerslack_ns` coalescing for background Electron/Chromium
+    /// renderers and napped scopes. Records exact `"pid:tid:start"` ownership BEFORE
+    /// writing, caches `EPERM` failures so non-userns threads are probed once.
+    fn apply_timerslack(&mut self, targets: &BTreeMap<u32, u64>) {
+        // 1. Restore any previously owned TID whose pid is no longer targeted.
+        let mut stale: OwnedSlack = BTreeMap::new();
+        for (k, &v) in &self.saved_timerslack_tids {
+            if let Some((pid, _, _)) = parse_tid_key(k) {
+                if !targets.contains_key(&pid) {
+                    stale.insert(k.clone(), v);
+                }
+            } else {
+                stale.insert(k.clone(), v);
+            }
+        }
+        if !stale.is_empty() {
+            let (_, rem) = release_timerslack_tids(&stale);
+            for k in stale.keys() {
+                if !rem.contains_key(k) {
+                    self.saved_timerslack_tids.remove(k);
+                }
+            }
+            let _ = self.persist();
+        }
+        if targets.is_empty() {
+            self.timerslack_failed.clear();
+            return;
+        }
+        // Prune dead failed entries lazily when cache grows.
+        if self.timerslack_failed.len() > 2048 {
+            self.timerslack_failed
+                .retain(|k| parse_tid_key(k).is_some_and(|(p, t, s)| thread_start_time(p, t) == Some(s)));
+        }
+        let mut pending: Vec<(String, u32, u32, u64, u64, Option<(u64, u64)>)> = Vec::new();
+        for (&pid, &want_ns) in targets {
+            if self.saved_timerslack_tids.len() + pending.len() >= 512 {
+                break;
+            }
+            let Some(start) = thread_start_time(pid, pid) else {
+                continue;
+            };
+            let key = format!("{pid}:{pid}:{start}");
+            if self.timerslack_failed.contains(&key) {
+                continue;
+            }
+            let Some(cur) = read_timerslack_ns(pid, pid) else {
+                self.timerslack_failed.insert(key);
+                continue;
+            };
+            let prev = self.saved_timerslack_tids.get(&key).copied();
+            let ours = prev.is_some_and(|(_, w)| cur == w);
+            if !ours && prev.is_some() {
+                self.saved_timerslack_tids.remove(&key);
+            }
+            if (ours && cur == want_ns) || (!ours && cur >= want_ns) {
+                continue;
+            }
+            let rollback = if ours { prev } else { None };
+            let orig = rollback.map(|(o, _)| o).unwrap_or(cur);
+            pending.push((key, pid, pid, orig, want_ns, rollback));
+        }
+        if pending.is_empty() {
+            return;
+        }
+        for (key, _, _, orig, want_ns, _) in &pending {
+            self.saved_timerslack_tids.insert(key.clone(), (*orig, *want_ns));
+        }
+        if !self.persist() {
+            for (key, _, _, _, _, prev) in pending {
+                if let Some(p) = prev {
+                    self.saved_timerslack_tids.insert(key, p);
+                } else {
+                    self.saved_timerslack_tids.remove(&key);
+                }
+            }
+            return;
+        }
+        let mut any_failed = false;
+        for (key, pid, tid, _, want_ns, prev) in pending {
+            if !write_timerslack_ns(pid, tid, want_ns) {
+                any_failed = true;
+                self.timerslack_failed.insert(key.clone());
+                if let Some(p) = prev {
+                    self.saved_timerslack_tids.insert(key, p);
+                } else {
+                    self.saved_timerslack_tids.remove(&key);
+                }
+            }
+        }
+        if any_failed {
+            let _ = self.persist();
+        }
     }
 
     /// Make `rel`'s children weightable: switch the cpu controller on in its
@@ -2331,10 +5504,13 @@ impl Governor {
         let mut v = read_state();
         v["saved"] = saved_json(&self.saved);
         v["saved_cpu"] = saved_json(&self.saved_cpu);
+        v["saved_cpu_idle"] = saved_json(&self.saved_cpu_idle);
         v["saved_uclamp"] = saved_str_json(&self.saved_uclamp);
         v["saved_uclamp_min"] = saved_str_json(&self.saved_uclamp_min);
         v["saved_session_uclamp_tids"] = saved_tids_json(&self.saved_session_tids);
+        v["saved_timerslack_tids"] = saved_slack_json(&self.saved_timerslack_tids);
         v["saved_ctrl"] = ctrl_json(&self.saved_ctrl);
+        self.lab.write_into(&mut v);
         write_state(&v)
     }
 
@@ -2363,23 +5539,44 @@ impl Governor {
                 })
             })
             .collect();
+        let evs: Vec<Value> = self.events.iter().map(GovEvent::to_json).collect();
+        let (stall_some_ms, stall_full_ms) = self.holt.stall_ms_5m();
         let prev = read_state();
         let mut v = json!({
             "level": self.level.as_str(),
             "enabled": enabled,
             "saved": saved,
             "saved_cpu": saved_json(&self.saved_cpu),
+            "saved_cpu_idle": saved_json(&self.saved_cpu_idle),
             "saved_uclamp": saved_str_json(&self.saved_uclamp),
             "saved_uclamp_min": saved_str_json(&self.saved_uclamp_min),
             "saved_session_uclamp_tids": saved_tids_json(&self.saved_session_tids),
+            "saved_timerslack_tids": saved_slack_json(&self.saved_timerslack_tids),
             "saved_ctrl": ctrl_json(&self.saved_ctrl),
             "limited": lim,
             "napped": nap,
+            "events": evs,
+            "stall_ms_5m": json!({"some": stall_some_ms, "full": stall_full_ms}),
+            "nudge": self.nudge.clone(),
+            "timerslack_count": self.saved_timerslack_tids.len() as u64,
+            "cpu_idle_count": self.saved_cpu_idle.len() as u64,
+            "sched_ext": sched_ext_active(),
             "filecache_guard": self.fc_guard,
             "refault_mb_s": (self.refault_rate * 10.0).round() / 10.0,
             "cpu_busy": self.cpu_busy,
             "reclaimed_mb": self.reclaimed_total / MIB,
+            "io_qos_count": self.lab.io_qos_count(),
+            "io_psi_some10": round2(self.io_psi),
+            "frame_guard_active": self.lab.frame_guard_active,
+            "focus_boost_active": self.lab.focus_boost_active,
+            "io_delegated": self.io_delegated,
+            "btrfs_root": self.btrfs_root,
+            "root_io_sched": self.root_io_sched.clone(),
+            "io_max_count": self.lab.io_max_count(),
+            "sched_ext_ops": self.sched_ext_ops.clone(),
+            "frame_guard_reason": self.lab.frame_guard_reason.clone(),
         });
+        self.lab.write_into(&mut v);
         if let Some(low) = prev.get("saved_low").filter(|m| m.as_object().is_some_and(|o| !o.is_empty())) {
             v["saved_low"] = low.clone();
         }
@@ -2428,6 +5625,7 @@ pub fn reclaim_sweep(aggressive: bool) -> ReclaimResult {
         Some(f) => f,
         None => return res,
     };
+    let rules = mem_rules();
     let mut cands: Vec<(String, u64)> = Vec::new();
     for rel in leaves() {
         if Instant::now() >= deadline {
@@ -2438,6 +5636,9 @@ pub fn reclaim_sweep(aggressive: bool) -> ReclaimResult {
             continue;
         }
         let comms: Vec<String> = pids.iter().map(|p| comm(*p)).collect();
+        if leaf_rule(&comms, &rules) == Some("pin") {
+            continue;
+        }
         let (class, _, _) = desk.facts(&rel, &pids, &comms);
         let cur = read_u64(&rel, "memory.current");
         if cur >= p.min_leaf_bytes() && sweep_eligible(class, aggressive) {
@@ -2548,6 +5749,30 @@ pub fn cmd_explain() {
         cpu_psi_some(),
         ecore_uclamp_pct().map(|v| format!("{v}%")).unwrap_or_else(|| "homogeneous CPUs".into()),
     );
+    let lab = LabPrefs::current();
+    let onoff = |b: bool| if b { "on" } else { "off" };
+    println!(
+        "performance lab: io qos {} ({} scope(s) idle, io pressure {:.2}%, io controller {}, btrfs root {})  timerslack {}  frame guard {} ({})  focus boost {} ({})",
+        onoff(lab.io_qos),
+        st["io_qos_count"].as_u64().unwrap_or(0),
+        io_psi_some10(),
+        if io_delegated() { "delegated" } else { "not delegated: per-process ioprio" },
+        if btrfs_root() { "yes" } else { "no" },
+        onoff(lab.timerslack),
+        onoff(lab.frame_guard),
+        if st["frame_guard_active"].as_bool().unwrap_or(false) { "active" } else { "idle" },
+        onoff(lab.focus_boost),
+        if st["focus_boost_active"].as_bool().unwrap_or(false) { "performance profile held" } else { "idle" },
+    );
+    let (rdev, rsched) = crate::sys::read_root_block_io();
+    println!(
+        "root disk: {} (scheduler {})  io.max caps: {}  sched_ext: {}  frame guard reason: {}",
+        rdev.as_deref().unwrap_or("unknown"),
+        if rsched.is_empty() { "unknown" } else { rsched.as_str() },
+        st["saved_io_max"].as_object().map(|m| m.len()).unwrap_or(0),
+        crate::sys::read_sched_ext_ops().unwrap_or_else(|| "off".into()),
+        st["frame_guard_reason"].as_str().unwrap_or("none"),
+    );
     let root = format!("{}/", user_root());
     let short = |k: &str| k.strip_prefix(&root).unwrap_or(k).to_string();
     for (k, v) in load_saved_u64(&st, "saved_cpu", "100") {
@@ -2555,6 +5780,9 @@ pub fn cmd_explain() {
     }
     for k in load_saved_ctrl(&st) {
         println!("  cpu controller switched on in {}", short(&k));
+    }
+    for k in load_saved_io_ctrl(&st) {
+        println!("  io controller switched on in {}", short(&k));
     }
     let desk = desktop();
     println!(
@@ -2651,6 +5879,12 @@ pub fn cmd_explain() {
 }
 
 /// Governor status JSON for `state` (written by the watch daemon).
+/// A blk-mq scheduler name as `/sys/block/*/queue/scheduler` prints it
+/// (`""` = unknown).
+fn valid_sched_name(s: &str) -> bool {
+    s.len() <= 32 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
 pub fn status_json() -> String {
     let v = read_state();
     // Only the fields the UI renders, re-validated.
@@ -2690,15 +5924,70 @@ pub fn status_json() -> String {
         .as_str()
         .filter(|l| matches!(*l, "calm" | "elevated" | "critical"))
         .unwrap_or("calm");
+    let evs: Vec<Value> = v["events"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .take(EVENT_RING_MAX)
+                .map(|e| {
+                    json!({
+                        "ts": e["ts"].as_u64().unwrap_or(0),
+                        "kind": crate::cap_str(e["kind"].as_str().unwrap_or("")),
+                        "app": crate::cap_str(e["app"].as_str().unwrap_or("")),
+                        "mb": e["mb"].as_u64().unwrap_or(0),
+                        "reason": crate::cap_str(e["reason"].as_str().unwrap_or(""))
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let stall_some = v.get("stall_ms_5m").and_then(|s| s["some"].as_u64()).unwrap_or(0);
+    let stall_full = v.get("stall_ms_5m").and_then(|s| s["full"].as_u64()).unwrap_or(0);
+    let nudge = v
+        .get("nudge")
+        .and_then(|n| n.as_object())
+        .and_then(|o| {
+            let kind = o.get("kind").and_then(Value::as_str)?;
+            if !matches!(kind, "zram_full" | "runway") {
+                return None;
+            }
+            let app = crate::cap_str(o.get("app").and_then(Value::as_str).unwrap_or(""));
+            if kind == "zram_full" {
+                Some(json!({"kind": kind, "mb": o.get("mb").and_then(Value::as_u64).unwrap_or(0), "app": app}))
+            } else {
+                Some(json!({"kind": kind, "secs": o.get("secs").and_then(Value::as_u64).unwrap_or(0), "app": app}))
+            }
+        })
+        .unwrap_or(Value::Null);
     json!({
         "level": level,
         "enabled": v["enabled"].as_bool().unwrap_or(true),
         "limited": lim,
         "napped": nap,
+        "events": evs,
+        "stall_ms_5m": json!({"some": stall_some, "full": stall_full}),
+        "nudge": nudge,
+        "timerslack_count": v["timerslack_count"].as_u64().unwrap_or(0),
+        "cpu_idle_count": v["cpu_idle_count"].as_u64().unwrap_or(0),
+        "sched_ext": v["sched_ext"].as_bool().unwrap_or(false),
         "filecache_guard": v["filecache_guard"].as_bool().unwrap_or(false),
         "refault_mb_s": v["refault_mb_s"].as_f64().filter(|r| r.is_finite()).unwrap_or(0.0).clamp(0.0, 1e6),
         "cpu_busy": v["cpu_busy"].as_bool().unwrap_or(false),
-        "reclaimed_mb": v["reclaimed_mb"].as_u64().unwrap_or(0)
+        "reclaimed_mb": v["reclaimed_mb"].as_u64().unwrap_or(0),
+        "io_qos_count": v["io_qos_count"].as_u64().unwrap_or(0).min(4096),
+        "io_psi_some10": round2(v["io_psi_some10"].as_f64().filter(|r| r.is_finite()).unwrap_or(0.0).clamp(0.0, 100.0)),
+        "frame_guard_active": v["frame_guard_active"].as_bool().unwrap_or(false),
+        "focus_boost_active": v["focus_boost_active"].as_bool().unwrap_or(false),
+        "io_delegated": v["io_delegated"].as_bool().unwrap_or(false),
+        "btrfs_root": v["btrfs_root"].as_bool().unwrap_or(false),
+        "root_io_sched": v["root_io_sched"].as_str().filter(|s| valid_sched_name(s)).unwrap_or(""),
+        "io_max_count": v["io_max_count"].as_u64().unwrap_or(0).min(4096),
+        "sched_ext_ops": v["sched_ext_ops"]
+            .as_str()
+            .and_then(|o| crate::sys::parse_sched_ext_ops(Some("enabled"), Some(o)))
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "frame_guard_reason": v["frame_guard_reason"].as_str().map(|r| Value::from(crate::cap_str(r))).unwrap_or(Value::Null)
     })
     .to_string()
 }
@@ -3316,5 +6605,1506 @@ mod tests {
         // Round-trip serialization through governor.json format.
         let j = json!({"saved_session_uclamp_tids": saved_tids_json(&rem)});
         assert_eq!(load_saved_session_tids(&j), rem);
+    }
+
+    #[test]
+    fn v05_scope_stat_and_browser_electron_policy_v2() {
+        let stat = parse_memory_stat(
+            "anon 2147483648\ninactive_anon 1073741824\nactive_anon 1073741824\n\
+             file 536870912\ninactive_file 268435456\n\
+             workingset_refault_anon 12\nworkingset_restore_anon 3\n\
+             pgscan_proactive 500\npgsteal_proactive 420\n",
+        );
+        assert_eq!(stat.anon, 2048 * MIB);
+        assert_eq!(stat.inactive_anon, 1024 * MIB);
+        assert_eq!(stat.active_anon, 1024 * MIB);
+        assert_eq!(stat.inactive_file, 256 * MIB);
+        assert_eq!((stat.refault_anon, stat.restore_anon), (12, 3));
+        assert_eq!((stat.pgscan_proactive, stat.pgsteal_proactive), (500, 420));
+
+        assert!(is_browser_or_electron(&["chrome".into()], "app-x.scope"));
+        assert!(is_browser_or_electron(&["t3code".into()], "app-x.scope"));
+        assert!(is_browser_or_electron(&[], "omarchy-browser-prewarm.service"));
+        assert!(!is_browser_or_electron(&["rustc".into()], "cargo-build.scope"));
+
+        let p = p16();
+        // Bug W3 fix: visible unfocused monitor-2 app is NOT reclaimed at Elevated.
+        let vis = policy_v2(
+            &PolicyCtx {
+                class: Class::Interactive,
+                level: Level::Elevated,
+                app_focused: false,
+                app_visible: true,
+                browser_electron: false,
+                rule: None,
+                inactive_anon: 512 * MIB,
+            },
+            &p,
+        );
+        assert!(vis.reclaim.is_none());
+
+        // Focused Browser/Electron with >= 384 MiB cold inactive_anon gets gentle cold-tab reclaim.
+        let foc_br = policy_v2(
+            &PolicyCtx {
+                class: Class::Foreground,
+                level: Level::Elevated,
+                app_focused: true,
+                app_visible: true,
+                browser_electron: true,
+                rule: None,
+                inactive_anon: 512 * MIB,
+            },
+            &p,
+        );
+        assert!(!foc_br.squeeze);
+        assert!(foc_br.reclaim.is_some_and(|r| r.gentle && r.min_idle_s == 0 && r.swappiness == SWAPPINESS_ELEVATED));
+
+        // Focused non-browser stays untouched.
+        let foc_ed = policy_v2(
+            &PolicyCtx {
+                class: Class::Foreground,
+                level: Level::Elevated,
+                app_focused: true,
+                app_visible: true,
+                browser_electron: false,
+                rule: None,
+                inactive_anon: 1024 * MIB,
+            },
+            &p,
+        );
+        assert!(foc_ed.reclaim.is_none());
+
+        // Hidden Electron app reclaims faster than generic app.
+        let hid_el = policy_v2(
+            &PolicyCtx {
+                class: Class::Interactive,
+                level: Level::Elevated,
+                app_focused: false,
+                app_visible: false,
+                browser_electron: true,
+                rule: None,
+                inactive_anon: 512 * MIB,
+            },
+            &p,
+        );
+        assert_eq!(hid_el.reclaim.map(|r| r.min_idle_s), Some(30));
+
+        // "pin" (HOT) rule vetoes reclaim & squeeze even in Critical.
+        let pinned = policy_v2(
+            &PolicyCtx {
+                class: Class::Batch,
+                level: Level::Critical,
+                app_focused: false,
+                app_visible: false,
+                browser_electron: false,
+                rule: Some("pin"),
+                inactive_anon: 2048 * MIB,
+            },
+            &p,
+        );
+        assert_eq!(pinned, Policy { squeeze: false, reclaim: None });
+
+        // "eager" rule allows reclaiming visible unfocused app with <= 15s idle delay.
+        let eager = policy_v2(
+            &PolicyCtx {
+                class: Class::Interactive,
+                level: Level::Elevated,
+                app_focused: false,
+                app_visible: true,
+                browser_electron: false,
+                rule: Some("eager"),
+                inactive_anon: 512 * MIB,
+            },
+            &p,
+        );
+        assert!(eager.reclaim.is_some_and(|r| r.min_idle_s <= 15));
+    }
+
+    #[test]
+    fn v05_aimd_compressibility_holt_and_timerslack_ownership() {
+        let now = Instant::now();
+        let mut ls = ScopeLoopState::default();
+        let s0 = ScopeStat {
+            anon: 1024 * MIB,
+            inactive_anon: 400 * MIB,
+            active_anon: 624 * MIB,
+            pgscan_proactive: 100,
+            pgsteal_proactive: 90,
+            ..Default::default()
+        };
+        ls.working_set_bytes = 600 * MIB;
+        ls.observe(&s0, now);
+        // Focused browser bounded by 0.35 * inactive_anon = 140 MiB and allowance = 64 MiB.
+        assert_eq!(ls.bound_chunk(128 * MIB, &s0, Level::Elevated, true, 512 * MIB), 64 * MIB);
+        // Clean reclaim grows AIMD allowance by +16 MiB.
+        let s1 = ScopeStat { pgscan_proactive: 300, pgsteal_proactive: 260, ..s0 };
+        ls.on_reclaim_result(&s0, &s1, Some((0, 0)), Some((64 * MIB, 20 * MIB)), 64 * MIB, now);
+        assert_eq!(ls.allowance_bytes, 64 * MIB + 16 * MIB);
+        assert!(!ls.in_incomp_cooldown(now));
+
+        // Incompressible payload (Δorig=16 MiB, Δused=15 MiB -> ratio 1.07 < 1.15) triggers 300s cooldown.
+        ls.on_reclaim_result(&s0, &s1, Some((0, 0)), Some((16 * MIB, 15 * MIB)), 16 * MIB, now);
+        assert!(ls.in_incomp_cooldown(now + Duration::from_secs(10)));
+        assert_eq!(ls.allowance_bytes, RECLAIM_ALLOWANCE_MIN);
+
+        // Holt predictive escalation: 400 MiB/s drain with < 4s TTE escalates early.
+        let p = p16();
+        let mut holt = HoltTracker::default();
+        holt.sample(now, 16384, 3400, 0, 0);
+        holt.sample(now + Duration::from_secs(1), 16384, 3000, 100_000, 20_000);
+        holt.sample(now + Duration::from_secs(2), 16384, 2600, 250_000, 50_000);
+        holt.sample(now + Duration::from_secs(3), 16384, 2200, 400_000, 80_000);
+        assert!(holt.predictive_level(&p).is_some(), "rapid drain must escalate early");
+        assert_eq!(holt.stall_ms_5m(), (400, 80));
+
+        // Event ring merges consecutive compress chunks for the same app within 60 s and caps at 12.
+        let mut ring = VecDeque::new();
+        push_event(&mut ring, "compress", "chrome", 32, "idle 2m");
+        push_event(&mut ring, "compress", "chrome", 48, "idle 2m");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring[0].mb, 80);
+
+        // timerslack_ns exact ownership rollback & round-trip.
+        let mut saved: OwnedSlack = BTreeMap::new();
+        saved.insert("200:201:1000".into(), (50_000, TIMERSLACK_NAPPED_NS));
+        saved.insert("200:202:2000".into(), (50_000, TIMERSLACK_NAPPED_NS));
+        let slacks = std::cell::RefCell::new(BTreeMap::from([
+            ((200u32, 201u32), TIMERSLACK_NAPPED_NS),
+            ((200, 202), TIMERSLACK_NAPPED_NS),
+        ]));
+        let starts = BTreeMap::from([((200u32, 201u32), 1000u64), ((200, 202), 9999)]);
+        let (restored, rem) = release_timerslack_tids_with(
+            &saved,
+            |p, t| starts.get(&(p, t)).copied(),
+            |p, t| slacks.borrow().get(&(p, t)).copied(),
+            |p, t, v| {
+                slacks.borrow_mut().insert((p, t), v);
+                true
+            },
+        );
+        assert_eq!(restored, 1);
+        assert!(rem.is_empty());
+        assert_eq!(slacks.borrow().get(&(200, 201)), Some(&50_000));
+        assert_eq!(slacks.borrow().get(&(200, 202)), Some(&TIMERSLACK_NAPPED_NS)); // recycled TID untouched!
+        let j = json!({"saved_timerslack_tids": saved_slack_json(&saved)});
+        assert_eq!(load_saved_timerslack_tids(&j), saved);
+    }
+}
+
+#[cfg(test)]
+mod lab_tests {
+    use super::*;
+    use crate::sys::{ioprio_value, IOPRIO_CLASS_BE, IOPRIO_CLASS_RT, IOPRIO_IDLE};
+
+    const SIG: &str = "abc123_1700000000_42";
+
+    /// In-memory system: every write asserts the ownership it changes was
+    /// persisted first.
+    #[derive(Default)]
+    struct Fake {
+        io_class: BTreeMap<String, String>,
+        ioprio: BTreeMap<u32, i32>,
+        start: BTreeMap<u32, u64>,
+        ioprio_deny: BTreeSet<u32>,
+        hypr: BTreeMap<String, i64>,
+        sig: Option<String>,
+        hypr_fail: bool,
+        power: Option<String>,
+        ac: bool,
+        persisted: Option<PerfLab>,
+        persist_fail: bool,
+        writes: Vec<String>,
+        /// cgroup -> io.max text (absent = no io.max file there).
+        io_max: BTreeMap<String, String>,
+        io_max_fail: bool,
+        /// cgroup -> `cgroup.controllers` / `cgroup.subtree_control` text.
+        ctrls: BTreeMap<String, String>,
+        subtree: BTreeMap<String, String>,
+        /// cgroup -> errno its next `cgroup.subtree_control` write fails with.
+        subtree_errno: BTreeMap<String, i32>,
+        /// Leaf scopes that get io.max / io.prio.class once their parent
+        /// lists `io` in its `cgroup.subtree_control`.
+        io_leaves: BTreeSet<String>,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            let mut f = Fake { sig: Some(SIG.into()), ac: true, ..Default::default() };
+            f.hypr.insert(HYPR_DIRECT_SCANOUT.into(), 0);
+            f.hypr.insert(HYPR_BLUR.into(), 1);
+            f.hypr.insert(HYPR_SHADOW.into(), 1);
+            f.power = Some("balanced".into());
+            f
+        }
+        fn proc(&mut self, pid: u32, start: u64, prio: i32) {
+            self.start.insert(pid, start);
+            self.ioprio.insert(pid, prio);
+        }
+        fn saved(&self) -> PerfLab {
+            self.persisted.clone().unwrap_or_default()
+        }
+    }
+
+    impl LabBackend for Fake {
+        fn io_prio_class_get(&mut self, rel: &str) -> Option<String> {
+            self.io_class.get(rel).cloned()
+        }
+        fn io_prio_class_set(&mut self, rel: &str, v: &str) -> bool {
+            if v == "idle" {
+                assert_eq!(
+                    self.saved().saved_io_prio.get(rel).map(|(_, w)| w.as_str()),
+                    Some("idle"),
+                    "io.prio.class written before its original was persisted"
+                );
+            }
+            self.writes.push(format!("io.prio.class {rel}={v}"));
+            self.io_class.insert(rel.into(), v.into());
+            true
+        }
+        fn io_max_get(&mut self, rel: &str) -> Option<String> {
+            self.io_max.get(rel).cloned()
+        }
+        fn io_max_set(&mut self, rel: &str, line: &str) -> bool {
+            if self.io_max_fail || !self.io_max.contains_key(rel) {
+                return false;
+            }
+            let (dev, v) = line.split_once(' ').expect("`<dev> wbps=<v>`");
+            let w = v.strip_prefix("wbps=").expect("only wbps is ever written");
+            if w != "max" {
+                assert_eq!(w, IO_MAX_WBPS.to_string());
+                assert_eq!(
+                    self.saved().saved_io_max.get(rel).map(String::as_str),
+                    Some(dev),
+                    "io.max written before its ownership was persisted"
+                );
+            }
+            self.writes.push(format!("io.max {rel}={line}"));
+            // The kernel drops a device's line once every limit is max.
+            let mut lines: Vec<String> =
+                self.io_max[rel].lines().filter(|l| !l.starts_with(&format!("{dev} "))).map(str::to_string).collect();
+            if w != "max" {
+                lines.push(format!("{dev} rbps=max wbps={w} riops=max wiops=max"));
+            }
+            self.io_max.insert(rel.into(), lines.join("\n"));
+            true
+        }
+        fn ioprio_get(&mut self, pid: u32) -> Option<i32> {
+            self.ioprio.get(&pid).copied()
+        }
+        fn ioprio_set(&mut self, pid: u32, v: i32) -> bool {
+            if self.ioprio_deny.contains(&pid) || !self.ioprio.contains_key(&pid) {
+                return false;
+            }
+            if v == IOPRIO_IDLE {
+                let key = format!("{pid}:{}", self.start[&pid]);
+                assert!(self.saved().saved_ioprio_pids.contains_key(&key), "ioprio written before persist");
+            }
+            self.writes.push(format!("ioprio {pid}={v}"));
+            self.ioprio.insert(pid, v);
+            true
+        }
+        fn start_time(&mut self, pid: u32) -> Option<u64> {
+            self.start.get(&pid).copied()
+        }
+        fn hypr_get(&mut self, key: &str) -> Option<i64> {
+            self.sig.as_ref()?;
+            self.hypr.get(key).copied()
+        }
+        fn hypr_set(&mut self, key: &str, v: i64) -> bool {
+            if self.hypr_fail || self.sig.is_none() {
+                return false;
+            }
+            let (_, want) = hypr_spec(key).unwrap();
+            if v == want {
+                assert!(self.saved().saved_hypr_opts.contains_key(key), "{key} set before persist");
+            }
+            self.writes.push(format!("hypr {key}={v}"));
+            self.hypr.insert(key.into(), v);
+            true
+        }
+        fn hypr_sig(&mut self) -> Option<String> {
+            self.sig.clone()
+        }
+        fn power_get(&mut self) -> Option<String> {
+            self.power.clone()
+        }
+        fn power_set(&mut self, profile: &str) -> bool {
+            if profile == "performance" {
+                assert!(self.saved().saved_power_profile.is_some(), "profile changed before persist");
+                assert!(self.ac, "power profile changed on battery");
+            }
+            self.writes.push(format!("power {profile}"));
+            self.power = Some(profile.into());
+            true
+        }
+        fn on_ac(&mut self) -> bool {
+            self.ac
+        }
+        fn cg_has_ctrl(&mut self, rel: &str, file: &str, name: &str) -> bool {
+            let m = match file {
+                "cgroup.controllers" => &self.ctrls,
+                "cgroup.subtree_control" => &self.subtree,
+                _ => panic!("unexpected {file}"),
+            };
+            m.get(rel).is_some_and(|t| t.split_whitespace().any(|c| c == name))
+        }
+        fn io_subtree_set(&mut self, rel: &str, v: &str) -> Result<(), i32> {
+            if v == "+io" {
+                assert!(self.saved().saved_io_ctrl.contains(rel), "+io written before its ownership was persisted");
+            }
+            if let Some(e) = self.subtree_errno.get(rel) {
+                return Err(*e);
+            }
+            self.writes.push(format!("subtree {rel}={v}"));
+            let mut ctl: Vec<String> = self
+                .subtree
+                .get(rel)
+                .map(|t| t.split_whitespace().filter(|c| *c != "io").map(str::to_string).collect())
+                .unwrap_or_default();
+            if v == "+io" {
+                ctl.push("io".into());
+                ctl.sort();
+                // The children now have io available...
+                let kids: Vec<String> =
+                    self.ctrls.keys().filter(|k| parent_of(k) == rel).cloned().collect();
+                for k in kids {
+                    let c = self.ctrls.get_mut(&k).unwrap();
+                    if !c.split_whitespace().any(|x| x == "io") {
+                        c.push_str(" io");
+                    }
+                }
+                // ...and a leaf right below gets its io files.
+                let leaves: Vec<String> = self.io_leaves.iter().filter(|k| parent_of(k) == rel).cloned().collect();
+                for k in leaves {
+                    self.io_max.entry(k.clone()).or_default();
+                    self.io_class.entry(k).or_insert_with(|| "no-change".into());
+                }
+            } else {
+                let leaves: Vec<String> = self.io_leaves.iter().filter(|k| parent_of(k) == rel).cloned().collect();
+                for k in leaves {
+                    self.io_max.remove(&k);
+                    self.io_class.remove(&k);
+                }
+            }
+            self.subtree.insert(rel.into(), ctl.join(" "));
+            Ok(())
+        }
+        fn persist(&mut self, lab: &PerfLab) -> bool {
+            if self.persist_fail {
+                return false;
+            }
+            self.persisted = Some(lab.clone());
+            true
+        }
+    }
+
+    fn rel(name: &str) -> String {
+        format!("{}/app.slice/{name}", user_root())
+    }
+
+    fn target(pids: &[u32]) -> IoTarget {
+        IoTarget { pids: pids.to_vec(), label: "rsync".into(), reason: "disk 40 MB/s".into(), mb_s: 40, ..Default::default() }
+    }
+
+    const DEV: &str = "259:0";
+
+    /// A target the tick decided to cap with io.max on DEV.
+    fn capped(pids: &[u32]) -> IoTarget {
+        IoTarget { io_max: Some(DEV.into()), io_max_reason: "none io psi 17%".into(), ..target(pids) }
+    }
+
+    fn io_max_events(ev: &VecDeque<GovEvent>) -> usize {
+        ev.iter().filter(|e| e.kind == "io_max").count()
+    }
+
+    fn be4() -> i32 {
+        ioprio_value(IOPRIO_CLASS_BE, 4)
+    }
+
+    #[test]
+    fn io_stat_and_proc_io_parsing() {
+        let io = "8:0 rbytes=1048576 wbytes=2097152 rios=10 wios=20 dbytes=0 dios=0\n\
+                  259:0 rbytes=100 wbytes=50 rios=1 wios=1 dbytes=9 dios=1\n";
+        assert_eq!(parse_io_stat_bytes(io), Some(1048576 + 2097152 + 150));
+        assert_eq!(parse_io_stat_bytes(""), None);
+        assert_eq!(parse_io_stat_bytes("8:0 rios=1 wios=2"), None);
+        // dbytes (discards) never count.
+        assert_eq!(parse_io_stat_bytes("8:0 rbytes=0 wbytes=0 dbytes=999"), Some(0));
+        let pio = "rchar: 999\nwchar: 999\nsyscr: 1\nsyscw: 1\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 0\n";
+        assert_eq!(parse_proc_io_bytes(pio), Some(12288));
+        assert_eq!(parse_proc_io_bytes("rchar: 5\n"), None);
+    }
+
+    #[test]
+    fn io_pressure_parsing_rounds_to_two_decimals() {
+        let t = "some avg10=2.346 avg60=1.00 avg300=0.50 total=123\nfull avg10=9.99 avg60=0 avg300=0 total=1\n";
+        assert_eq!(parse_io_psi_some10(t), 2.35);
+        assert_eq!(parse_io_psi_some10("full avg10=3.00 avg60=0 avg300=0 total=1"), 0.0);
+        assert_eq!(parse_io_psi_some10(""), 0.0);
+        assert_eq!(parse_io_psi_some10("some avg10=250.0 avg60=0 avg300=0 total=1"), 100.0);
+        assert_eq!(round2(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn root_filesystem_and_ac_power_detection() {
+        let m = "proc /proc proc rw 0 0\n/dev/nvme0n1p2 / btrfs rw,subvol=/@ 0 0\n/dev/nvme0n1p1 /boot vfat rw 0 0\n";
+        assert_eq!(root_fstype(m).as_deref(), Some("btrfs"));
+        assert_eq!(root_fstype("overlay / overlay rw 0 0\n/dev/x / ext4 rw 0 0\n").as_deref(), Some("ext4"));
+        assert_eq!(root_fstype("proc /proc proc rw 0 0\n"), None);
+        let s = |k: &str, scope: Option<&str>, on: Option<u8>| (k.to_string(), scope.map(str::to_string), on);
+        // Desktop: only peripheral (Device-scope) batteries.
+        assert!(on_ac_from(&[s("Battery", Some("Device"), None), s("Battery", Some("Device"), Some(0))]));
+        assert!(on_ac_from(&[]));
+        // Laptop on battery / on the adapter / USB-C PD / unknown adapter state.
+        assert!(!on_ac_from(&[s("Battery", None, None), s("Mains", None, Some(0))]));
+        assert!(on_ac_from(&[s("Battery", None, None), s("Mains", None, Some(1))]));
+        assert!(on_ac_from(&[s("Battery", Some("System"), None), s("USB", None, Some(1))]));
+        assert!(!on_ac_from(&[s("Battery", None, None), s("Mains", None, None)]));
+        // A charging mouse dock is not the machine's adapter.
+        assert!(!on_ac_from(&[s("Battery", None, None), s("USB", Some("Device"), Some(1))]));
+    }
+
+    #[test]
+    fn io_rate_tracking_needs_sustained_hammering() {
+        let t0 = Instant::now();
+        let mut tr = IoTrack::default();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        tr.observe(BTreeMap::from([(10, 0), (11, 0)]), at(0));
+        assert!(!tr.hammering());
+        // 2 s, pid 10 wrote 20 MiB (10 MiB/s), pid 11 vanished, pid 12 is new.
+        tr.observe(BTreeMap::from([(10, 20 * MIB), (12, 900 * MIB)]), at(2));
+        assert!((tr.rate_bps - 10.0 * MIB as f64).abs() < 1.0);
+        assert!(!tr.hammering(), "one hot tick is not sustained");
+        tr.observe(BTreeMap::from([(10, 40 * MIB), (12, 900 * MIB)]), at(4));
+        assert!(tr.hammering());
+        tr.observe(BTreeMap::from([(10, 41 * MIB), (12, 900 * MIB)]), at(6));
+        assert!(!tr.hammering(), "0.5 MiB/s ends the streak");
+        assert!(tr.rate_bps >= IO_ACTIVE_BPS);
+        // A counter going backwards (cgroup recreated) contributes nothing.
+        assert_eq!(io_delta_bytes(&BTreeMap::from([(0, 100)]), &BTreeMap::from([(0, 50)])), 0);
+    }
+
+    #[test]
+    fn io_qos_decision() {
+        let bg = IoFacts { other_focused: true, ..Default::default() };
+        let hog = IoFacts { hammering: true, active: true, ..bg };
+        assert!(io_qos_want(true, hog, 0.0, Level::Calm));
+        assert!(!io_qos_want(false, hog, 9.0, Level::Critical), "pref off");
+        assert!(!io_qos_want(true, IoFacts { focused: true, ..hog }, 9.0, Level::Critical));
+        assert!(!io_qos_want(true, IoFacts { protected: true, ..hog }, 9.0, Level::Critical));
+        // Nobody focused: a hog alone is not demoted, unless already held.
+        let alone = IoFacts { other_focused: false, ..hog };
+        assert!(!io_qos_want(true, alone, 0.0, Level::Calm));
+        assert!(io_qos_want(true, IoFacts { held: true, ..alone }, 0.0, Level::Calm));
+        // Contention: any disk-active hidden background scope.
+        let active = IoFacts { active: true, ..bg };
+        assert!(!io_qos_want(true, active, 1.99, Level::Calm));
+        assert!(io_qos_want(true, active, 2.0, Level::Calm));
+        assert!(io_qos_want(true, active, 0.0, Level::Elevated));
+        assert!(!io_qos_want(true, IoFacts { visible: true, ..active }, 5.0, Level::Critical));
+        assert!(!io_qos_want(true, bg, 5.0, Level::Critical), "no disk activity: left alone");
+        // Held: kept while contended, released once quiet AND calm.
+        let held = IoFacts { held: true, ..bg };
+        assert!(io_qos_want(true, held, 3.0, Level::Calm));
+        assert!(!io_qos_want(true, held, 0.5, Level::Calm));
+    }
+
+    #[test]
+    fn io_qos_applies_idle_records_first_and_restores_on_focus() {
+        let mut f = Fake::new();
+        let r = rel("app-rsync-1.scope");
+        f.io_class.insert(r.clone(), "no-change".into());
+        f.proc(100, 5000, 0);
+        f.proc(101, 5001, be4());
+        f.proc(102, 5002, ioprio_value(IOPRIO_CLASS_RT, 0)); // never taken over
+        f.proc(103, 5003, IOPRIO_IDLE); // already idle: nothing to own
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let targets = BTreeMap::from([(r.clone(), target(&[100, 101, 102, 103]))]);
+        lab.io_sync(&mut f, &targets, &mut ev);
+        assert_eq!(f.io_class[&r], "idle");
+        assert_eq!(f.ioprio[&100], IOPRIO_IDLE);
+        assert_eq!(f.ioprio[&101], IOPRIO_IDLE);
+        assert_eq!(f.ioprio[&102], ioprio_value(IOPRIO_CLASS_RT, 0));
+        assert_eq!(lab.io_qos_count(), 1);
+        assert_eq!(lab.saved_io_prio[&r], ("no-change".to_string(), "idle".to_string()));
+        assert_eq!(lab.saved_ioprio_pids["100:5000"], (0, IOPRIO_IDLE));
+        assert_eq!(lab.saved_ioprio_pids["101:5001"], (be4(), IOPRIO_IDLE));
+        assert!(!lab.saved_ioprio_pids.contains_key("102:5002"));
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "io_idle");
+        assert_eq!(ev[0].mb, 40);
+        // Next tick: still a target, no new event, no rewrite.
+        let n = f.writes.len();
+        lab.io_sync(&mut f, &targets, &mut ev);
+        assert_eq!((ev.len(), f.writes.len()), (1, n));
+        // Focus: everything back at once.
+        assert!(lab.io_release_scope(&mut f, &r, Some(&BTreeSet::from([100, 101]))));
+        assert_eq!(f.io_class[&r], "no-change");
+        assert_eq!(f.ioprio[&100], 0);
+        assert_eq!(f.ioprio[&101], be4());
+        assert_eq!(lab.io_qos_count(), 0);
+        assert!(lab.is_empty());
+        assert!(f.saved().is_empty(), "restoration persisted");
+    }
+
+    #[test]
+    fn io_qos_never_restores_reused_or_changed_pids() {
+        let mut f = Fake::new();
+        let r = rel("app-build-2.scope");
+        f.proc(200, 7000, 0);
+        f.proc(201, 7001, 0);
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), target(&[200, 201]))]), &mut ev);
+        // pid 200 exited and was reused; pid 201 was re-niced by the user.
+        f.proc(200, 9999, IOPRIO_IDLE);
+        f.ioprio.insert(201, be4());
+        // Calm again / pref off: no targets.
+        lab.io_sync(&mut f, &BTreeMap::new(), &mut ev);
+        assert_eq!(f.ioprio[&200], IOPRIO_IDLE, "a reused pid is never touched");
+        assert_eq!(f.ioprio[&201], be4(), "a value changed since is theirs");
+        assert!(lab.is_empty());
+        assert_eq!(lab.io_qos_count(), 0);
+    }
+
+    #[test]
+    fn io_qos_caps_pids_and_rolls_back_when_persist_fails() {
+        let mut f = Fake::new();
+        let r = rel("app-many-3.scope");
+        let pids: Vec<u32> = (1000..1100).collect();
+        for &p in &pids {
+            f.proc(p, p as u64, 0);
+        }
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        f.persist_fail = true;
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), target(&pids))]), &mut ev);
+        assert!(lab.is_empty() && f.writes.is_empty(), "nothing written without recorded ownership");
+        assert_eq!(lab.io_qos_count(), 0);
+        assert!(ev.is_empty());
+        f.persist_fail = false;
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), target(&pids))]), &mut ev);
+        assert_eq!(lab.saved_ioprio_pids.len(), IOPRIO_PIDS_PER_SCOPE);
+        // A denied pid (EPERM: not ours) is dropped and not retried.
+        let mut g = Fake::new();
+        g.proc(5, 5, 0);
+        g.ioprio_deny.insert(5);
+        let mut lab2 = PerfLab::default();
+        lab2.io_sync(&mut g, &BTreeMap::from([(r.clone(), target(&[5]))]), &mut ev);
+        assert!(lab2.saved_ioprio_pids.is_empty());
+        assert!(lab2.ioprio_failed.contains("5:5"));
+    }
+
+    #[test]
+    fn io_qos_toggle_off_restores_everything() {
+        let mut f = Fake::new();
+        let (a, b) = (rel("app-a-1.scope"), rel("app-b-2.scope"));
+        f.io_class.insert(a.clone(), "restrict-to-be".into());
+        f.proc(300, 1, be4());
+        f.proc(301, 2, 0);
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        lab.io_sync(
+            &mut f,
+            &BTreeMap::from([(a.clone(), target(&[300])), (b.clone(), target(&[301]))]),
+            &mut ev,
+        );
+        assert_eq!(lab.io_qos_count(), 2);
+        assert_eq!(lab.io_release_all(&mut f), 3);
+        assert_eq!(f.io_class[&a], "restrict-to-be");
+        assert_eq!((f.ioprio[&300], f.ioprio[&301]), (be4(), 0));
+        assert_eq!(lab.io_qos_count(), 0);
+        assert!(lab.is_empty() && f.saved().is_empty());
+    }
+
+    #[test]
+    fn lab_state_round_trips_and_is_validated() {
+        let mut lab = PerfLab::default();
+        let r = rel("app-x-9.scope");
+        lab.saved_io_prio.insert(r.clone(), ("no-change".into(), "idle".into()));
+        lab.saved_ioprio_pids.insert("42:777".into(), (be4(), IOPRIO_IDLE));
+        lab.saved_hypr_opts.insert(HYPR_BLUR.into(), 1);
+        lab.saved_hypr_opts.insert(HYPR_DIRECT_SCANOUT.into(), 2);
+        lab.hypr_sig = Some(SIG.into());
+        lab.saved_power_profile = Some("balanced".into());
+        let mut v = json!({});
+        lab.write_into(&mut v);
+        let back = PerfLab::load(&crate::json::from_str(&v.to_string()).unwrap());
+        assert_eq!(back.saved_io_prio, lab.saved_io_prio);
+        assert_eq!(back.saved_ioprio_pids, lab.saved_ioprio_pids);
+        assert_eq!(back.saved_hypr_opts, lab.saved_hypr_opts);
+        assert_eq!(back.hypr_sig.as_deref(), Some(SIG));
+        assert_eq!(back.saved_power_profile.as_deref(), Some("balanced"));
+        assert!(back.focus_boost_active);
+        let bad = crate::json::from_str(
+            r#"{"saved_io_prio": {"/etc": {"orig": "no-change", "wrote": "idle"}},
+                "saved_ioprio_pids": {"0:1": {"orig": 0, "wrote": 24576}, "7:x": {"orig": 0, "wrote": 24576},
+                                      "8:1": {"orig": 8192, "wrote": 24576}},
+                "saved_hypr_opts": {"misc:vfr": 1, "decoration:blur:enabled": 5},
+                "saved_hypr_sig": "../../etc",
+                "saved_power_profile": "performance"}"#,
+        )
+        .unwrap();
+        let b = PerfLab::load(&bad);
+        assert!(b.is_empty(), "{b:?}");
+        assert!(b.hypr_sig.is_none() && !b.focus_boost_active);
+        // Cross-engine compatibility: Python's {orig, wrote} object shapes.
+        let py_fmt = crate::json::from_str(
+            r#"{"saved_hypr_opts": {"decoration:blur:enabled": {"orig": "1", "wrote": "0"},
+                                    "render:direct_scanout": {"orig": "0", "wrote": "1"}},
+                "saved_hypr_sig": "abc_1234",
+                "saved_power_profile": {"orig": "balanced", "wrote": "performance"}}"#,
+        )
+        .unwrap();
+        let py = PerfLab::load(&py_fmt);
+        assert_eq!(py.saved_hypr_opts.get(HYPR_BLUR), Some(&1));
+        assert_eq!(py.saved_hypr_opts.get(HYPR_DIRECT_SCANOUT), Some(&0));
+        assert_eq!(py.hypr_sig.as_deref(), Some("abc_1234"));
+        assert_eq!(py.saved_power_profile.as_deref(), Some("balanced"));
+        assert!(py.focus_boost_active);
+    }
+
+    #[test]
+    fn focus_boost_persistent_marker_survives_reboot() {
+        clear_persistent_power_orig();
+        write_persistent_power_orig("balanced");
+        let rec = PerfLab::load(&json!({}));
+        assert_eq!(rec.saved_power_profile.as_deref(), Some("balanced"));
+        assert!(rec.focus_boost_active);
+        clear_persistent_power_orig();
+        let after = PerfLab::load(&json!({}));
+        assert!(after.saved_power_profile.is_none());
+        assert!(!after.focus_boost_active);
+    }
+
+    #[test]
+    fn io_max_periodic_probe_breaks_self_sustaining_cap() {
+        let mut f = Fake::new();
+        let r = rel("app-writer-99.scope");
+        f.io_max.insert(r.clone(), String::new());
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let mut t = target(&[]);
+        t.io_max = Some("259:0".into());
+        t.io_max_reason = "kyber io psi 6%".into();
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), t)]), &mut ev);
+        assert_eq!(lab.io_max_count(), 1);
+        // Under severe pressure (15%), the cap holds even past 15 ticks.
+        for _ in 0..16 {
+            assert_eq!(lab.io_max_calm_tick(&mut f, 15.0), 0);
+        }
+        assert_eq!(lab.io_max_count(), 1);
+        // Once below severe (6%), the next tick triggers the probe release
+        // and arms the post-probe cooldown (> avg10 10s window).
+        assert_eq!(lab.io_max_calm_tick(&mut f, 6.0), 1);
+        assert_eq!(lab.io_max_count(), 0);
+        assert!(lab.io_max_in_cooldown());
+        assert_eq!(f.io_max[&r], "");
+        assert_eq!(f.writes.last().map(String::as_str), Some(format!("io.max {r}=259:0 wbps=max").as_str()));
+        for _ in 0..(IO_MAX_PROBE_COOLDOWN_TICKS - 1) {
+            assert_eq!(lab.io_max_calm_tick(&mut f, 6.0), 0);
+            assert!(lab.io_max_in_cooldown());
+        }
+        assert_eq!(lab.io_max_calm_tick(&mut f, 6.0), 0);
+        assert!(!lab.io_max_in_cooldown());
+    }
+
+    #[test]
+    fn lone_writer_with_calm_desktop_victims_never_caps() {
+        // Lone writer pushes system-wide /proc/pressure/io to 25%, while
+        // session.slice and focused app io.pressure stay at 0.0%: must NOT cap.
+        let v = victim_io_psi(Some(0.0), Some(0.0), 25.0);
+        assert_eq!(v, 0.0);
+        assert!(!io_max_want("kyber", v, Level::Calm, true));
+        assert!(!io_max_want("none", v, Level::Critical, true));
+        // Focused app stalls at 6% while session is calm: caps on kyber.
+        let v2 = victim_io_psi(Some(0.0), Some(6.0), 25.0);
+        assert_eq!(v2, 6.0);
+        assert!(io_max_want("kyber", v2, Level::Calm, true));
+        // Non-cgroupv2 fallback when neither cgroup io.pressure is readable.
+        assert_eq!(victim_io_psi(None, None, 18.0), 18.0);
+    }
+
+    #[test]
+    fn hypr_runtime_lua_is_built_from_the_key_table_only() {
+        assert_eq!(
+            hypr_lua(HYPR_DIRECT_SCANOUT, 1).as_deref(),
+            Some("hl.config({ render = { direct_scanout = 1 } })")
+        );
+        assert_eq!(
+            hypr_lua(HYPR_BLUR, 0).as_deref(),
+            Some("hl.config({ decoration = { blur = { enabled = false } } })")
+        );
+        assert_eq!(
+            hypr_lua(HYPR_SHADOW, 1).as_deref(),
+            Some("hl.config({ decoration = { shadow = { enabled = true } } })")
+        );
+        assert_eq!(hypr_lua("misc:enable_anr_dialog", 0), None);
+        assert_eq!(hypr_lua(HYPR_DIRECT_SCANOUT, 99).as_deref(), Some("hl.config({ render = { direct_scanout = 2 } })"));
+        for (k, _, _) in HYPR_KEYS {
+            assert!(crate::hypr::valid_option(k));
+            assert!(crate::hypr::safe_command(&hypr_lua(k, 1).unwrap()));
+        }
+    }
+
+    #[test]
+    fn frame_guard_transitions_and_exact_restore() {
+        let mut f = Fake::new();
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // On, calm: only direct scanout.
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(0), &mut ev);
+        assert_eq!(f.hypr[HYPR_DIRECT_SCANOUT], 1);
+        assert_eq!(f.hypr[HYPR_BLUR], 1);
+        assert!(!lab.frame_guard_active && ev.is_empty());
+        assert_eq!(f.saved().saved_hypr_opts.get(HYPR_DIRECT_SCANOUT), Some(&0));
+        assert_eq!(f.saved().hypr_sig.as_deref(), Some(SIG));
+        // Load: blur and shadows off, one event.
+        lab.frame_guard_tick(&mut f, true, true, false, "cpu pressure 40%", at(2), &mut ev);
+        assert_eq!((f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]), (0, 0));
+        assert!(lab.frame_guard_active);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "frame_guard");
+        lab.frame_guard_tick(&mut f, true, true, false, "x", at(4), &mut ev);
+        assert_eq!(ev.len(), 1);
+        // Calm for less than 10 s, interrupted, then 10 s.
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(6), &mut ev);
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(14), &mut ev);
+        assert!(lab.frame_guard_active);
+        lab.frame_guard_tick(&mut f, true, false, false, "", at(15), &mut ev); // not calm: timer reset
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(16), &mut ev);
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(25), &mut ev);
+        assert!(lab.frame_guard_active);
+        lab.frame_guard_tick(&mut f, true, false, true, "", at(26), &mut ev);
+        assert!(!lab.frame_guard_active);
+        assert_eq!((f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]), (1, 1));
+        assert_eq!(f.hypr[HYPR_DIRECT_SCANOUT], 1, "direct scanout stays while the guard is on");
+        // Toggle off: everything back, map cleared.
+        lab.frame_guard_tick(&mut f, true, true, false, "x", at(30), &mut ev);
+        lab.frame_guard_tick(&mut f, false, true, false, "x", at(32), &mut ev);
+        assert_eq!(f.hypr[HYPR_DIRECT_SCANOUT], 0);
+        assert_eq!((f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]), (1, 1));
+        assert!(lab.saved_hypr_opts.is_empty() && !lab.frame_guard_active);
+        assert!(f.saved().saved_hypr_opts.is_empty() && f.saved().hypr_sig.is_none());
+    }
+
+    #[test]
+    fn frame_guard_respects_user_changes_and_compositor_restarts() {
+        let mut f = Fake::new();
+        f.hypr.insert(HYPR_SHADOW.into(), 0); // user runs without shadows
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t0 = Instant::now();
+        lab.frame_guard_tick(&mut f, true, true, false, "x", t0, &mut ev);
+        assert!(lab.saved_hypr_opts.contains_key(HYPR_BLUR));
+        assert!(!lab.saved_hypr_opts.contains_key(HYPR_SHADOW), "already off: nothing to own");
+        // The user turns blur back on by hand: theirs, never reverted by release.
+        f.hypr.insert(HYPR_BLUR.into(), 1);
+        lab.hypr_release_all(&mut f);
+        assert_eq!(f.hypr[HYPR_BLUR], 1);
+        assert_eq!(f.hypr[HYPR_SHADOW], 0);
+        assert_eq!(f.hypr[HYPR_DIRECT_SCANOUT], 0, "ours, restored");
+        // A new compositor instance never had our values: forgotten, not written.
+        lab.frame_guard_tick(&mut f, true, true, false, "x", t0, &mut ev);
+        assert!(!lab.saved_hypr_opts.is_empty());
+        f.sig = Some("def456_1700000001_7".into());
+        f.hypr.insert(HYPR_DIRECT_SCANOUT.into(), 1);
+        let n = f.writes.len();
+        lab.hypr_release_all(&mut f);
+        assert_eq!(f.writes.len(), n);
+        assert!(lab.saved_hypr_opts.is_empty());
+        // A failed set leaves no ownership behind.
+        let mut g = Fake::new();
+        g.hypr_fail = true;
+        let mut lab2 = PerfLab::default();
+        lab2.frame_guard_tick(&mut g, true, true, false, "x", t0, &mut ev);
+        assert!(lab2.saved_hypr_opts.is_empty() && g.saved().saved_hypr_opts.is_empty());
+    }
+
+    #[test]
+    fn focus_boost_only_on_ac_and_restores_cleanly() {
+        let mut f = Fake::new();
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Off: never touches the profile.
+        lab.focus_boost_tick(&mut f, false, true, "firefox", at(0), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        // On battery: never.
+        f.ac = false;
+        lab.focus_boost_tick(&mut f, true, true, "firefox", at(0), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        assert!(f.writes.is_empty());
+        // On AC + busy: balanced -> performance, original recorded first.
+        f.ac = true;
+        lab.focus_boost_tick(&mut f, true, true, "firefox", at(1), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("performance"));
+        assert!(lab.focus_boost_active);
+        assert_eq!(f.saved().saved_power_profile.as_deref(), Some("balanced"));
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "focus_boost");
+        assert_eq!(ev[0].app, "firefox");
+        // 15 s without load (a busy tick in between resets the timer).
+        lab.focus_boost_tick(&mut f, true, false, "", at(2), &mut ev);
+        lab.focus_boost_tick(&mut f, true, true, "", at(10), &mut ev);
+        lab.focus_boost_tick(&mut f, true, false, "", at(11), &mut ev);
+        lab.focus_boost_tick(&mut f, true, false, "", at(25), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("performance"));
+        lab.focus_boost_tick(&mut f, true, false, "", at(26), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        assert!(!lab.focus_boost_active && lab.saved_power_profile.is_none());
+        assert!(f.saved().saved_power_profile.is_none());
+        // Unplugged while boosted: back at once.
+        lab.focus_boost_tick(&mut f, true, true, "", at(100), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("performance"));
+        f.ac = false;
+        lab.focus_boost_tick(&mut f, true, true, "", at(101), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        // Toggle off while boosted: back at once.
+        f.ac = true;
+        lab.focus_boost_tick(&mut f, true, true, "", at(200), &mut ev);
+        assert!(lab.focus_boost_active);
+        lab.focus_boost_tick(&mut f, false, true, "", at(201), &mut ev);
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        assert!(!lab.focus_boost_active);
+    }
+
+    #[test]
+    fn focus_boost_leaves_user_profiles_alone() {
+        let mut f = Fake::new();
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t0 = Instant::now();
+        // Already performance / power-saver: nothing to own.
+        f.power = Some("power-saver".into());
+        lab.focus_boost_tick(&mut f, true, true, "", t0, &mut ev);
+        assert!(f.writes.is_empty() && !lab.focus_boost_active);
+        // Rechecked only after POWER_RECHECK (powerprofilesctl is slow).
+        f.power = Some("balanced".into());
+        lab.focus_boost_tick(&mut f, true, true, "", t0 + Duration::from_secs(5), &mut ev);
+        assert!(f.writes.is_empty());
+        lab.focus_boost_tick(&mut f, true, true, "", t0 + POWER_RECHECK, &mut ev);
+        assert_eq!(f.power.as_deref(), Some("performance"));
+        // The user picks power-saver while boosted: theirs, not overwritten.
+        f.power = Some("power-saver".into());
+        let n = f.writes.len();
+        lab.release_all(&mut f);
+        assert_eq!(f.writes.len(), n);
+        assert_eq!(f.power.as_deref(), Some("power-saver"));
+        assert!(lab.saved_power_profile.is_none());
+    }
+
+    /// `user@<uid>.service` -> `app.slice` -> `app-graphical.slice` -> a leaf
+    /// with `Delegate=io`: io is in the root's `cgroup.controllers` only.
+    fn io_tree(f: &mut Fake) -> (String, String, String, String) {
+        let root = user_root();
+        let app = format!("{root}/app.slice");
+        let gfx = format!("{app}/app-graphical.slice");
+        let leaf = format!("{gfx}/app-rsync.scope");
+        f.ctrls.insert(root.clone(), "cpu io memory pids".into());
+        f.ctrls.insert(app.clone(), "cpu memory pids".into());
+        f.ctrls.insert(gfx.clone(), "cpu memory pids".into());
+        f.subtree.insert(root.clone(), "cpu memory pids".into());
+        f.subtree.insert(app.clone(), "cpu memory pids".into());
+        f.subtree.insert(gfx.clone(), "memory pids".into());
+        f.io_leaves.insert(leaf.clone());
+        (root, app, gfx, leaf)
+    }
+
+    fn subtree_writes(f: &Fake) -> Vec<String> {
+        f.writes.iter().filter(|w| w.starts_with("subtree ")).cloned().collect()
+    }
+
+    #[test]
+    fn io_ctrl_chain_walks_from_user_service_to_parent_slice() {
+        let root = user_root();
+        let app = format!("{root}/app.slice");
+        let gfx = format!("{app}/app-graphical.slice");
+        assert_eq!(io_ctrl_chain(&root, &format!("{gfx}/app-x.scope")), vec![root.clone(), app.clone(), gfx]);
+        assert_eq!(io_ctrl_chain(&root, &format!("{app}/app-x.scope")), vec![root.clone(), app]);
+        assert!(io_ctrl_chain(&root, &format!("{root}/session.slice/x.scope")).is_empty());
+        assert!(io_ctrl_chain(&root, &format!("{root}/app.slice/../x.scope")).is_empty());
+        assert!(io_ctrl_chain(&root, "/system.slice/app.slice/x.scope").is_empty());
+    }
+
+    #[test]
+    fn io_ctrl_enables_top_down_and_releases_bottom_up() {
+        let mut f = Fake::new();
+        let (root, app, gfx, leaf) = io_tree(&mut f);
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t = BTreeMap::from([(leaf.clone(), capped(&[]))]);
+        lab.io_sync(&mut f, &t, &mut ev);
+        assert_eq!(
+            subtree_writes(&f),
+            vec![format!("subtree {root}=+io"), format!("subtree {app}=+io"), format!("subtree {gfx}=+io")]
+        );
+        let all: BTreeSet<String> = [root.clone(), app.clone(), gfx.clone()].into_iter().collect();
+        assert_eq!(lab.saved_io_ctrl, all);
+        assert_eq!(f.saved().saved_io_ctrl, all);
+        // The leaf's io files exist now: demoted and capped in the same tick.
+        assert_eq!(f.io_class[&leaf], "idle");
+        assert_eq!(io_max_wbps(&f.io_max[&leaf], DEV).as_deref(), Some(IO_MAX_WBPS.to_string().as_str()));
+        // Already on everywhere: nothing more is written.
+        lab.io_sync(&mut f, &t, &mut ev);
+        assert_eq!(subtree_writes(&f).len(), 3);
+        // Round trip through governor.json.
+        let mut v = json!({});
+        lab.write_into(&mut v);
+        assert_eq!(PerfLab::load(&v).saved_io_ctrl, all);
+
+        // govIoQos off: the leaf's knobs first, then -io deepest first.
+        let first_sub = f.writes.len();
+        lab.io_release_all(&mut f);
+        let tail: Vec<String> = f.writes[first_sub..].to_vec();
+        let pos = |w: &str| tail.iter().position(|x| x == w).unwrap_or_else(|| panic!("{w} missing"));
+        let off = [format!("subtree {gfx}=-io"), format!("subtree {app}=-io"), format!("subtree {root}=-io")];
+        assert!(pos(&off[0]) < pos(&off[1]) && pos(&off[1]) < pos(&off[2]));
+        assert!(pos(&format!("io.prio.class {leaf}=no-change")) < pos(&off[0]));
+        assert!(pos(&format!("io.max {leaf}={DEV} wbps=max")) < pos(&off[0]));
+        assert!(lab.saved_io_ctrl.is_empty() && f.saved().saved_io_ctrl.is_empty());
+        assert_eq!(f.subtree[&root], "cpu memory pids");
+        assert_eq!(f.subtree[&gfx], "memory pids");
+        assert!(lab.is_empty());
+    }
+
+    #[test]
+    fn io_ctrl_preserves_preexisting_io_and_needs_delegation() {
+        // Not delegated: nothing is touched.
+        let mut f = Fake::new();
+        let (root, app, gfx, leaf) = io_tree(&mut f);
+        f.ctrls.insert(root.clone(), "cpu memory pids".into());
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        lab.io_sync(&mut f, &BTreeMap::from([(leaf.clone(), target(&[]))]), &mut ev);
+        assert!(subtree_writes(&f).is_empty() && lab.saved_io_ctrl.is_empty());
+
+        // io already on in user@ and app.slice (systemd's, or the user's):
+        // only app-graphical.slice is ours, and only it is switched off.
+        let mut f = Fake::new();
+        let (root, app2, gfx2, leaf) = io_tree(&mut f);
+        assert_eq!((app2.as_str(), gfx2.as_str()), (app.as_str(), gfx.as_str()));
+        f.subtree.insert(root.clone(), "cpu io memory pids".into());
+        f.subtree.insert(app.clone(), "cpu io memory pids".into());
+        f.ctrls.insert(app.clone(), "cpu io memory pids".into());
+        f.ctrls.insert(gfx.clone(), "cpu io memory pids".into());
+        let mut lab = PerfLab::default();
+        lab.io_sync(&mut f, &BTreeMap::from([(leaf.clone(), target(&[]))]), &mut ev);
+        assert_eq!(subtree_writes(&f), vec![format!("subtree {gfx}=+io")]);
+        assert_eq!(lab.saved_io_ctrl, BTreeSet::from([gfx.clone()]));
+        lab.io_release_all(&mut f);
+        assert_eq!(subtree_writes(&f), vec![format!("subtree {gfx}=+io"), format!("subtree {gfx}=-io")]);
+        assert_eq!(f.subtree[&root], "cpu io memory pids");
+        assert_eq!(f.subtree[&app], "cpu io memory pids");
+
+        // Leaf files already there: no walk at all.
+        let mut f = Fake::new();
+        let (_, _, _, leaf) = io_tree(&mut f);
+        f.io_max.insert(leaf.clone(), String::new());
+        f.io_class.insert(leaf.clone(), "no-change".into());
+        let mut lab = PerfLab::default();
+        lab.io_sync(&mut f, &BTreeMap::from([(leaf, target(&[]))]), &mut ev);
+        assert!(subtree_writes(&f).is_empty());
+    }
+
+    #[test]
+    fn io_ctrl_persist_first_failures_and_busy_release() {
+        // Ownership cannot be recorded: nothing is written.
+        let mut f = Fake::new();
+        let (root, app, gfx, leaf) = io_tree(&mut f);
+        f.persist_fail = true;
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t = BTreeMap::from([(leaf.clone(), target(&[]))]);
+        lab.io_sync(&mut f, &t, &mut ev);
+        assert!(subtree_writes(&f).is_empty() && lab.saved_io_ctrl.is_empty());
+
+        // +io refused in app.slice: user@ stays ours, app.slice is not retried.
+        f.persist_fail = false;
+        f.subtree_errno.insert(app.clone(), 13);
+        lab.io_sync(&mut f, &t, &mut ev);
+        lab.io_sync(&mut f, &t, &mut ev);
+        assert_eq!(subtree_writes(&f), vec![format!("subtree {root}=+io")]);
+        assert_eq!(lab.saved_io_ctrl, BTreeSet::from([root.clone()]));
+        f.subtree_errno.clear();
+        lab.io_sync(&mut f, &t, &mut ev);
+        assert_eq!(subtree_writes(&f).len(), 1, "a refusal is not retried before a release");
+
+        // Release: EBUSY / ENOENT end ownership quietly, EACCES keeps it.
+        lab.saved_io_ctrl = [root.clone(), app.clone(), gfx.clone()].into_iter().collect();
+        for r in [&root, &app, &gfx] {
+            f.subtree.insert(r.to_string(), "io memory pids".into());
+        }
+        f.subtree_errno.insert(gfx.clone(), EBUSY);
+        f.subtree_errno.insert(app.clone(), ENOENT);
+        f.subtree_errno.insert(root.clone(), 13);
+        assert_eq!(lab.io_ctrl_release(&mut f), 0);
+        assert_eq!(lab.saved_io_ctrl, BTreeSet::from([root.clone()]));
+        f.subtree_errno.clear();
+        assert_eq!(lab.io_ctrl_release(&mut f), 1);
+        assert!(lab.saved_io_ctrl.is_empty());
+        // Already off (someone else switched it off): forgotten, not written.
+        lab.saved_io_ctrl.insert(gfx.clone());
+        f.subtree.insert(gfx.clone(), "memory pids".into());
+        let before = subtree_writes(&f).len();
+        assert_eq!(lab.io_ctrl_release(&mut f), 0);
+        assert_eq!(subtree_writes(&f).len(), before);
+        assert!(lab.saved_io_ctrl.is_empty());
+    }
+
+    #[test]
+    fn io_ctrl_load_is_backwards_compatible_and_validated() {
+        let root = user_root();
+        assert!(PerfLab::load(&json!({})).saved_io_ctrl.is_empty());
+        let arr = vec![
+            Value::from(root.as_str()),
+            Value::from(format!("{root}/app.slice").as_str()),
+            Value::from("/system.slice"),
+            Value::from(format!("{root}/../x").as_str()),
+            Value::from(7u64),
+        ];
+        let v = json!({"saved_io_ctrl": Value::from(arr)});
+        assert_eq!(
+            PerfLab::load(&v).saved_io_ctrl,
+            BTreeSet::from([root.clone(), format!("{root}/app.slice")])
+        );
+        assert!(!PerfLab::load(&v).is_empty());
+    }
+
+    #[test]
+    fn release_all_restores_every_lab_knob() {
+        let mut f = Fake::new();
+        let r = rel("app-hog-5.scope");
+        f.proc(400, 1, 0);
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let t0 = Instant::now();
+        lab.io_sync(&mut f, &BTreeMap::from([(r, target(&[400]))]), &mut ev);
+        lab.frame_guard_tick(&mut f, true, true, false, "x", t0, &mut ev);
+        lab.focus_boost_tick(&mut f, true, true, "", t0, &mut ev);
+        assert!(!lab.is_empty());
+        // 1 ioprio + 3 hypr options + 1 power profile.
+        assert_eq!(lab.release_all(&mut f), 5);
+        assert!(lab.is_empty());
+        assert_eq!(f.ioprio[&400], 0);
+        assert_eq!(
+            (f.hypr[HYPR_DIRECT_SCANOUT], f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]),
+            (0, 1, 1)
+        );
+        assert_eq!(f.power.as_deref(), Some("balanced"));
+        assert!(!lab.frame_guard_active && !lab.focus_boost_active);
+        assert_eq!(lab.io_qos_count(), 0);
+    }
+
+    #[test]
+    fn timerslack_pref_gates_coalescing_and_off_restores_all() {
+        let p = MemProfile::for_total_mb(16 * 1024);
+        assert_eq!(timerslack_want(true, true, false, Level::Calm, 0, &p), Some(TIMERSLACK_NAPPED_NS));
+        assert_eq!(timerslack_want(true, false, true, Level::Critical, 0, &p), Some(TIMERSLACK_NAPPED_NS));
+        assert_eq!(timerslack_want(true, false, true, Level::Elevated, 3600, &p), Some(TIMERSLACK_ELEVATED_NS));
+        assert_eq!(timerslack_want(true, false, false, Level::Critical, 3600, &p), None);
+        for lvl in [Level::Calm, Level::Elevated, Level::Critical] {
+            for napped in [false, true] {
+                assert_eq!(timerslack_want(false, napped, true, lvl, 3600, &p), None);
+            }
+        }
+        // Off = no targets: every owned thread goes back (apply_timerslack
+        // releases all non-targeted entries through this path).
+        let saved: OwnedSlack = BTreeMap::from([
+            ("10:10:100".to_string(), (50_000, TIMERSLACK_NAPPED_NS)),
+            ("11:11:110".to_string(), (60_000, TIMERSLACK_ELEVATED_NS)),
+        ]);
+        let live = std::cell::RefCell::new(BTreeMap::from([(10u32, TIMERSLACK_NAPPED_NS), (11, TIMERSLACK_ELEVATED_NS)]));
+        let (n, rem) = release_timerslack_tids_with(
+            &saved,
+            |p, _| Some(p as u64 * 10),
+            |p, _| live.borrow().get(&p).copied(),
+            |p, _, v| {
+                live.borrow_mut().insert(p, v);
+                true
+            },
+        );
+        assert_eq!((n, rem.len()), (2, 0));
+        let live = live.into_inner();
+        assert_eq!((live[&10], live[&11]), (50_000, 60_000));
+    }
+
+    #[test]
+    fn focus_weight_and_lab_defaults() {
+        assert_eq!(focus_weight(false), CPU_WEIGHT_FOREGROUND);
+        assert_eq!(focus_weight(true), 500);
+        let d = LabPrefs::DEFAULT;
+        assert!(d.io_qos && d.timerslack && !d.frame_guard && !d.focus_boost);
+    }
+
+    #[test]
+    fn status_json_exposes_lab_fields() {
+        // Field names the UI reads; values re-validated by status_json.
+        let v = crate::json::from_str(&status_json()).unwrap();
+        for k in [
+            "io_qos_count",
+            "io_psi_some10",
+            "frame_guard_active",
+            "focus_boost_active",
+            "io_delegated",
+            "btrfs_root",
+            "root_io_sched",
+            "io_max_count",
+            "sched_ext_ops",
+            "frame_guard_reason",
+        ] {
+            assert!(v.get(k).is_some(), "{k} missing");
+        }
+    }
+
+    #[test]
+    fn io_max_parsing_and_decision() {
+        let t = "259:0 rbps=max wbps=33554432 riops=max wiops=max\n8:0 rbps=1000 wbps=max riops=max wiops=max";
+        assert_eq!(io_max_wbps(t, "259:0").as_deref(), Some("33554432"));
+        assert_eq!(io_max_wbps(t, "8:0").as_deref(), Some("max"));
+        assert_eq!(io_max_wbps(t, "8:16"), None);
+        assert_eq!(io_max_wbps(t, "259:"), None);
+        assert_eq!(io_max_wbps("", DEV), None);
+        assert_eq!(IO_MAX_WBPS, 33_554_432);
+        assert_eq!(io_max_cap_line(DEV), "259:0 wbps=33554432");
+        assert_eq!(io_max_release_line(DEV), "259:0 wbps=max");
+        // `none`, `kyber`, and `mq-deadline` do not reliably isolate idle
+        // background writeback: cap once contended. Only `bfq` waits for 15%.
+        assert!(!io_max_want("none", 50.0, Level::Critical, false), "not writing: nothing to cap");
+        assert!(io_max_want("none", 5.0, Level::Calm, true));
+        assert!(!io_max_want("none", 4.9, Level::Calm, true));
+        assert!(io_max_want("none", 2.0, Level::Elevated, true));
+        assert!(!io_max_want("none", 1.9, Level::Critical, true), "under IO_PSI_QOS the calm tick lifts caps");
+        assert!(io_max_want("kyber", 5.0, Level::Calm, true));
+        assert!(!io_max_want("kyber", 4.9, Level::Calm, true));
+        assert!(io_max_want("kyber", 2.0, Level::Elevated, true));
+        assert!(io_max_want("mq-deadline", 5.0, Level::Calm, true));
+        assert!(!io_max_want("mq-deadline", 4.9, Level::Calm, true));
+        assert!(io_max_want("mq-deadline", 2.0, Level::Elevated, true));
+        // bfq honours idle write priority: only severe pressure caps.
+        assert!(!io_max_want("bfq", 14.9, Level::Critical, true));
+        assert!(io_max_want("bfq", 15.0, Level::Calm, true));
+        assert!(io_max_want("", 15.0, Level::Calm, true));
+        // Write counters.
+        assert_eq!(parse_io_stat_wbytes("8:0 rbytes=10 wbytes=20 rios=1\n259:0 rbytes=1 wbytes=5"), Some(25));
+        assert_eq!(parse_io_stat_wbytes("8:0 rios=1"), None);
+        assert_eq!(
+            parse_proc_io_wbytes("rchar: 1\nread_bytes: 100\nwrite_bytes: 4096\ncancelled_write_bytes: 7"),
+            Some(4096)
+        );
+        assert_eq!(parse_proc_io_wbytes("read_bytes: 100"), None);
+        // Write-rate streaks.
+        let t0 = Instant::now();
+        let mut tr = IoTrack::default();
+        tr.observe_writes(BTreeMap::from([(0, 0)]), t0);
+        tr.observe_writes(BTreeMap::from([(0, 20 * MIB)]), t0 + Duration::from_secs(2));
+        assert!((tr.wrate_bps - 10.0 * MIB as f64).abs() < 1.0);
+        assert!(!tr.writes_hammering());
+        tr.observe_writes(BTreeMap::from([(0, 40 * MIB)]), t0 + Duration::from_secs(4));
+        assert!(tr.writes_hammering());
+        tr.observe_writes(BTreeMap::from([(0, 40 * MIB)]), t0 + Duration::from_secs(6));
+        assert!(!tr.writes_hammering());
+    }
+
+    #[test]
+    fn io_max_caps_records_first_and_lifts_on_focus() {
+        let mut f = Fake::new();
+        let r = rel("app-rsync-1.scope");
+        f.io_class.insert(r.clone(), "no-change".into());
+        f.io_max.insert(r.clone(), String::new());
+        f.proc(100, 5000, 0);
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), capped(&[100]))]), &mut ev);
+        assert_eq!(lab.io_max_count(), 1);
+        assert_eq!(lab.saved_io_max[&r], DEV);
+        assert_eq!(f.saved().saved_io_max[&r], DEV, "ownership persisted");
+        assert_eq!(io_max_wbps(&f.io_max[&r], DEV).as_deref(), Some("33554432"));
+        assert!(lab.io_held(&r));
+        // The idle class and per-process ioprio still apply alongside.
+        assert_eq!(f.io_class[&r], "idle");
+        assert_eq!(f.ioprio[&100], IOPRIO_IDLE);
+        assert_eq!(io_max_events(&ev), 1);
+        let e = ev.iter().find(|e| e.kind == "io_max").unwrap();
+        assert_eq!((e.app.as_str(), e.mb, e.reason.as_str()), ("rsync", 32, "none io psi 17%"));
+        // Held across ticks: no rewrite, no second event.
+        let writes = f.writes.len();
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), capped(&[100]))]), &mut ev);
+        assert_eq!(f.writes.len(), writes);
+        assert_eq!(io_max_events(&ev), 1);
+        // Still a target but under the trigger: the cap is kept (hysteresis).
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), target(&[100]))]), &mut ev);
+        assert_eq!(lab.io_max_count(), 1);
+        // Focus: lifted at once with `<dev> wbps=max`.
+        assert!(lab.io_release_scope(&mut f, &r, Some(&BTreeSet::from([100]))));
+        assert!(f.writes.iter().any(|w| w == &format!("io.max {r}=259:0 wbps=max")));
+        assert_eq!(io_max_wbps(&f.io_max[&r], DEV), None);
+        assert_eq!(lab.io_max_count(), 0);
+        assert!(!lab.io_held(&r));
+        assert!(lab.is_empty() && f.saved().saved_io_max.is_empty());
+        // A scope that stops being a target is lifted too.
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), capped(&[100]))]), &mut ev);
+        assert_eq!(lab.io_max_count(), 1);
+        lab.io_sync(&mut f, &BTreeMap::new(), &mut ev);
+        assert_eq!(lab.io_max_count(), 0);
+        assert_eq!(io_max_wbps(&f.io_max[&r], DEV), None);
+    }
+
+    #[test]
+    fn io_max_lifts_on_toggle_off_and_governor_release() {
+        let mut f = Fake::new();
+        let (a, b) = (rel("app-a-1.scope"), rel("app-b-2.scope"));
+        for r in [&a, &b] {
+            f.io_class.insert(r.clone(), "no-change".into());
+            f.io_max.insert(r.clone(), "8:0 rbps=max wbps=1048576 riops=max wiops=max".into());
+        }
+        f.proc(300, 1, 0);
+        f.proc(301, 2, 0);
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let both = BTreeMap::from([(a.clone(), capped(&[300])), (b.clone(), capped(&[301]))]);
+        lab.io_sync(&mut f, &both, &mut ev);
+        assert_eq!(lab.io_max_count(), 2);
+        // govIoQos off: io_release_all lifts the caps with everything else.
+        assert_eq!(lab.io_release_all(&mut f), 6);
+        assert_eq!(lab.io_max_count(), 0);
+        for r in [&a, &b] {
+            assert_eq!(io_max_wbps(&f.io_max[r], DEV), None);
+            // Another device's limit (not ours) is untouched.
+            assert_eq!(io_max_wbps(&f.io_max[r], "8:0").as_deref(), Some("1048576"));
+        }
+        assert!(lab.is_empty() && f.saved().is_empty());
+        // governor-release from a fresh process: loaded from governor.json.
+        lab.io_sync(&mut f, &both, &mut ev);
+        assert_eq!(lab.io_max_count(), 2);
+        let mut v = json!({});
+        lab.write_into(&mut v);
+        let mut fresh = PerfLab::load(&crate::json::from_str(&v.to_string()).unwrap());
+        assert_eq!(fresh.io_max_count(), 2);
+        assert!(!fresh.is_empty());
+        fresh.release_all(&mut f);
+        assert_eq!(fresh.io_max_count(), 0);
+        for r in [&a, &b] {
+            assert_eq!(io_max_wbps(&f.io_max[r], DEV), None);
+        }
+    }
+
+    #[test]
+    fn io_max_lifts_after_two_calm_ticks() {
+        let mut f = Fake::new();
+        let r = rel("app-dd-1.scope");
+        f.io_class.insert(r.clone(), "no-change".into());
+        f.io_max.insert(r.clone(), String::new());
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        // Nothing held: the counter never runs.
+        assert_eq!(lab.io_max_calm_tick(&mut f, 0.0), 0);
+        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), capped(&[]))]), &mut ev);
+        assert_eq!(lab.io_max_count(), 1);
+        assert_eq!(lab.io_max_calm_tick(&mut f, 3.0), 0, "still contended");
+        assert_eq!(lab.io_max_calm_tick(&mut f, 1.0), 0, "one calm tick");
+        assert_eq!(lab.io_max_calm_tick(&mut f, 2.5), 0, "pressure back: streak reset");
+        assert_eq!(lab.io_max_calm_tick(&mut f, 1.9), 0);
+        assert_eq!(lab.io_max_count(), 1);
+        assert_eq!(lab.io_max_calm_tick(&mut f, 0.0), 1);
+        assert_eq!(lab.io_max_count(), 0);
+        assert_eq!(io_max_wbps(&f.io_max[&r], DEV), None);
+        assert!(f.saved().saved_io_max.is_empty());
+        // The idle I/O class stays until the scope stops being a target.
+        assert!(lab.io_held(&r) && f.io_class[&r] == "idle");
+    }
+
+    #[test]
+    fn io_max_never_takes_foreign_limits() {
+        let mut f = Fake::new();
+        let mut ev = VecDeque::new();
+        // Someone else's write limit on the root disk: never overwritten.
+        let user = rel("app-user-1.scope");
+        f.io_max.insert(user.clone(), "259:0 rbps=max wbps=1048576 riops=max wiops=max".into());
+        // No io.max file (io controller not enabled there): nothing.
+        let none = rel("app-none-2.scope");
+        // Our cap, then changed by the user: forgotten and not taken again.
+        let changed = rel("app-changed-3.scope");
+        f.io_max.insert(changed.clone(), String::new());
+        let mut lab = PerfLab::default();
+        let all = BTreeMap::from([
+            (user.clone(), capped(&[])),
+            (none.clone(), capped(&[])),
+            (changed.clone(), capped(&[])),
+        ]);
+        lab.io_sync(&mut f, &all, &mut ev);
+        assert_eq!(lab.io_max_count(), 1);
+        assert!(lab.saved_io_max.contains_key(&changed));
+        assert_eq!(io_max_wbps(&f.io_max[&user], DEV).as_deref(), Some("1048576"));
+        f.io_max.insert(changed.clone(), "259:0 rbps=max wbps=2097152 riops=max wiops=max".into());
+        let before = f.writes.len();
+        lab.io_sync(&mut f, &all, &mut ev);
+        lab.io_sync(&mut f, &all, &mut ev);
+        assert_eq!(lab.io_max_count(), 0);
+        assert_eq!(f.writes.len(), before, "nothing written over the user's values");
+        assert_eq!(lab.io_release_all(&mut f), 0);
+        assert_eq!(io_max_wbps(&f.io_max[&changed], DEV).as_deref(), Some("2097152"));
+        // Ownership not persisted -> no write at all.
+        let mut g = Fake::new();
+        g.persist_fail = true;
+        let r = rel("app-p-4.scope");
+        g.io_max.insert(r.clone(), String::new());
+        let mut lab2 = PerfLab::default();
+        lab2.io_sync(&mut g, &BTreeMap::from([(r.clone(), capped(&[]))]), &mut ev);
+        assert_eq!(lab2.io_max_count(), 0);
+        assert!(g.writes.is_empty());
+        // A failing write is rolled back and not retried.
+        let mut h = Fake::new();
+        h.io_max_fail = true;
+        h.io_max.insert(r.clone(), String::new());
+        let mut lab3 = PerfLab::default();
+        lab3.io_sync(&mut h, &BTreeMap::from([(r.clone(), capped(&[]))]), &mut ev);
+        assert_eq!(lab3.io_max_count(), 0);
+        assert!(h.saved().saved_io_max.is_empty());
+        // A malformed device is refused before anything is read.
+        let mut bad = capped(&[]);
+        bad.io_max = Some("259:0 wbps=1".into());
+        let mut lab4 = PerfLab::default();
+        let mut k = Fake::new();
+        k.io_max.insert(r.clone(), String::new());
+        lab4.io_sync(&mut k, &BTreeMap::from([(r.clone(), bad)]), &mut ev);
+        assert_eq!(lab4.io_max_count(), 0);
+    }
+
+    #[test]
+    fn io_max_state_round_trips_and_is_validated() {
+        let r = rel("app-x-9.scope");
+        let mut lab = PerfLab::default();
+        lab.saved_io_max.insert(r.clone(), DEV.into());
+        let mut v = json!({});
+        lab.write_into(&mut v);
+        let back = PerfLab::load(&crate::json::from_str(&v.to_string()).unwrap());
+        assert_eq!(back.saved_io_max, lab.saved_io_max);
+        assert_eq!(back.io_max_count(), 1);
+        let text = format!(
+            r#"{{"saved_io_max": {{"/etc": "259:0", "{r}": "259:0 wbps=max", "{r}/x": 5, "{r}/y": "../1"}}}}"#
+        );
+        let bad = PerfLab::load(&crate::json::from_str(&text).unwrap());
+        assert!(bad.saved_io_max.is_empty());
+    }
+
+    #[test]
+    fn frame_guard_gpu_cpu_streaks_and_reasons() {
+        let mut fg = FgLoad::default();
+        // GPU: 2 ticks >= 80%.
+        fg.observe(Some(86.0), Some(10.0));
+        assert!(fg.trigger().is_none());
+        let (load, calm, _) = frame_guard_inputs(false, 0.0, Level::Calm, 0.0, &fg);
+        assert!(!load && !calm, "one hot tick: neither armed nor calm");
+        fg.observe(Some(86.4), Some(10.0));
+        assert_eq!(fg.trigger().as_deref(), Some("gpu 86%"));
+        let (load, calm, reason) = frame_guard_inputs(false, 0.0, Level::Calm, 0.0, &fg);
+        assert!(load && !calm);
+        assert_eq!(reason, "gpu 86%");
+        fg.observe(Some(79.9), Some(10.0));
+        assert!(fg.trigger().is_none() && fg.quiet());
+        // CPU: 3 ticks >= 85%; an unavailable GPU reading ends its streak.
+        fg.observe(None, Some(91.0));
+        fg.observe(None, Some(90.0));
+        assert!(fg.trigger().is_none());
+        fg.observe(None, Some(91.2));
+        assert_eq!(fg.trigger().as_deref(), Some("cpu 91%"));
+        fg.observe(None, Some(84.9));
+        assert!(fg.quiet());
+        // Other reasons, by priority.
+        let q = FgLoad::default();
+        assert_eq!(frame_guard_inputs(false, 0.0, Level::Critical, 30.0, &q), (true, false, "critical".to_string()));
+        assert_eq!(frame_guard_inputs(false, 0.0, Level::Calm, 17.2, &q), (true, false, "io psi 17%".to_string()));
+        assert_eq!(frame_guard_inputs(true, 40.0, Level::Calm, 0.0, &q), (true, false, "cpu pressure 40%".to_string()));
+        let (load, calm, _) = frame_guard_inputs(false, 0.0, Level::Calm, 1.0, &q);
+        assert!(!load && calm);
+        let (load, calm, _) = frame_guard_inputs(false, 0.0, Level::Calm, 3.0, &q);
+        assert!(!load && !calm, "between IO_PSI_QOS and IO_PSI_FRAME_GUARD: hold");
+        // Readers.
+        assert_eq!(cpu_util_pct((100, 1000), (190, 1100)), Some(90.0));
+        assert_eq!(cpu_util_pct((100, 1000), (100, 1000)), None);
+        assert_eq!(cpu_util_pct((100, 1000), (50, 900)), None);
+        assert_eq!(parse_agx_util_pct("busy_ns 1\nutil1 75\nutil2 86\nutil3 0\nutil4 12\n"), Some(86.0));
+        assert_eq!(parse_agx_util_pct("util1 250"), Some(100.0));
+        assert_eq!(parse_agx_util_pct("busy_ns 1\njobs 2"), None);
+        fg.observe(Some(90.0), Some(90.0));
+        fg.reset();
+        assert_eq!(fg, FgLoad::default());
+    }
+
+    #[test]
+    fn frame_guard_gpu_trigger_keeps_exact_restore_and_clears_reason() {
+        let mut f = Fake::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut lab = PerfLab::default();
+        let mut ev = VecDeque::new();
+        let mut fg = FgLoad::default();
+        let step = |lab: &mut PerfLab, f: &mut Fake, fg: &mut FgLoad, gpu: f64, s: u64, ev: &mut VecDeque<GovEvent>| {
+            fg.observe(Some(gpu), Some(5.0));
+            let (l, c, r) = frame_guard_inputs(false, 0.0, Level::Calm, 0.0, fg);
+            lab.frame_guard_tick(f, true, l, c, &r, at(s), ev);
+        };
+        step(&mut lab, &mut f, &mut fg, 86.0, 0, &mut ev);
+        assert!(!lab.frame_guard_active && lab.frame_guard_reason.is_none());
+        step(&mut lab, &mut f, &mut fg, 88.0, 2, &mut ev);
+        assert!(lab.frame_guard_active);
+        assert_eq!(lab.frame_guard_reason.as_deref(), Some("gpu 88%"));
+        assert_eq!((f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]), (0, 0));
+        assert_eq!(ev.back().map(|e| (e.kind.as_str(), e.reason.as_str())), Some(("frame_guard", "gpu 88%")));
+        // GPU quiet: exactly FRAME_GUARD_CALM (10 s) before blur/shadows return.
+        for s in [4, 6, 8, 10, 12] {
+            step(&mut lab, &mut f, &mut fg, 10.0, s, &mut ev);
+            assert!(lab.frame_guard_active, "t={s}");
+            assert_eq!(lab.frame_guard_reason.as_deref(), Some("gpu 88%"));
+        }
+        step(&mut lab, &mut f, &mut fg, 10.0, 14, &mut ev);
+        assert!(!lab.frame_guard_active);
+        assert!(lab.frame_guard_reason.is_none(), "reason cleared on release");
+        assert_eq!((f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]), (1, 1), "exact values back");
+        // Toggle off while active: everything back, reason cleared.
+        lab.frame_guard_tick(&mut f, true, true, false, "io psi 17%", at(20), &mut ev);
+        assert_eq!(lab.frame_guard_reason.as_deref(), Some("io psi 17%"));
+        lab.frame_guard_tick(&mut f, false, true, false, "io psi 17%", at(22), &mut ev);
+        assert!(!lab.frame_guard_active && lab.frame_guard_reason.is_none());
+        assert_eq!((f.hypr[HYPR_BLUR], f.hypr[HYPR_SHADOW]), (1, 1));
+        // governor-release path clears it as well.
+        lab.frame_guard_tick(&mut f, true, true, false, "critical", at(30), &mut ev);
+        assert!(lab.frame_guard_reason.is_some());
+        lab.release_all(&mut f);
+        assert!(lab.frame_guard_reason.is_none());
+    }
+
+    #[test]
+    fn status_json_validates_v07_fields() {
+        let v = crate::json::from_str(&status_json()).unwrap();
+        assert_eq!(v["root_io_sched"].as_str(), Some(""));
+        assert_eq!(v["io_max_count"].as_u64(), Some(0));
+        assert!(v["sched_ext_ops"].is_null() && v["frame_guard_reason"].is_null());
+        assert!(write_state(&json!({
+            "root_io_sched": "none",
+            "io_max_count": 2,
+            "sched_ext_ops": "lavd",
+            "frame_guard_reason": "gpu 86%"
+        })));
+        let v = crate::json::from_str(&status_json()).unwrap();
+        assert_eq!(v["root_io_sched"].as_str(), Some("none"));
+        assert_eq!(v["io_max_count"].as_u64(), Some(2));
+        assert_eq!(v["sched_ext_ops"].as_str(), Some("lavd"));
+        assert_eq!(v["frame_guard_reason"].as_str(), Some("gpu 86%"));
+        assert!(write_state(&json!({
+            "root_io_sched": "bad/sched",
+            "io_max_count": 99999,
+            "sched_ext_ops": "bad name",
+            "frame_guard_reason": 5
+        })));
+        let v = crate::json::from_str(&status_json()).unwrap();
+        assert_eq!(v["root_io_sched"].as_str(), Some(""));
+        assert_eq!(v["io_max_count"].as_u64(), Some(4096));
+        assert!(v["sched_ext_ops"].is_null() && v["frame_guard_reason"].is_null());
     }
 }

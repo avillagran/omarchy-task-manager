@@ -8,8 +8,12 @@ omarchy plugin add https://github.com/avillagran/omarchy-task-manager --enable -
 
 Rootless direct install for Omarchy. It places **Task Manager** on your bar and enables the **memory management fixes** out of the box:
 
-- **Hardware-aware memory governor** — proactively compresses cold background app pages into zram (never disk swap), guards file cache via kernel refault rate, and scales automatically to 8 GB / ≤ 2 P-core fanless chips as well as 16–64 GB+ systems.
-- **App Nap CPU QoS** — activates `+cpu` weights in `app-graphical.slice` at runtime so background graphical apps yield CPU cleanly to your focused window (an optional helper script to persist the `+cpu` user drop-in across reloads lives on the [`install` branch](https://github.com/avillagran/omarchy-task-manager/blob/install/run.sh)).
+- **Closed-loop memory governor (v0.5)** — lockless cgroup v2 `memory.stat` accounting (`inactive_anon` bounds, two-speed per-scope AIMD refault backoff, zram compressibility filter), focused-browser cold-tab reclaim, hidden-Electron fast reclaim, Holt predictive spike escalation, `swappiness=0` cold file-cache fallback when zram fills, unified GPU (UMA) accounting, and automatic scaling from 8 GB / ≤ 2 P-core fanless chips to 64 GB+ workstations.
+- **App Nap CPU QoS & `< 1 ms` focus wakeup** — activates `+cpu` weights in `app-graphical.slice` at runtime, puts deeply idle background scopes into `cpu.idle=1` (`SCHED_IDLE`), coalesces UserNS browser/Electron renderer timers via `/proc/<pid>/timerslack_ns`, defers automatically when `sched_ext` is active, and restores focused scopes in `< 1 ms` over Hyprland `socket2` (an optional helper script to persist the `+cpu` user drop-in across reloads lives on the [`install` branch](https://github.com/avillagran/omarchy-task-manager/blob/install/run.sh)).
+- **Performance Lab toggles (v0.6)** — live A/B toggles in Settings (and via `task-manager pref`) for **Disk I/O QoS** (`govIoQos`, rootless `ioprio_set` + cgroup `io.prio.class=idle` with `< 1 ms` focus restore), **Timer coalescing** (`govTimerslack`), **Auto Frame-Guard** (`govFrameGuard`, runtime Hyprland `direct_scanout` + automatic blur/shadow relief under load), and **Focus Boost** (`govFocusBoost`, foreground `cpu.weight=500` + AC-only temporary boost), plus a live Runtime Stack status strip (`sched_ext`, `+io`, `I/O QoS`, `Frame-Guard`, `Boost`, `btrfs`).
+- **Transparent memory UX & per-app rules** — live measured zram savings ledger (`+GB saved (3.0×)`), compressed-pool overlay in the RAM bar, per-app packed memory readout, 5-minute stall proof, live Explain event feed, 1-verb Smart Nudge, and per-app `HOT` (pin) / `EAGER` memory rules (`M` key or `task-manager rule <app> <pin|eager|smart>`).
+
+For testing the `dev` branch together with reversible previews of the companion upstream Omarchy OS patches, see the [`install` branch guide](https://github.com/avillagran/omarchy-task-manager/tree/install).
 
 ![Processes tab: unified RAM bar, live memory governor HUD, apps and background groups with CPU sparklines, and smooth CPU/RAM/core activity graph](preview.png)
 
@@ -77,7 +81,8 @@ they come back like nothing happened.
   PipeWire) responsive under heavy load via per-thread `uclamp_min` scheduling
   hints without leaving E-core contention to stall the compositor.
 - **Keyboard first.** `1`/`2`/`3` or `Tab` switch views, `↑↓` select, `Enter`
-  focus, `Space` pause, `X` kill, `→` tree, `K` click-kill, `G` graphs,
+  focus, `Space` pause, `M` cycle memory rule (`Smart` / `HOT` / `EAGER`),
+  `X` kill, `→` tree, `K` click-kill, `G` graphs,
   `D` cores, `B` bar mode, `R` refresh, `Esc` close. A legend line at the
   bottom of the card lists them all.
 - **A list you can scan.** App icons, a RAM bar coloured by how full memory

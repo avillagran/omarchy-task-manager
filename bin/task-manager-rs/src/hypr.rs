@@ -198,17 +198,17 @@ pub fn batch(cmds: &[String]) -> bool {
 
 /// Event stream (socket2), read line by line with a per-line cap: longer
 /// lines are dropped whole and reading continues at the next newline.
-pub fn events(mut on_line: impl FnMut(&str) -> bool) {
+/// Returns `false` if the socket cannot be connected (never exits the process).
+pub fn try_events(mut on_line: impl FnMut(&str) -> bool) -> bool {
     let Some(mut s) = socket(".socket2.sock") else {
-        eprintln!("follow: cannot connect to the Hyprland event socket");
-        std::process::exit(1);
+        return false;
     };
     let mut buf = [0u8; 8192];
     let mut line: Vec<u8> = Vec::with_capacity(EVENT_LINE_CAP);
     let mut overflow = false;
     loop {
         let n = match s.read(&mut buf) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return true,
             Ok(n) => n,
         };
         for &b in &buf[..n] {
@@ -216,7 +216,7 @@ pub fn events(mut on_line: impl FnMut(&str) -> bool) {
                 if !overflow {
                     if let Ok(l) = std::str::from_utf8(&line) {
                         if !on_line(l) {
-                            return;
+                            return true;
                         }
                     }
                 }
@@ -231,6 +231,14 @@ pub fn events(mut on_line: impl FnMut(&str) -> bool) {
                 }
             }
         }
+    }
+}
+
+/// Event stream (socket2) for the `follow` subcommand (exits 1 if unavailable).
+pub fn events(on_line: impl FnMut(&str) -> bool) {
+    if !try_events(on_line) {
+        eprintln!("follow: cannot connect to the Hyprland event socket");
+        std::process::exit(1);
     }
 }
 
