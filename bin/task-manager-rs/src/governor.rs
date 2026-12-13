@@ -5202,11 +5202,17 @@ impl Governor {
         //    - Calibrated EEVDF 2.0 ms latency slice while CPU is contended
         if Self::mode() != "off" && !sched_ext_active() {
             let lab_prefs = LabPrefs::current();
+            let app_nap_on = pref_num("govAppNap", 1.0) > 0.0;
             if let Ok(p32) = u32::try_from(pid) {
                 let topo = cpu_topology();
-                let u_want = focus_uclamp_target(lab_prefs.focus_boost, topo);
+                // Zero-idle-power default: under App Nap, enable UI/renderer P-core
+                // uclamp_min and 2.0 ms EEVDF slice automatically when CPU is contended
+                // (or always for uclamp_min when Focus Boost is explicitly enabled).
+                let lane_uclamp = lab_prefs.focus_boost || (app_nap_on && self.cpu_busy);
+                let lane_slice = lab_prefs.focus_boost || app_nap_on;
+                let u_want = focus_uclamp_target(lane_uclamp, topo);
                 self.sync_focus_uclamp(Some(p32), u_want);
-                let s_want = focus_slice_target(lab_prefs.focus_boost, self.cpu_busy, topo, self.default_slice_ns);
+                let s_want = focus_slice_target(lane_slice, self.cpu_busy, topo, self.default_slice_ns);
                 self.sync_focus_slice(Some(p32), s_want);
             }
         }
@@ -5850,15 +5856,19 @@ impl Governor {
         let fb_busy = self.cpu_load && desk.focus.is_some();
         self.lab
             .focus_boost_tick(&mut live_lab, lab.focus_boost, fb_busy, &fg_app, now, &mut self.events);
-        // v0.8 Focus Latency Lane: UI-thread uclamp_min (hybrid >= 4 P-cores)
-        // and calibrated EEVDF 2.0 ms slice under CPU contention (when base slice >= 2.5 ms).
+        // Focus Latency Lane: UI/active-renderer/GPU P-core uclamp_min (hybrid >= 4 P-cores)
+        // and calibrated EEVDF 2.0 ms slice under CPU contention (base slice >= 2.5 ms).
+        // Zero idle battery cost: under default App Nap both lanes stay off when `!cpu_busy`,
+        // activating automatically under contention (Focus Boost keeps uclamp_min on always).
         let focus_p32 = desk.focus.and_then(|p| u32::try_from(p).ok());
-        if scx_on || !lab.focus_boost {
+        let lane_uclamp = lab.focus_boost || (app_nap_on && self.cpu_busy);
+        let lane_slice = lab.focus_boost || app_nap_on;
+        if scx_on || (!lane_uclamp && !lane_slice) {
             self.sync_focus_uclamp(None, None);
             self.sync_focus_slice(None, None);
         } else {
-            self.sync_focus_uclamp(focus_p32, focus_uclamp_target(true, topo));
-            let s_want = focus_slice_target(true, self.cpu_busy, topo, self.default_slice_ns);
+            self.sync_focus_uclamp(focus_p32, focus_uclamp_target(lane_uclamp, topo));
+            let s_want = focus_slice_target(lane_slice, self.cpu_busy, topo, self.default_slice_ns);
             self.sync_focus_slice(focus_p32, s_want);
         }
         // Heterogeneous P+E CPUs: keep session.slice threads (compositor + shell)
@@ -6701,12 +6711,15 @@ impl Governor {
         }
         if !stale.is_empty() {
             let (_, rem) = release_bg_renderer_nice(&stale);
+            let mut removed = 0usize;
             for k in stale.keys() {
-                if !rem.contains_key(k) {
-                    self.saved_bg_renderer_nice.remove(k);
+                if !rem.contains_key(k) && self.saved_bg_renderer_nice.remove(k).is_some() {
+                    removed += 1;
                 }
             }
-            let _ = self.persist();
+            if removed > 0 {
+                let _ = self.persist();
+            }
         }
         if !active || targets.is_empty() {
             return;
