@@ -6,6 +6,14 @@
 omarchy plugin add https://github.com/avillagran/omarchy-task-manager --enable --yes && omarchy bar put io.github.avillagran.omarchy-task-manager --section right
 ```
 
+Updating from an earlier version (v0.7 or older):
+
+```sh
+omarchy plugin update io.github.avillagran.omarchy-task-manager --yes
+```
+
+*(Starting with v0.8, future updates notify automatically and install in 1 click directly from inside the widget.)*
+
 ![Processes tab: unified RAM bar, live memory governor HUD, apps and background groups with smooth CPU sparklines, and CPU/RAM/core activity graph](preview.png)
 
 | GPUs (`2`) | Compositor FPS (`3`) | Settings → Lab (`O`) |
