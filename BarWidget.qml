@@ -2174,6 +2174,7 @@ BarWidget {
         root.refreshHistory()
         if (root.activeTab === "gpus") root.refreshGpus()
         root.readKeybind()
+        root.readSysPatches()
       }
       root.selIdx = (root.apps.length + root.background.length) ? 0 : -1
       Qt.callLater(function() { if (root.popupOpen) card.forceActiveFocus() })
@@ -2351,6 +2352,21 @@ BarWidget {
   property int sysInstalledCount: 0
   property bool sysNeedsReboot: false
   property bool sysPatchesLoaded: false
+  property bool labBannerDismissed: false
+  function sysMissingNames() {
+    var names = []
+    if (root.sysCpuState === "missing") names.push("+cpu")
+    if (root.sysIoState === "missing") names.push("+io")
+    if (root.sysNiceState === "missing") names.push("+nice")
+    if (root.sysZramState === "missing") names.push("zram")
+    if (root.sysThpState === "missing") names.push("mTHP")
+    if (root.sysMglruState === "missing") names.push("MGLRU")
+    return names.join(", ")
+  }
+  function openLabSettings() {
+    root.prefsTab = "lab"
+    root.prefsOpen = true
+  }
   function sysPatchPrefix(st) {
     return st === "active" ? "✓ " : (st === "installed" ? "↻ " : "○ ")
   }
@@ -3430,6 +3446,78 @@ BarWidget {
                 hoverEnabled: true
                 cursorShape: root.updateRunning ? Qt.BusyCursor : Qt.PointingHandCursor
                 onClicked: root.runPluginUpdate()
+              }
+            }
+          }
+        }
+
+        // Home-screen Lab badge/banner: surfaces missing optional Lab / OS
+        // patches (+cpu, +io, +nice, zram, mTHP, MGLRU) and jumps straight to
+        // Settings -> Lab in one click. Vanishes automatically once active.
+        Rectangle {
+          id: labBanner
+          visible: !root.prefsOpen
+                   && !root.labBannerDismissed
+                   && root.launcherPathSafe
+                   && root.sysPatchesLoaded
+                   && (root.sysMissingCount > 0 || root.sysNeedsReboot)
+          Layout.fillWidth: true
+          implicitHeight: labBannerRow.implicitHeight + Style.space(12)
+          readonly property color tint: root.sysMissingCount > 0 ? Color.accent : Color.warning
+          color: Qt.rgba(tint.r, tint.g, tint.b, 0.12)
+          border.color: Qt.rgba(tint.r, tint.g, tint.b, 0.45)
+          border.width: 1
+          radius: Style.cornerRadius - 2
+
+          RowLayout {
+            id: labBannerRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(8)
+            spacing: Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              text: "\uF0C3"
+              color: labBanner.tint
+              font.family: root.iconFont
+              font.pixelSize: Style.font.body
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.sysMissingCount > 0
+                    ? root.trFmt("labBannerMissing", root.sysMissingNames())
+                    : root.tr("labBannerReboot")
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              elide: Text.ElideRight
+            }
+
+            Chip {
+              label: root.sysMissingCount > 0 ? root.tr("labBannerBtn") : root.tr("prefsTabLab")
+              active: root.sysMissingCount > 0
+              onClicked: root.openLabSettings()
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: "×"
+              color: root.dimText(labDismissMa.containsMouse ? 0.95 : 0.5)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              MouseArea {
+                id: labDismissMa
+                anchors.fill: parent
+                anchors.margins: -4
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.labBannerDismissed = true
               }
             }
           }
