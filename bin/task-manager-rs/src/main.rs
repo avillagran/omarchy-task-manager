@@ -3320,6 +3320,9 @@ struct LiveOps {
     /// Detached background drain in long-running `cmd_watch`; synchronous drain
     /// in one-shot `cmd_freeze` so manual Pause actually reclaims before `main()` exits.
     async_drain: bool,
+    /// True only for memory-critical watchdog freezes (may use full swap).
+    /// Manual/non-critical pauses drain strictly into ZRAM (never spill to SSD).
+    emergency: bool,
 }
 
 impl FreezeOps for LiveOps {
@@ -3352,18 +3355,19 @@ impl FreezeOps for LiveOps {
         // synchronous `memory.high = 48 MiB` squeeze (at `vm.swappiness=1`,
         // `memory.high` strips `.text`/`.pak`/FUSE file pages and risks SIGBUS).
         let floor = governor::MemProfile::current().freeze_floor_bytes();
+        let zram_only = !self.emergency;
         if self.async_drain {
             let cg_owned = cg.to_string();
             let _ = std::thread::Builder::new()
                 .name("tm-drain".into())
                 .spawn(move || {
-                    let freed = drain_frozen(&cg_owned, floor, deadline);
+                    let freed = drain_frozen(&cg_owned, floor, deadline, zram_only);
                     if freed > 0 {
                         eprintln!("freeze: drained {} MB anon from {}", freed >> 20, unit_of(&cg_owned));
                     }
                 });
         } else {
-            let freed = drain_frozen(cg, floor, deadline);
+            let freed = drain_frozen(cg, floor, deadline, zram_only);
             if freed > 0 {
                 eprintln!("freeze: drained {} MB anon from {}", freed >> 20, unit_of(cg));
             }
@@ -3435,12 +3439,16 @@ fn freeze_members(
 }
 
 /// Bounded drain loop for a frozen leaf: up to FREEZE_DRAIN_CHUNKS reclaim
-/// chunks while it holds more than `floor`, stopping at `deadline` or when
-/// a chunk frees nothing.
-fn drain_frozen(cgpath: &str, floor: u64, deadline: std::time::Instant) -> u64 {
+/// chunks while it holds more than `floor`, stopping at `deadline`, when
+/// a chunk frees nothing, or (for non-emergency `zram_only` pauses) when fast
+/// zram has < 128 MiB free so manual pauses never spill cold pages to SSD.
+fn drain_frozen(cgpath: &str, floor: u64, deadline: std::time::Instant, zram_only: bool) -> u64 {
     let mut total = 0;
     for _ in 0..FREEZE_DRAIN_CHUNKS {
         if !scope_frozen(cgpath) {
+            break;
+        }
+        if zram_only && zram_free_mb() < 128 {
             break;
         }
         let cur = mem_current(cgpath);
@@ -3477,14 +3485,46 @@ fn scope_is_thawed(cg: &str) -> bool {
         || cg_exists(cg) == Some(false)
 }
 
-/// One scope: our memory.high back (per `m`), freeze=0, then confirmed by
-/// the kernel. True only when BOTH the limit and the thaw are settled.
+/// One scope: restore memory.high, pre-thaw timer slack / E-core clamps, and
+/// grant transient P-core cpu.weight BEFORE freeze=0 so the very first wakeup
+/// never stalls 100 ms on NO_HZ CPUs or decompresses ZRAM on E-cores.
 fn thaw_scope_confirmed(cg: &str, m: &Marker) -> bool {
     if cg_exists(cg) == Some(false) {
         return true;
     }
     // The user's own memory.high back BEFORE resuming.
     let high_ok = restore_scope_high(cg, m);
+    // Pre-thaw hygiene: clear napped cpu.uclamp.max / cpu.idle, boost cpu.weight
+    // for fast ZRAM page-fault decompression, and restore napped timerslack_ns
+    // BEFORE unfreezing so the first BeginFrame/rAF never sleeps 100 ms.
+    let _ = cg_write(cg, "cpu.idle", "0");
+    let _ = cg_write(cg, "cpu.uclamp.max", "max");
+    if read_trim(&format!("{CGROOT}{cg}/cpu.weight"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|w| w < 100)
+    {
+        let _ = cg_write(cg, "cpu.weight", "500");
+    }
+    if let Some(pids) = scope_all_procs(cg) {
+        for p in pids.into_iter().take(64) {
+            let Ok(pid) = u32::try_from(p) else {
+                continue;
+            };
+            if let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+                for ent in rd.flatten().take(32) {
+                    let Some(tid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                        continue;
+                    };
+                    let sp = format!("/proc/{pid}/task/{tid}/timerslack_ns");
+                    if let Some(cur) = read_trim(&sp).and_then(|s| s.parse::<u64>().ok()) {
+                        if cur == governor::TIMERSLACK_ELEVATED_NS || cur == governor::TIMERSLACK_NAPPED_NS {
+                            let _ = safefs::write_kernel_io(&sp, "50000");
+                        }
+                    }
+                }
+            }
+        }
+    }
     cg_write(cg, "cgroup.freeze", "0");
     let thawed = (0..10).any(|i| {
         if i > 0 {
@@ -3548,7 +3588,7 @@ fn cmd_freeze(t: Target) {
     refuse_protected(t.pid);
     let c0 = fresh_comm(t.pid);
     let mut changed = false;
-    let got = freeze_members(&mut LiveOps { async_drain: false }, &c0, || {
+    let got = freeze_members(&mut LiveOps { async_drain: false, emergency: false }, &c0, || {
         // The ANR dialog goes off BEFORE the app stops answering pings.
         if !anr::suppress_once() {
             eprintln!("task-manager: could not switch the ANR dialog off; freezing anyway");
@@ -4724,7 +4764,7 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
     // freeze_members returns strictly what THIS call froze/stopped and marked
     // under state_lock() (with its newly assigned pause generations), after
     // final_veto already rejected anything still marked under the lock.
-    let owned = freeze_members(&mut LiveOps { async_drain: true }, &name, || {
+    let owned = freeze_members(&mut LiveOps { async_drain: true, emergency: true }, &name, || {
         if !anr::suppress_once() {
             eprintln!("watch: could not switch the ANR dialog off before freezing {name}; the watchdog keeps retrying");
         }
@@ -5558,7 +5598,13 @@ fn cmd_watch(lifeline: bool, stream: bool) {
             && !pop
             && !mon_open
             && !gov.has_bg_renderers();
-        let max_sleep = std::time::Duration::from_millis(if calm_idle { 1000 } else { 500 });
+        let max_sleep = std::time::Duration::from_millis(if gov.has_bg_renderers() {
+            250
+        } else if calm_idle {
+            1000
+        } else {
+            500
+        });
         let mut wake_at = (after_now + max_sleep).min(next_gov).min(next_hist);
         if stream {
             wake_at = wake_at.min(next_stream);

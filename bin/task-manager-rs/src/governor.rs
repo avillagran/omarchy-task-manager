@@ -82,6 +82,13 @@ pub const CPU_WEIGHT_FOREGROUND: u64 = 300;
 pub const CPU_WEIGHT_NAPPED: u64 = 20;
 pub const CPU_WEIGHT_BATCH_ELEVATED: u64 = 25;
 pub const CPU_WEIGHT_BATCH_CRITICAL: u64 = 10;
+/// Idle threshold (seconds) before hidden unfocused apps yield CPU weight
+/// under CPU contention in `Level::Calm` (weight-only, zero clamp/timerslack).
+pub const CPU_BUSY_NAP_IDLE_S: u64 = 20;
+/// Deepened nice value for Chromium/Electron background renderers that
+/// Chromium already demoted to `nice > 0` (typically +5) under `LimitNICE=20`.
+/// Kernel EEVDF weight ratio vs nice 0 goes from 3.1:1 (+5) to 9.3:1 (+10).
+pub const BG_RENDERER_NICE: i32 = 10;
 /// How long a leaf's peak usage keeps protecting it (floor = peak / 2).
 const PEAK_WINDOW: Duration = Duration::from_secs(120);
 /// Emergency sweep: one memory.reclaim write, and the wall-clock deadline.
@@ -1406,6 +1413,7 @@ pub fn is_focus_ui_thread_comm(comm: &str) -> bool {
         "vizcompositor",
         "crbrowsermain",
         "crrenderermain",
+        "crgpumain",
         "qsgrenderthread",
         "geckomain",
         "renderthread",
@@ -1446,17 +1454,20 @@ fn proc_start_and_nthreads(pid: u32) -> Option<(u64, u64)> {
 }
 
 /// Collect `(pid, tid, starttime)` for interactive UI/render threads of one
-/// focused window process (main thread + UI/compositor/render threads, cap 12,
-/// scanning at most 128 task entries).
-fn focus_ui_threads(pid: u32) -> Vec<(u32, u32, u64)> {
-    let mut out = Vec::new();
+/// focused window process AND its active Chromium/Electron sibling renderer
+/// (`--type=renderer`, `nice <= 0`) and GPU (`--type=gpu-process`) processes
+/// inside the same app scope (cap 24 TIDs total so scans stay < 0.5 ms).
+fn collect_ui_tids_for_pid(pid: u32, out: &mut Vec<(u32, u32, u64)>, cap: usize) {
+    if out.len() >= cap {
+        return;
+    }
     if let Some(st) = thread_start_time(pid, pid) {
         out.push((pid, pid, st));
     }
     let task_dir = format!("/proc/{pid}/task");
     if let Ok(rd) = std::fs::read_dir(&task_dir) {
-        for ent in rd.flatten().take(128) {
-            if out.len() >= 12 {
+        for ent in rd.flatten().take(96) {
+            if out.len() >= cap {
                 break;
             }
             let Some(tid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
@@ -1472,6 +1483,51 @@ fn focus_ui_threads(pid: u32) -> Vec<(u32, u32, u64)> {
             if let Some(st) = thread_start_time(pid, tid) {
                 out.push((pid, tid, st));
             }
+        }
+    }
+}
+
+fn focus_ui_threads(pid: u32) -> Vec<(u32, u32, u64)> {
+    const CAP: usize = 24;
+    let mut out = Vec::new();
+    collect_ui_tids_for_pid(pid, &mut out, CAP);
+    if out.len() >= CAP {
+        return out;
+    }
+    // Multi-process Chromium/Electron apps run CrRendererMain, VizCompositorThread,
+    // and CrGpuMain in child processes inside the focused scope. Boost only the
+    // GPU process and active (`nice <= 0`) renderers — never background tabs (`nice > 0`).
+    let Some((rel, _)) = proc_cgroup(pid as u64) else {
+        return out;
+    };
+    let app_prefix = format!("{}/app.slice/", user_root());
+    if !rel.starts_with(&app_prefix) {
+        return out;
+    }
+    for sp in procs(&rel).into_iter().take(64) {
+        if out.len() >= CAP {
+            break;
+        }
+        let Ok(spid) = u32::try_from(sp) else {
+            continue;
+        };
+        if spid == pid {
+            continue;
+        }
+        let Some((nice, _)) = proc_nice_and_start(spid) else {
+            continue;
+        };
+        if nice > 0 {
+            continue;
+        }
+        let Some(raw) = crate::safefs::read_kernel(&format!("/proc/{spid}/cmdline"), 4096) else {
+            continue;
+        };
+        let cmd = String::from_utf8_lossy(&raw).replace('\0', " ");
+        let is_gpu = cmd.contains("--type=gpu-process");
+        let is_active_renderer = cmd.contains("--type=renderer") && !cmd.contains("--extension-process");
+        if is_gpu || is_active_renderer {
+            collect_ui_tids_for_pid(spid, &mut out, CAP);
         }
     }
     out
@@ -1849,14 +1905,10 @@ const FOCUS_EEVDF_MIN_DEFAULT_NS: u64 = 2_500_000;
 pub fn focus_slice_target(
     focus_boost: bool,
     cpu_busy: bool,
-    topo: Option<(u32, usize)>,
+    _topo: Option<(u32, usize)>,
     default_slice_ns: Option<u64>,
 ) -> Option<u64> {
     if !focus_boost || !cpu_busy {
-        return None;
-    }
-    let (_, pcores) = topo?;
-    if pcores < 4 {
         return None;
     }
     if default_slice_ns.is_some_and(|d| d >= FOCUS_EEVDF_MIN_DEFAULT_NS) {
@@ -2041,16 +2093,32 @@ pub fn qos_policy(
             if f.app_focused || f.exempt_from_nap || f.app_visible {
                 return QosTarget::NONE;
             }
-            let min_idle = match level {
-                Level::Critical => p.idle_critical_s,
-                Level::Elevated => p.idle_elevated_s,
-                Level::Calm if mode == "proactive" => p.idle_elevated_s.saturating_mul(2),
-                Level::Calm => return QosTarget::NONE,
-            };
-            if f.idle_s >= min_idle {
-                low(CPU_WEIGHT_NAPPED)
-            } else {
-                QosTarget::NONE
+            match level {
+                Level::Critical => {
+                    if f.idle_s >= p.idle_critical_s {
+                        low(CPU_WEIGHT_NAPPED)
+                    } else {
+                        QosTarget::NONE
+                    }
+                }
+                Level::Elevated => {
+                    if f.idle_s >= p.idle_elevated_s {
+                        low(CPU_WEIGHT_NAPPED)
+                    } else {
+                        QosTarget::NONE
+                    }
+                }
+                Level::Calm => {
+                    if mode == "proactive" && f.idle_s >= p.idle_elevated_s.saturating_mul(2) {
+                        low(CPU_WEIGHT_NAPPED)
+                    } else if cpu_busy && f.idle_s >= CPU_BUSY_NAP_IDLE_S {
+                        // Weight-only yield under CPU contention in Calm (no uclamp/timerslack)
+                        // so background audio/calls stay untouched while foreground gets ~80%+ share.
+                        QosTarget { cpu_weight: Some(CPU_WEIGHT_BATCH_ELEVATED), uclamp_max_pct: None }
+                    } else {
+                        QosTarget::NONE
+                    }
+                }
             }
         }
         Class::Service | Class::Protected => QosTarget::NONE,
@@ -2341,7 +2409,35 @@ where
 }
 
 fn release_timerslack_tids(saved: &OwnedSlack) -> (usize, OwnedSlack) {
-    release_timerslack_tids_with(saved, thread_start_time, read_timerslack_ns, write_timerslack_ns)
+    let (mut n, rem) = release_timerslack_tids_with(saved, thread_start_time, read_timerslack_ns, write_timerslack_ns);
+    // Sweep live child threads of every restored PID: threads spawned while
+    // napped inherit `wrote` (50/100 ms) into both `timer_slack_ns` and
+    // `default_timer_slack_ns` and were skipped by `cur >= want`. Restore them
+    // back to the recorded leader original so they never stay stuck at 100 ms.
+    let mut pid_restore: BTreeMap<u32, (u64, BTreeSet<u64>)> = BTreeMap::new();
+    for (k, &(orig, wrote)) in saved {
+        if let Some((pid, _, _)) = parse_tid_key(k) {
+            let entry = pid_restore.entry(pid).or_insert_with(|| (orig, BTreeSet::new()));
+            entry.0 = entry.0.min(orig);
+            entry.1.insert(wrote);
+        }
+    }
+    for (pid, (orig, wants)) in pid_restore {
+        let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for ent in rd.flatten().take(96) {
+            let Some(tid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if let Some(cur) = read_timerslack_ns(pid, tid) {
+                if wants.contains(&cur) && write_timerslack_ns(pid, tid, orig) {
+                    n += 1;
+                }
+            }
+        }
+    }
+    (n, rem)
 }
 
 fn read_uclamp_max(rel: &str) -> Option<String> {
@@ -2469,17 +2565,26 @@ fn desktop() -> Desktop {
 
 impl Desktop {
     /// (class, focus pid here, app focused) of a leaf.
+    /// Scopes that own their own Hyprland window (`win_pid`) match focus strictly
+    /// by PID/scope so multiple Chrome/WebApp/Electron instances do not mask one
+    /// another as focused; windowless helper scopes still inherit `focus_comm`.
     fn facts(&self, rel: &str, pids: &[u64], comms: &[String]) -> (Class, bool, bool) {
         let focus_pid = self.focus.map(|f| pids.contains(&f)).unwrap_or(false);
-        let app_focused = focus_pid || self.focus_comm.as_ref().map(|c| comms.contains(c)).unwrap_or(false);
         let win_pid = pids.iter().any(|p| self.windowed.contains(p));
+        let app_focused = focus_pid
+            || (!win_pid && self.focus_comm.as_ref().map(|c| comms.contains(c)).unwrap_or(false));
         let win_comm = comms.iter().any(|c| self.windowed_comms.contains(c));
         (classify(rel, comms, focus_pid, win_pid, win_comm), focus_pid, app_focused)
     }
 
-    /// The leaf, or its app (same comm), has a window on screen.
+    /// The leaf (or, for windowless helpers, its app comm) has a window on screen.
     fn app_visible(&self, pids: &[u64], comms: &[String]) -> bool {
-        pids.iter().any(|p| self.visible.contains(p)) || comms.iter().any(|c| self.visible_comms.contains(c))
+        let win_pid = pids.iter().any(|p| self.windowed.contains(p));
+        if win_pid {
+            pids.iter().any(|p| self.visible.contains(p))
+        } else {
+            comms.iter().any(|c| self.visible_comms.contains(c))
+        }
     }
 
     /// Best MRU focus rank for this leaf (0 = focused, 1 = previous window, higher = older).
@@ -2607,6 +2712,70 @@ fn saved_str_json(saved: &OwnedStr) -> Value {
 /// Only values still equal to what we wrote: anything else was changed since
 /// by someone else (thaw, the user) and is theirs now. Ownership of any entry
 /// whose restoration fails is retained in governor.json for later retry.
+type OwnedNice = BTreeMap<String, (i32, i32)>;
+
+fn parse_pid_start_key(k: &str) -> Option<(u32, u64)> {
+    let (p, s) = k.split_once(':')?;
+    Some((p.parse().ok()?, s.parse().ok()?))
+}
+
+fn load_saved_nice_key(v: &Value, key: &str) -> OwnedNice {
+    let mut out = BTreeMap::new();
+    let Some(obj) = v.get(key).and_then(|x| x.as_object()) else {
+        return out;
+    };
+    for (k, entry) in obj.iter().take(512) {
+        if parse_pid_start_key(k).is_none() {
+            continue;
+        }
+        let Some(o) = entry.get("orig").and_then(Value::as_i64).and_then(|x| i32::try_from(x).ok()) else {
+            continue;
+        };
+        let Some(w) = entry.get("wrote").and_then(Value::as_i64).and_then(|x| i32::try_from(x).ok()) else {
+            continue;
+        };
+        if (0..=19).contains(&o) && (0..=19).contains(&w) {
+            out.insert(k.clone(), (o, w));
+        }
+    }
+    out
+}
+
+fn saved_nice_json(saved: &OwnedNice) -> Value {
+    let m: Map = saved
+        .iter()
+        .map(|(k, (o, w))| (k.clone(), json!({"orig": *o as i64, "wrote": *w as i64})))
+        .collect();
+    Value::Object(m)
+}
+
+fn release_bg_renderer_nice(saved: &OwnedNice) -> (usize, OwnedNice) {
+    let mut n = 0;
+    let mut rem = BTreeMap::new();
+    for (k, &(orig, wrote)) in saved {
+        let Some((pid, start)) = parse_pid_start_key(k) else {
+            continue;
+        };
+        let Some((cur_nice, cur_start)) = proc_nice_and_start(pid) else {
+            continue;
+        };
+        if cur_start != start {
+            continue;
+        }
+        // Only restore if the process is still at the exact nice value we wrote
+        // (if Chromium already snapped it back to nice 0 on tab focus, drop ownership).
+        if cur_nice != wrote {
+            continue;
+        }
+        if crate::sys::set_process_nice(pid, orig) {
+            n += 1;
+        } else {
+            rem.insert(k.clone(), (orig, wrote));
+        }
+    }
+    (n, rem)
+}
+
 pub fn release_all() -> usize {
     let v = read_state();
     let saved = load_saved_u64(&v, "saved", "max");
@@ -2619,6 +2788,7 @@ pub fn release_all() -> usize {
     let saved_focus_uclamp_tids = load_saved_tids_key(&v, "saved_focus_uclamp_tids", 0);
     let saved_focus_slice_tids = load_saved_slack_key(&v, "saved_focus_slice_tids");
     let saved_bg_renderer_uclamp_tids = load_saved_tids_key(&v, "saved_bg_renderer_uclamp_tids", 1024);
+    let saved_bg_renderer_nice = load_saved_nice_key(&v, "saved_bg_renderer_nice");
     let default_slice_ns = crate::sys::get_task_sched_slice(0);
     // memory.low written by an earlier version (the focused-app protection,
     // since removed): still restored so an upgrade leaves nothing behind.
@@ -2636,6 +2806,7 @@ pub fn release_all() -> usize {
     let mut rem_focus_uclamp_tids: OwnedTids = BTreeMap::new();
     let mut rem_focus_slice_tids: OwnedSlack = BTreeMap::new();
     let mut rem_bg_renderer_uclamp_tids: OwnedTids = BTreeMap::new();
+    let mut rem_bg_renderer_nice: OwnedNice = BTreeMap::new();
     let mut rem_low: Owned = BTreeMap::new();
     let mut rem_ctrl: BTreeSet<String> = BTreeSet::new();
     let mut n = 0;
@@ -2718,6 +2889,11 @@ pub fn release_all() -> usize {
         n += restored;
         rem_bg_renderer_uclamp_tids = rem;
     }
+    if !saved_bg_renderer_nice.is_empty() {
+        let (restored, rem) = release_bg_renderer_nice(&saved_bg_renderer_nice);
+        n += restored;
+        rem_bg_renderer_nice = rem;
+    }
     if !lab.is_empty() {
         n += lab.release_all(&mut LiveLab { persist: false });
     }
@@ -2755,6 +2931,7 @@ pub fn release_all() -> usize {
         "saved_focus_uclamp_tids": saved_tids_json(&rem_focus_uclamp_tids),
         "saved_focus_slice_tids": saved_slack_json(&rem_focus_slice_tids),
         "saved_bg_renderer_uclamp_tids": saved_tids_json(&rem_bg_renderer_uclamp_tids),
+        "saved_bg_renderer_nice": saved_nice_json(&rem_bg_renderer_nice),
         "saved_ctrl": ctrl_json(&rem_ctrl),
         "limited": Vec::<Value>::new(),
         "napped": Vec::<Value>::new(),
@@ -4553,6 +4730,8 @@ pub struct Governor {
     saved_focus_slice_tids: OwnedSlack,
     /// Background Chromium/Electron renderer threads (`nice > 0`) clamped to E-core `uclamp_max`.
     saved_bg_renderer_uclamp_tids: OwnedTids,
+    /// Background Chromium/Electron renderers deepened from Chromium's `nice +5` to `+10`.
+    saved_bg_renderer_nice: OwnedNice,
     bg_renderer_failed: BTreeSet<String>,
     /// Two-speed calm tick counter: skips redundant 55-cgroup walks when completely idle.
     calm_skip_ticks: u8,
@@ -4566,9 +4745,9 @@ pub struct Governor {
     /// Kernel default EEVDF slice (`sched_runtime` on our own thread at startup)
     /// so release passes `0` instead of pinning `se.custom_slice = 1`.
     default_slice_ns: Option<u64>,
-    /// Memoized `(pid, starttime, num_threads) -> ui_threads` so focus sync
-    /// skips redundant `/proc/PID/task` walks every 2 s.
-    focus_threads_cache: Option<((u32, u64, u64), Vec<(u32, u32, u64)>)>,
+    /// Memoized `(pid, starttime, num_threads, scope_procs) -> ui_threads` so focus sync
+    /// skips redundant `/proc/PID/task` walks while still catching newly spawned tabs.
+    focus_threads_cache: Option<((u32, u64, u64, usize), Vec<(u32, u32, u64)>)>,
     focus_uclamp_failed: BTreeSet<String>,
     focus_slice_failed: BTreeSet<String>,
     /// Memoized `(pid -> (starttime, num_threads))` for `session.slice` to avoid
@@ -4658,6 +4837,7 @@ impl Governor {
             saved_focus_uclamp_tids: load_saved_tids_key(&rem, "saved_focus_uclamp_tids", 0),
             saved_focus_slice_tids: load_saved_slack_key(&rem, "saved_focus_slice_tids"),
             saved_bg_renderer_uclamp_tids: load_saved_tids_key(&rem, "saved_bg_renderer_uclamp_tids", 1024),
+            saved_bg_renderer_nice: load_saved_nice_key(&rem, "saved_bg_renderer_nice"),
             bg_renderer_failed: BTreeSet::new(),
             calm_skip_ticks: 0,
             force_scan: true,
@@ -4710,12 +4890,17 @@ impl Governor {
     /// `timerslack_ns` on any background Chromium renderer that Chromium just
     /// promoted back to `nice <= 0` (tab switch inside the same browser window).
     pub fn poll_bg_renderers_restore(&mut self) {
-        if self.saved_bg_renderer_uclamp_tids.is_empty() {
+        if self.saved_bg_renderer_uclamp_tids.is_empty() && self.saved_bg_renderer_nice.is_empty() {
             return;
         }
         let mut pids: BTreeSet<u32> = BTreeSet::new();
         for k in self.saved_bg_renderer_uclamp_tids.keys() {
             if let Some((pid, _, _)) = parse_tid_key(k) {
+                pids.insert(pid);
+            }
+        }
+        for k in self.saved_bg_renderer_nice.keys() {
+            if let Some((pid, _)) = parse_pid_start_key(k) {
                 pids.insert(pid);
             }
         }
@@ -4729,6 +4914,9 @@ impl Governor {
         if promoted.is_empty() {
             return;
         }
+        // Drop ownership of nice overrides on renderers Chromium already promoted back to nice 0.
+        self.saved_bg_renderer_nice
+            .retain(|k, _| !parse_pid_start_key(k).is_some_and(|(p, _)| promoted.contains(&p)));
         let mut stale_uc: OwnedTids = BTreeMap::new();
         for (k, &v) in &self.saved_bg_renderer_uclamp_tids {
             if parse_tid_key(k).is_some_and(|(p, _, _)| promoted.contains(&p)) {
@@ -4765,7 +4953,7 @@ impl Governor {
     }
 
     pub fn has_bg_renderers(&self) -> bool {
-        !self.saved_bg_renderer_uclamp_tids.is_empty()
+        !self.saved_bg_renderer_uclamp_tids.is_empty() || !self.saved_bg_renderer_nice.is_empty()
     }
 
     /// Fast 500 ms telemetry update for Holt predictive runway and lag-free PSI stall proof.
@@ -4957,6 +5145,7 @@ impl Governor {
                 || !self.saved_focus_uclamp_tids.is_empty()
                 || !self.saved_focus_slice_tids.is_empty()
                 || !self.saved_bg_renderer_uclamp_tids.is_empty()
+                || !self.saved_bg_renderer_nice.is_empty()
                 || !self.saved_ctrl.is_empty()
                 || !self.lab.is_empty()
             {
@@ -4973,6 +5162,7 @@ impl Governor {
                 self.saved_focus_uclamp_tids = load_saved_tids_key(&rem, "saved_focus_uclamp_tids", 0);
                 self.saved_focus_slice_tids = load_saved_slack_key(&rem, "saved_focus_slice_tids");
                 self.saved_bg_renderer_uclamp_tids = load_saved_tids_key(&rem, "saved_bg_renderer_uclamp_tids", 1024);
+                self.saved_bg_renderer_nice = load_saved_nice_key(&rem, "saved_bg_renderer_nice");
                 self.saved_ctrl = load_saved_ctrl(&rem);
                 self.lab = PerfLab::load(&rem);
                 if self.saved.is_empty()
@@ -4985,6 +5175,7 @@ impl Governor {
                     && self.saved_focus_uclamp_tids.is_empty()
                     && self.saved_focus_slice_tids.is_empty()
                     && self.saved_bg_renderer_uclamp_tids.is_empty()
+                    && self.saved_bg_renderer_nice.is_empty()
                     && self.saved_ctrl.is_empty()
                     && self.lab.is_empty()
                 {
@@ -5493,9 +5684,11 @@ impl Governor {
         let applied = self.apply_qos_plan(&plan, &idle_targets, &app_slice);
         // Rootless UserNS timerslack_ns coalescing on hidden Browser/Electron renderers.
         self.apply_timerslack(&slack_targets);
-        // Rootless per-TID E-core uclamp_max on Chromium-marked background renderers (nice > 0).
+        // Rootless per-TID E-core uclamp_max + deepened nice (+5 -> +10) on Chromium
+        // background renderers (works both on hybrid P+E and homogeneous x86 CPUs).
         let bg_uclamp = if scx_on || !app_nap_on { None } else { bg_renderer_uclamp_max_units(ecore) };
         self.sync_bg_renderer_uclamp(&bg_renderer_targets, bg_uclamp);
+        self.sync_bg_renderer_nice(&bg_renderer_targets, !scx_on && app_nap_on);
         // Performance Lab: I/O QoS, frame guard, focus boost.
         let mut live_lab = LiveLab { persist: true };
         if lab.io_qos {
@@ -6156,7 +6349,8 @@ impl Governor {
 
     fn focus_ui_threads_cached(&mut self, pid: u32) -> Vec<(u32, u32, u64)> {
         if let Some((st, nt)) = proc_start_and_nthreads(pid) {
-            let sig = (pid, st, nt);
+            let scope_n = proc_cgroup(pid as u64).map(|(rel, _)| procs(&rel).len()).unwrap_or(0);
+            let sig = (pid, st, nt, scope_n);
             if let Some((cached_sig, ref list)) = self.focus_threads_cache {
                 if cached_sig == sig {
                     return list.clone();
@@ -6171,12 +6365,17 @@ impl Governor {
     }
 
     fn sync_focus_uclamp(&mut self, pid: Option<u32>, target: Option<u32>) {
-        let want_pid = if target.is_some() { pid } else { None };
+        let threads = match (pid, target) {
+            (Some(p), Some(_)) => self.focus_ui_threads_cached(p),
+            _ => Vec::new(),
+        };
+        let want_keys: BTreeSet<String> = threads
+            .iter()
+            .map(|(tp, tid, st)| format!("{tp}:{tid}:{st}"))
+            .collect();
         let mut stale = BTreeMap::new();
         for (k, &v) in &self.saved_focus_uclamp_tids {
-            let keep = want_pid.is_some()
-                && parse_tid_key(k).is_some_and(|(p, _, _)| Some(p) == want_pid)
-                && target == Some(v.1);
+            let keep = target == Some(v.1) && want_keys.contains(k);
             if !keep {
                 stale.insert(k.clone(), v);
             }
@@ -6190,14 +6389,17 @@ impl Governor {
             }
             let _ = self.persist();
         }
-        let (Some(p), Some(want)) = (want_pid, target) else {
+        let Some(want) = target else {
             self.focus_uclamp_failed.clear();
             return;
         };
+        if pid.is_none() {
+            self.focus_uclamp_failed.clear();
+            return;
+        }
         if self.focus_uclamp_failed.len() > 256 {
             self.focus_uclamp_failed.clear();
         }
-        let threads = self.focus_ui_threads_cached(p);
         let mut pending: Vec<(String, u32, u32, Option<(u32, u32)>)> = Vec::new();
         for (tp, tid, st) in threads {
             let key = format!("{tp}:{tid}:{st}");
@@ -6254,12 +6456,17 @@ impl Governor {
     }
 
     fn sync_focus_slice(&mut self, pid: Option<u32>, target_ns: Option<u64>) {
-        let want_pid = if target_ns.is_some() { pid } else { None };
+        let threads = match (pid, target_ns) {
+            (Some(p), Some(_)) => self.focus_ui_threads_cached(p),
+            _ => Vec::new(),
+        };
+        let want_keys: BTreeSet<String> = threads
+            .iter()
+            .map(|(tp, tid, st)| format!("{tp}:{tid}:{st}"))
+            .collect();
         let mut stale = BTreeMap::new();
         for (k, &v) in &self.saved_focus_slice_tids {
-            let keep = want_pid.is_some()
-                && parse_tid_key(k).is_some_and(|(p, _, _)| Some(p) == want_pid)
-                && target_ns == Some(v.1);
+            let keep = target_ns == Some(v.1) && want_keys.contains(k);
             if !keep {
                 stale.insert(k.clone(), v);
             }
@@ -6273,14 +6480,17 @@ impl Governor {
             }
             let _ = self.persist();
         }
-        let (Some(p), Some(want)) = (want_pid, target_ns) else {
+        let Some(want) = target_ns else {
             self.focus_slice_failed.clear();
             return;
         };
+        if pid.is_none() {
+            self.focus_slice_failed.clear();
+            return;
+        }
         if self.focus_slice_failed.len() > 256 {
             self.focus_slice_failed.clear();
         }
-        let threads = self.focus_ui_threads_cached(p);
         let mut pending: Vec<(String, u32, u64, Option<(u64, u64)>)> = Vec::new();
         for (tp, tid, st) in threads {
             let key = format!("{tp}:{tid}:{st}");
@@ -6339,6 +6549,81 @@ impl Governor {
     /// Rootless per-TID E-core `uclamp_max` containment for Chromium/Electron
     /// background renderers (`nice > 0`, unlocked by `DefaultLimitNICE=20`).
     /// Restores immediately when Chromium raises the tab back to `nice <= 0`.
+    /// Deepen Chromium/Electron background renderer `nice` from +5 to +10
+    /// (EEVDF share vs active nice-0 tab goes from 3.1:1 to 9.3:1) inside a
+    /// single browser cgroup — works on both hybrid Apple Silicon and x86_64.
+    /// Chromium restores `nice 0` itself on tab focus (permitted by LimitNICE=20).
+    fn sync_bg_renderer_nice(&mut self, targets: &BTreeMap<u32, u64>, active: bool) {
+        let mut stale: OwnedNice = BTreeMap::new();
+        for (k, &v) in &self.saved_bg_renderer_nice {
+            let keep = active
+                && parse_pid_start_key(k).is_some_and(|(p, st)| targets.get(&p) == Some(&st));
+            if !keep {
+                stale.insert(k.clone(), v);
+            }
+        }
+        if !stale.is_empty() {
+            let (_, rem) = release_bg_renderer_nice(&stale);
+            for k in stale.keys() {
+                if !rem.contains_key(k) {
+                    self.saved_bg_renderer_nice.remove(k);
+                }
+            }
+            let _ = self.persist();
+        }
+        if !active || targets.is_empty() {
+            return;
+        }
+        let mut pending: Vec<(String, u32, i32, Option<(i32, i32)>)> = Vec::new();
+        for (&pid, &st) in targets {
+            if self.saved_bg_renderer_nice.len() + pending.len() >= 128 {
+                break;
+            }
+            let key = format!("{pid}:{st}");
+            if self.saved_bg_renderer_nice.get(&key).is_some_and(|&(_, w)| w == BG_RENDERER_NICE) {
+                continue;
+            }
+            let Some((cur_nice, cur_st)) = proc_nice_and_start(pid) else {
+                continue;
+            };
+            if cur_st != st || cur_nice <= 0 || cur_nice >= BG_RENDERER_NICE {
+                continue;
+            }
+            let prev = self.saved_bg_renderer_nice.get(&key).copied();
+            pending.push((key, pid, cur_nice, prev));
+        }
+        if pending.is_empty() {
+            return;
+        }
+        for (k, _, orig, _) in &pending {
+            self.saved_bg_renderer_nice.insert(k.clone(), (*orig, BG_RENDERER_NICE));
+        }
+        if !self.persist() {
+            for (k, _, _, prev) in pending {
+                if let Some(pv) = prev {
+                    self.saved_bg_renderer_nice.insert(k, pv);
+                } else {
+                    self.saved_bg_renderer_nice.remove(&k);
+                }
+            }
+            return;
+        }
+        let mut failed = false;
+        for (k, pid, _, prev) in pending {
+            if !crate::sys::set_process_nice(pid, BG_RENDERER_NICE) {
+                failed = true;
+                if let Some(pv) = prev {
+                    self.saved_bg_renderer_nice.insert(k, pv);
+                } else {
+                    self.saved_bg_renderer_nice.remove(&k);
+                }
+            }
+        }
+        if failed {
+            let _ = self.persist();
+        }
+    }
+
     fn sync_bg_renderer_uclamp(&mut self, targets: &BTreeMap<u32, u64>, want_opt: Option<u32>) {
         let mut stale: OwnedTids = BTreeMap::new();
         for (k, &v) in &self.saved_bg_renderer_uclamp_tids {
@@ -6659,6 +6944,7 @@ impl Governor {
             "saved_focus_uclamp_tids": saved_tids_json(&self.saved_focus_uclamp_tids),
             "saved_focus_slice_tids": saved_slack_json(&self.saved_focus_slice_tids),
             "saved_bg_renderer_uclamp_tids": saved_tids_json(&self.saved_bg_renderer_uclamp_tids),
+            "saved_bg_renderer_nice": saved_nice_json(&self.saved_bg_renderer_nice),
             "saved_ctrl": ctrl_json(&self.saved_ctrl),
             "limited": lim,
             "napped": nap,
@@ -7466,6 +7752,7 @@ mod tests {
 
         assert!(is_focus_ui_thread_comm("Compositor"));
         assert!(is_focus_ui_thread_comm("VizCompositorTh"));
+        assert!(is_focus_ui_thread_comm("CrGpuMain"));
         assert!(is_focus_ui_thread_comm("RenderThread"));
         assert!(is_focus_ui_thread_comm("renderer")); // Ghostty lowercase
         assert!(!is_focus_ui_thread_comm("ThreadPoolForeg"));
@@ -7477,9 +7764,11 @@ mod tests {
             assert_eq!(focus_uclamp_target(true, Some((46, 8))), session_uclamp_min_units(Some(46)));
         }
 
-        // 2.0 ms calibrated EEVDF slice: only when focus_boost + cpu_busy + >= 4 P-cores + default >= 2.5 ms.
+        // 2.0 ms calibrated EEVDF slice: works on both hybrid AND homogeneous CPUs
+        // whenever focus_boost + cpu_busy + default slice >= 2.5 ms.
         assert_eq!(focus_slice_target(true, true, Some((46, 8)), Some(2_800_000)), Some(2_000_000));
-        assert_eq!(focus_slice_target(true, true, Some((46, 2)), Some(2_800_000)), None); // Neo 2P
+        assert_eq!(focus_slice_target(true, true, Some((46, 2)), Some(2_800_000)), Some(2_000_000));
+        assert_eq!(focus_slice_target(true, true, None, Some(2_800_000)), Some(2_000_000));
         assert_eq!(focus_slice_target(true, true, Some((46, 8)), Some(2_000_000)), None); // BORE 2.0 ms
         assert_eq!(focus_slice_target(true, false, Some((46, 8)), Some(2_800_000)), None);
         assert_eq!(focus_slice_target(false, true, Some((46, 8)), Some(2_800_000)), None);
@@ -7531,9 +7820,13 @@ mod tests {
         assert_eq!(q(Class::Interactive, Level::Elevated, false, hidden(60), "auto"), nap);
         assert_eq!(q(Class::Helper, Level::Elevated, true, hidden(60), "auto"), nap);
         assert_eq!(q(Class::Interactive, Level::Critical, false, hidden(20), "auto"), nap);
-        // ...not because a build is keeping the CPUs busy (music on another workspace).
-        assert_eq!(q(Class::Helper, Level::Calm, true, hidden(999), "auto"), QosTarget::NONE);
-        assert_eq!(q(Class::Interactive, Level::Calm, true, hidden(999), "auto"), QosTarget::NONE);
+        // Under CPU contention in Calm: hidden unfocused apps yield weight-only
+        // (25, no uclamp/timerslack) after CPU_BUSY_NAP_IDLE_S (20 s) so foreground
+        // gets ~80%+ share while background audio/downloads stay safe.
+        let calm_busy = QosTarget { cpu_weight: Some(CPU_WEIGHT_BATCH_ELEVATED), uclamp_max_pct: None };
+        assert_eq!(q(Class::Interactive, Level::Calm, true, hidden(19), "auto"), QosTarget::NONE);
+        assert_eq!(q(Class::Helper, Level::Calm, true, hidden(999), "auto"), calm_busy);
+        assert_eq!(q(Class::Interactive, Level::Calm, true, hidden(999), "auto"), calm_busy);
         // Never while it has a window on screen, the focus, or is a terminal.
         let on_screen = QosFacts { app_visible: true, ..hidden(600) };
         assert_eq!(q(Class::Interactive, Level::Critical, true, on_screen, "proactive"), QosTarget::NONE);
@@ -7575,6 +7868,59 @@ mod tests {
         assert!(window_shown(3, true, &active), "pinned windows follow the monitor");
         // No monitor has a special workspace open: id 0 must not match "none".
         assert!(!window_shown(0, false, &[(2, 0)]));
+    }
+
+    #[test]
+    fn v09_consejo_fixes_scope_focus_nice_and_persistence() {
+        // Two separate Chromium scopes: PID 100 (focused, visible on ws 1) and
+        // PID 200 (unfocused, hidden on ws 2), plus windowless helper PID 300.
+        let mut windowed = BTreeSet::new();
+        windowed.insert(100);
+        windowed.insert(200);
+        let mut windowed_comms = BTreeSet::new();
+        windowed_comms.insert("chromium".to_string());
+        let mut visible = BTreeSet::new();
+        visible.insert(100);
+        let mut visible_comms = BTreeSet::new();
+        visible_comms.insert("chromium".to_string());
+        let desk = Desktop {
+            blind: false,
+            windowed,
+            windowed_comms,
+            visible,
+            visible_comms,
+            focus_rank: BTreeMap::new(),
+            focus_rank_comm: BTreeMap::new(),
+            focus_state: FocusState::Window(100),
+            focus: Some(100),
+            focus_comm: Some("chromium".to_string()),
+        };
+        let chr = vec!["chromium".to_string()];
+        // Scope 1 (owns focused PID 100): Foreground, focused, visible.
+        let (c1, fp1, af1) = desk.facts("/user.slice/app-chrome1.scope", &[100, 101], &chr);
+        assert_eq!(c1, Class::Foreground);
+        assert!(fp1 && af1);
+        assert!(desk.app_visible(&[100, 101], &chr));
+        // Scope 2 (owns hidden window PID 200): Interactive, NOT focused, NOT visible!
+        let (c2, fp2, af2) = desk.facts("/user.slice/app-chrome2.scope", &[200, 201], &chr);
+        assert_eq!(c2, Class::Interactive);
+        assert!(!fp2 && !af2);
+        assert!(!desk.app_visible(&[200, 201], &chr));
+        // Scope 3 (windowless helper with same comm): still inherits focus & visibility.
+        let (_c3, fp3, af3) = desk.facts("/user.slice/app-chrome-helper.scope", &[300], &chr);
+        assert!(!fp3 && af3);
+        assert!(desk.app_visible(&[300], &chr));
+
+        // Saved nice map round-trip and validation (rejects negative/out-of-range).
+        let mut m = OwnedNice::new();
+        m.insert("1234:99999".to_string(), (5, BG_RENDERER_NICE));
+        let v = json!({
+            "saved_bg_renderer_nice": saved_nice_json(&m),
+        });
+        let loaded = load_saved_nice_key(&v, "saved_bg_renderer_nice");
+        assert_eq!(loaded.get("1234:99999"), Some(&(5, 10)));
+        assert_eq!(parse_pid_start_key("1234:99999"), Some((1234, 99999)));
+        assert_eq!(parse_pid_start_key("bad"), None);
     }
 
     #[test]

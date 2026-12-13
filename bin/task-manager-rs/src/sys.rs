@@ -19,6 +19,7 @@ extern "C" {
     fn getrandom(buf: *mut c_void, len: usize, flags: c_uint) -> isize;
     fn signal(sig: c_int, handler: usize) -> usize;
     fn sysconf(name: c_int) -> c_long;
+    fn setpriority(which: c_int, who: c_uint, prio: c_int) -> c_int;
 }
 
 #[repr(C)]
@@ -191,6 +192,18 @@ fn check(rc: c_int) -> io::Result<c_int> {
     } else {
         Ok(rc)
     }
+}
+
+/// Set process nice value (`0..=19`, strictly non-negative so unprivileged
+/// callers never attempt elevated priority). Used to deepen Chromium's own
+/// background renderer `nice +5` to `+10` inside a single browser scope.
+pub fn set_process_nice(pid: u32, nice: i32) -> bool {
+    if pid == 0 || !(0..=19).contains(&nice) {
+        return false;
+    }
+    const PRIO_PROCESS: c_int = 0;
+    // SAFETY: plain integer arguments, no pointers.
+    unsafe { setpriority(PRIO_PROCESS, pid as c_uint, nice as c_int) == 0 }
 }
 
 pub fn open_at(dir: RawFd, name: &str, flags: c_int, mode: c_uint) -> io::Result<OwnedFd> {
