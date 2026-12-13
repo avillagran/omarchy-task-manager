@@ -15,6 +15,9 @@ var instances = []
 var owner = null
 var popupOpen = false
 var openMonitors = []
+var lastState = null
+var lastStateBrief = true
+var lastHist = null
 
 function alive(inst) {
   try {
@@ -28,13 +31,55 @@ function register(inst) {
   if (instances.indexOf(inst) < 0) instances.push(inst)
   inst.popupOpen = popupOpen
   inst.openMonitors = openMonitors.slice()
+  if (lastState !== null && typeof inst.applyStateObj === "function")
+    inst.applyStateObj(lastState, lastStateBrief)
+  if (lastHist !== null && typeof inst.applyHistObj === "function")
+    inst.applyHistObj(lastHist)
   return claim(inst)
+}
+
+function publishState(data, brief) {
+  lastState = data
+  lastStateBrief = !!brief
+  for (var i = instances.length - 1; i >= 0; i--) {
+    if (!alive(instances[i])) {
+      instances.splice(i, 1)
+      continue
+    }
+    if (typeof instances[i].applyStateObj === "function")
+      instances[i].applyStateObj(data, lastStateBrief)
+  }
+}
+
+function publishHistory(data) {
+  lastHist = data
+  for (var i = instances.length - 1; i >= 0; i--) {
+    if (!alive(instances[i])) {
+      instances.splice(i, 1)
+      continue
+    }
+    if (typeof instances[i].applyHistObj === "function")
+      instances[i].applyHistObj(data)
+  }
 }
 
 function unregister(inst) {
   var i = instances.indexOf(inst)
   if (i >= 0) instances.splice(i, 1)
-  if (owner === inst) owner = null
+  if (owner === inst) {
+    owner = null
+    // Immediately promote the next live BarWidget instance so monitor unplug
+    // or widget reload never leaves a 2-second ownerless gap.
+    for (var j = instances.length - 1; j >= 0; j--) {
+      if (alive(instances[j])) {
+        owner = instances[j]
+        instances[j].veilOwner = true
+        break
+      } else {
+        instances.splice(j, 1)
+      }
+    }
+  }
 }
 
 // True when `inst` owns (or just took over) rendering.

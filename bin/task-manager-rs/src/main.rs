@@ -70,7 +70,6 @@ const EXCLUDE_COMMS: &[&str] = &[
     "hyprlock",
     "uwsm",
     "dbus-broker",
-    "hermes",
     "systemd",
     "foot",
     "alacritty",
@@ -383,7 +382,9 @@ fn scope_safe_fresh(cgpath: &str, unit: &str) -> bool {
     match scope_all_procs(cgpath) {
         Some(procs) => {
             let comms: Vec<String> = procs.iter().map(|p| fresh_comm(*p)).collect();
-            scope_safe_pure(cgpath, unit, &comms) && !procs.iter().any(|p| is_shell_process(*p))
+            scope_safe_pure(cgpath, unit, &comms)
+                && !procs.iter().any(|p| is_shell_process(*p))
+                && !scope_has_fuse(&procs)
         }
         None => false,
     }
@@ -404,7 +405,9 @@ fn scope_safe_to_freeze(cgpath: &str, unit: &str) -> bool {
     let ok = match scope_all_procs(cgpath) {
         Some(procs) => {
             let comms: Vec<String> = procs.iter().map(|p| comm(*p)).collect();
-            scope_safe_pure(cgpath, unit, &comms) && !procs.iter().any(|p| is_shell_process(*p))
+            scope_safe_pure(cgpath, unit, &comms)
+                && !procs.iter().any(|p| is_shell_process(*p))
+                && !scope_has_fuse(&procs)
         }
         None => false,
     };
@@ -616,6 +619,25 @@ fn drm_family_kb(pids: &[u64]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
+/// True when any process in `pids` holds `/dev/fuse` open (e.g. an AppImage
+/// FUSE runtime daemon, `rclone`, `squashfuse`) — freezing or throttling such
+/// a cgroup can stall or abort FUSE reads and cause `SIGBUS` (`BUS_ADRERR`).
+pub(crate) fn scope_has_fuse(pids: &[u64]) -> bool {
+    for &pid in pids.iter().take(64) {
+        let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            if let Ok(target) = fs::read_link(ent.path()) {
+                if target == std::path::Path::new("/dev/fuse") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Parse `Pss:` (in kB) from `/proc/PID/smaps_rollup`.
 ///
 /// Using PSS deduplicates shared binaries/libraries across multi-process
@@ -628,6 +650,30 @@ fn parse_smaps_rollup_pss_kb(text: &str) -> Option<u64> {
         .find_map(|l| l.strip_prefix("Pss:"))
         .and_then(|v| v.split_whitespace().next())
         .and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Parse `SwapPss:` (in kB) from `/proc/PID/smaps_rollup`.
+/// Accurately attributes swapped pages even when a prewarmed browser migrated
+/// out of `omarchy-browser-prewarm.service` (whose `memory.swap.current` keeps
+/// the prewarm swap charges in cgroup v2).
+#[cfg(test)]
+fn parse_smaps_rollup_swap_pss_kb(text: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix("SwapPss:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// O(1) lockless per-family swap attribution via `/proc/PID/status` `VmSwap`.
+/// Accurately attributes swapped pages even when a prewarmed browser migrated
+/// out of `omarchy-browser-prewarm.service`, without taking `mmap_read_lock`
+/// on `smaps_rollup` across 64+ Chromium renderers on every poll.
+fn family_vm_swap_kb(pids: &[u64]) -> u64 {
+    pids.iter()
+        .take(128)
+        .map(|p| status_kb(*p).1)
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Parse `(VmRSS, VmSwap, RssShmem)` in kB from `/proc/PID/status`.
@@ -1575,8 +1621,10 @@ fn reconcile_markers() {
 
 /// memory.high values are page-granular; 64 KiB-aligned ones read back
 /// exactly on 4K/16K/64K pages, which is how our own value is recognised.
+#[cfg(test)]
 const HIGH_ALIGN: u64 = 64 * 1024;
 
+#[cfg(test)]
 fn align_high(v: u64) -> u64 {
     v & !(HIGH_ALIGN - 1)
 }
@@ -1665,6 +1713,7 @@ fn restore_scope_high(cg: &str, m: &Marker) -> bool {
 /// Record (orig, wrote) for a squeeze of `cg` to `v` in `m`. Returns the
 /// value to write, or None: not ours any more, original unknown, or the
 /// existing limit is already at least as tight.
+#[cfg(test)]
 fn squeeze_record(m: &mut Marker, cg: &str, cur: Option<&str>, v: u64) -> Option<u64> {
     if !m.scopes.iter().any(|s| s == cg) {
         return None; // thawed meanwhile
@@ -1690,6 +1739,8 @@ fn squeeze_record(m: &mut Marker, cg: &str, cur: Option<&str>, v: u64) -> Option
 /// frozen.json BEFORE the write (a crash in between still restores it), and
 /// a failed write drops the record again. A limit already at or below the
 /// target is left alone and never recorded as ours.
+#[cfg(test)]
+#[allow(dead_code)]
 fn squeeze_high(cg: &str, floor: u64) -> bool {
     let Some(_g) = state_lock() else { return false };
     if !scope_frozen(cg) {
@@ -2080,6 +2131,69 @@ pub fn parse_zram_mm_stat(text: &str) -> Option<(u64, u64, u64)> {
     Some((orig, compr, used))
 }
 
+/// Extended `mm_stat` read across `zram0..zram3`: returns
+/// `(effective_ratio, effective_free_mb)` where `same_pages` are excluded from
+/// `orig` (preventing zero-page ratio inflation) and any nonzero `mem_limit`
+/// caps the reported free headroom.
+fn zram_effective_ratio_and_free(base_free_mb: u64) -> (f64, u64) {
+    let ps = sys::page_size();
+    let mut orig_eff = 0u64;
+    let mut used_sum = 0u64;
+    let mut limit_room_bytes: Option<u64> = None;
+    for i in 0..4 {
+        let Some(text) = read_trim(&format!("/sys/block/zram{i}/mm_stat")) else {
+            continue;
+        };
+        let cols: Vec<u64> = text
+            .split_whitespace()
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let orig = cols[0];
+        let used = cols[2];
+        let mem_limit = cols.get(3).copied().unwrap_or(0);
+        let same_bytes = cols.get(5).copied().unwrap_or(0).saturating_mul(ps);
+        orig_eff = orig_eff.saturating_add(orig.saturating_sub(same_bytes));
+        used_sum = used_sum.saturating_add(used);
+        if mem_limit > 0 {
+            let room = mem_limit.saturating_sub(used);
+            limit_room_bytes = Some(limit_room_bytes.unwrap_or(0).saturating_add(room));
+        }
+    }
+    let ratio = if used_sum > 0 && orig_eff > 0 {
+        (orig_eff as f64 / used_sum as f64).clamp(1.0, 8.0)
+    } else {
+        2.0
+    };
+    let eff_free = match limit_room_bytes {
+        Some(room_b) => base_free_mb.min(room_b / (1024 * 1024)),
+        None => base_free_mb,
+    };
+    (ratio, eff_free)
+}
+
+/// Actually swappable anonymous memory in MiB (`Active(anon) + Inactive(anon) - Unevictable`).
+fn swappable_anon_mb() -> u64 {
+    let mut act = 0u64;
+    let mut inact = 0u64;
+    let mut unevict = 0u64;
+    if let Some(mi) = read_trim("/proc/meminfo") {
+        let kb = |r: &str| r.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        for line in mi.lines() {
+            if let Some(r) = line.strip_prefix("Active(anon):") {
+                act = kb(r);
+            } else if let Some(r) = line.strip_prefix("Inactive(anon):") {
+                inact = kb(r);
+            } else if let Some(r) = line.strip_prefix("Unevictable:") {
+                unevict = kb(r);
+            }
+        }
+    }
+    act.saturating_add(inact).saturating_sub(unevict) / 1024
+}
+
 /// Sum `(orig_data_size, mem_used_total)` in exact bytes across zram devices (`zram0..zram3`).
 pub fn zram_mm_bytes() -> Option<(u64, u64)> {
     let mut found = false;
@@ -2304,23 +2418,68 @@ fn max_freeze_per_episode() -> u32 {
 }
 
 /// (avail_pct, critical)
-fn pressure(total: u64, avail: u64, _psi_some: f64, psi_full: f64) -> (f64, bool) {
+fn pressure(total: u64, avail: u64, psi_some: f64, psi_full: f64) -> (f64, bool) {
     let pct = if total > 0 {
         avail as f64 * 100.0 / total as f64
     } else {
         100.0
     };
-    (pct, freeze_critical(pct, crit_avail_pct(), psi_full, crit_psi()))
+    let (zram_cap, zram_free_raw) = zram_stats();
+    let zram_backed = zram_cap > 0;
+    let (ratio, zram_free) = if zram_backed {
+        zram_effective_ratio_and_free(zram_free_raw)
+    } else {
+        (2.0, 0)
+    };
+    let swappable_cap = swappable_anon_mb().saturating_sub(uma_gpu_mb());
+    let capped_zram_free = zram_free.min(swappable_cap);
+    let eff_pct = effective_avail_pct_with_ratio(total, avail, capped_zram_free, zram_backed, psi_some, ratio);
+    (
+        pct,
+        freeze_critical_v2(pct, eff_pct, crit_avail_pct(), psi_full, crit_psi(), zram_backed, zram_free, total),
+    )
 }
 
-/// Freezing is the LAST resort: the governor owns everything above real
-/// scarcity. PSI alone never freezes (a zram reclaim burst pushes psi_full
-/// past 10 with half the RAM free; that froze Chrome at 55.8% avail), and
-/// even PSI near scarcity froze an idle user's Chrome at 17% avail after a
-/// reboot (session restore + a daemon starting): stalls only count within
-/// half the critical margin again, and only when severe.
+/// Legacy pure helper kept for regression tests.
+#[cfg(test)]
 fn freeze_critical(pct: f64, crit: f64, psi_full: f64, crit_psi: f64) -> bool {
     pct < crit || (pct < crit * 1.5 && psi_full >= crit_psi)
+}
+
+/// Raw emergency floor (`4–6%`, never higher than the user's configured `crit`).
+pub fn raw_emergency_floor(crit: f64) -> f64 {
+    (crit * 0.5).clamp(4.0, 6.0).min(crit)
+}
+
+/// ZRAM-aware real-scarcity watchdog gate:
+/// - Never freezes when ample fast ZRAM headroom exists (`>= max(512 MiB, 5% RAM)`)
+///   and `psi_full < 10.0` (prevents false-positive pause spirals on 16 GiB
+///   unified-memory Macs where 3 GiB GPU depresses raw `MemAvailable` while ZRAM sits empty).
+/// - Always preserves a hard raw floor (`4–6%`, capped at `crit`) so genuine sudden OOM never slips past.
+pub fn freeze_critical_v2(
+    pct: f64,
+    eff_pct: f64,
+    crit: f64,
+    psi_full: f64,
+    crit_psi: f64,
+    zram_backed: bool,
+    zram_free_mb: u64,
+    total_mb: u64,
+) -> bool {
+    let raw_floor = raw_emergency_floor(crit);
+    if pct < raw_floor {
+        return true;
+    }
+    if pct < crit * 1.5 && psi_full >= crit_psi {
+        return true;
+    }
+    let min_zram_free = 512u64.max(total_mb / 20);
+    if pct < crit {
+        if !zram_backed || zram_free_mb < min_zram_free || eff_pct < crit || psi_full >= 10.0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Clean file + executable (.text) page cache in MiB (`Active(file)` + `Inactive(file)`).
@@ -2559,6 +2718,9 @@ fn user_comms() -> BTreeMap<String, Vec<u64>> {
 }
 
 /// Unique freezable (cgpath, unit) pairs covering a process family.
+/// When the family holds at least one `.scope` (windowed app), unrelated
+/// `.service` units (e.g. a companion manager or AppImage supervisor) are not
+/// dragged into the freeze set.
 fn family_scopes(family: &[u64]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for p in family {
@@ -2568,7 +2730,22 @@ fn family_scopes(family: &[u64]) -> Vec<(String, String)> {
             }
         }
     }
+    if out.iter().any(|(_, u)| u.ends_with(".scope")) {
+        out.retain(|(_, u)| u.ends_with(".scope"));
+    }
     out
+}
+
+/// When `scopes` holds `.scope` units, drop any family PID belonging to a
+/// `.service` unit so it does not fall through to `SIGSTOP` in `freeze_members`.
+fn filter_family_for_scopes(family: Vec<u64>, scopes: &[(String, String)]) -> Vec<u64> {
+    if !scopes.iter().any(|(_, u)| u.ends_with(".scope")) {
+        return family;
+    }
+    family
+        .into_iter()
+        .filter(|&p| proc_cgroup(p).is_none_or(|(_, u)| !u.ends_with(".service")))
+        .collect()
 }
 
 /// Background process groups (no window), grouped by comm, summed RSS.
@@ -2769,6 +2946,10 @@ fn system_groups(by_pid: &BTreeMap<u64, Vec<Win>>) -> Vec<(BgRec, Vec<u64>)> {
 /// `brief`: windowed apps only (no background/system scans) for the polls
 /// while the card is closed: the veils and the pill need nothing else.
 fn cmd_state(brief: bool) {
+    println!("{}", build_state_json(brief));
+}
+
+fn build_state_json(brief: bool) -> String {
     let mons = monitors();
     let mut by_pid: BTreeMap<u64, Vec<Win>> = BTreeMap::new();
     for w in clients(&mons) {
@@ -2800,11 +2981,13 @@ fn cmd_state(brief: bool) {
         let swap_mb: u64 = if brief {
             0
         } else {
-            scopes
+            let cg_swap_mb = scopes
                 .iter()
                 .map(|(cg, _)| read_trim(&format!("{CGROOT}{cg}/memory.swap.current")).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0))
                 .sum::<u64>()
-                / (1024 * 1024)
+                / (1024 * 1024);
+            let vm_swap_mb = family_vm_swap_kb(&family) / 1024;
+            cg_swap_mb.max(vm_swap_mb)
         };
         let (mechanism, unit, frozen) = if !scopes.is_empty() {
             // Frozen = kernel says so OR we marked the unit (covers the
@@ -3019,10 +3202,10 @@ fn cmd_state(brief: bool) {
     let gov_json = if gov.is_null() { "null".to_string() } else { gov.to_string() };
     let swappiness = vm_swappiness();
     let default_max_ram = governor::MemProfile::for_total_mb(total).default_max_ram_pct;
-    println!(
-        "{{\"engine\":\"rust\",\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"effective_avail_pct\":{eff_avail_pct:.1},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swap_disk_used_mb\":{swap_disk_used},\"uma_gpu_mb\":{uma_gpu},\"comp\":{comp_json},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json}}}",
+    format!(
+        "{{\"engine\":\"rust\",\"brief\":{brief},\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"effective_avail_pct\":{eff_avail_pct:.1},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swap_disk_used_mb\":{swap_disk_used},\"uma_gpu_mb\":{uma_gpu},\"comp\":{comp_json},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json}}}",
         mons_json.join(",")
-    );
+    )
 }
 
 /// All window clients whose pid belongs to the same app (scope mates).
@@ -3133,7 +3316,11 @@ trait FreezeOps {
     fn drain_and_squeeze(&mut self, cg: &str, deadline: std::time::Instant);
 }
 
-struct LiveOps;
+struct LiveOps {
+    /// Detached background drain in long-running `cmd_watch`; synchronous drain
+    /// in one-shot `cmd_freeze` so manual Pause actually reclaims before `main()` exits.
+    async_drain: bool,
+}
 
 impl FreezeOps for LiveOps {
     fn set_frozen(&mut self, cg: &str, on: bool) -> bool {
@@ -3161,16 +3348,25 @@ impl FreezeOps for LiveOps {
         marker_add_pid_gen(pid, st)
     }
     fn drain_and_squeeze(&mut self, cg: &str, deadline: std::time::Instant) {
-        // Drain: the frozen app's pages go to zram/swap NOW (memory.reclaim
-        // with swappiness=200 ignores vm.swappiness=1), then memory.high
-        // holds it near the floor while it stays frozen.
+        // Drain ONLY anonymous pages (swappiness=max), and NEVER write a
+        // synchronous `memory.high = 48 MiB` squeeze (at `vm.swappiness=1`,
+        // `memory.high` strips `.text`/`.pak`/FUSE file pages and risks SIGBUS).
         let floor = governor::MemProfile::current().freeze_floor_bytes();
-        let freed = drain_frozen(cg, floor, deadline);
-        if freed > 0 {
-            eprintln!("freeze: drained {} MB from {}", freed >> 20, unit_of(cg));
-        }
-        if mem_current(cg) > 0 {
-            squeeze_high(cg, floor);
+        if self.async_drain {
+            let cg_owned = cg.to_string();
+            let _ = std::thread::Builder::new()
+                .name("tm-drain".into())
+                .spawn(move || {
+                    let freed = drain_frozen(&cg_owned, floor, deadline);
+                    if freed > 0 {
+                        eprintln!("freeze: drained {} MB anon from {}", freed >> 20, unit_of(&cg_owned));
+                    }
+                });
+        } else {
+            let freed = drain_frozen(cg, floor, deadline);
+            if freed > 0 {
+                eprintln!("freeze: drained {} MB anon from {}", freed >> 20, unit_of(cg));
+            }
         }
     }
 }
@@ -3244,13 +3440,17 @@ fn freeze_members(
 fn drain_frozen(cgpath: &str, floor: u64, deadline: std::time::Instant) -> u64 {
     let mut total = 0;
     for _ in 0..FREEZE_DRAIN_CHUNKS {
+        if !scope_frozen(cgpath) {
+            break;
+        }
         let cur = mem_current(cgpath);
         if cur <= floor || std::time::Instant::now() >= deadline {
             break;
         }
-        let freed = cg_reclaim(cgpath, (cur - floor).min(FREEZE_DRAIN_CHUNK), governor::SWAPPINESS_CRITICAL).freed;
-        total += freed;
-        if freed == 0 {
+        let res = cg_reclaim(cgpath, (cur - floor).min(FREEZE_DRAIN_CHUNK), SWAPPINESS_ANON_ONLY);
+        let moved = res.swapped.max(res.freed);
+        total += moved;
+        if moved == 0 {
             break;
         }
     }
@@ -3348,7 +3548,7 @@ fn cmd_freeze(t: Target) {
     refuse_protected(t.pid);
     let c0 = fresh_comm(t.pid);
     let mut changed = false;
-    let got = freeze_members(&mut LiveOps, &c0, || {
+    let got = freeze_members(&mut LiveOps { async_drain: false }, &c0, || {
         // The ANR dialog goes off BEFORE the app stops answering pings.
         if !anr::suppress_once() {
             eprintln!("task-manager: could not switch the ANR dialog off; freezing anyway");
@@ -3360,8 +3560,9 @@ fn cmd_freeze(t: Target) {
             changed = true;
             return None;
         }
-        let family = comm_family(t.pid);
-        let scopes = family_scopes(&family);
+        let family_raw = comm_family(t.pid);
+        let scopes = family_scopes(&family_raw);
+        let family = filter_family_for_scopes(family_raw, &scopes);
         Some((family, scopes))
     });
     if got.scopes.is_empty() && got.pids.is_empty() {
@@ -3626,18 +3827,44 @@ fn pref_value(kind: &str, value: &str) -> Option<Value> {
 
 /// Prefs as stored, keeping only known keys with values of the right shape
 /// (the file is re-validated on every read, never echoed raw).
+/// Uses a 500 ms memo TTL so `watch` ticks avoid re-opening the state directory
+/// ~20 times per tick.
 fn read_prefs() -> Value {
+    read_prefs_impl(false)
+}
+
+fn read_prefs_fresh() -> Value {
+    read_prefs_impl(true)
+}
+
+fn read_prefs_impl(force: bool) -> Value {
     thread_local! {
-        static PREFS_MEMO: std::cell::RefCell<Option<(Option<(u64, i64, i64, u64)>, Value)>> =
+        static PREFS_MEMO: std::cell::RefCell<Option<(std::time::Instant, Option<(u64, i64, i64, u64)>, Value)>> =
             const { std::cell::RefCell::new(None) };
+    }
+    if !force {
+        let ttl_hit = PREFS_MEMO.with(|c| {
+            c.borrow()
+                .as_ref()
+                .filter(|(at, _, _)| at.elapsed() < std::time::Duration::from_millis(500))
+                .map(|(_, _, v)| v.clone())
+        });
+        if let Some(v) = ttl_hit {
+            return v;
+        }
     }
     let dir = state_dir();
     let meta_key = dir.as_ref().and_then(|d| d.meta_key(PREFS));
+    let now = std::time::Instant::now();
     let hit = PREFS_MEMO.with(|c| {
-        c.borrow()
-            .as_ref()
-            .filter(|(k, _)| *k == meta_key)
-            .map(|(_, v)| v.clone())
+        let mut c = c.borrow_mut();
+        if let Some((at, k, v)) = c.as_mut() {
+            if *k == meta_key {
+                *at = now;
+                return Some(v.clone());
+            }
+        }
+        None
     });
     if let Some(v) = hit {
         return v;
@@ -3671,7 +3898,7 @@ fn read_prefs() -> Value {
             out[*k] = x.clone();
         }
     }
-    PREFS_MEMO.with(|c| *c.borrow_mut() = Some((meta_key, out.clone())));
+    PREFS_MEMO.with(|c| *c.borrow_mut() = Some((now, meta_key, out.clone())));
     out
 }
 
@@ -3944,7 +4171,7 @@ fn cmd_pref(key: &str, value: &str) {
         return;
     };
     // Same lock as Python: protect the whole read/modify/replace operation.
-    let mut v = read_prefs();
+    let mut v = read_prefs_fresh();
     v[key] = val;
     let _ = d.write_atomic(PREFS, v.to_string().as_bytes());
 }
@@ -3959,7 +4186,7 @@ fn cmd_rule(comm_name: &str, mode: &str) {
         eprintln!("task-manager: preferences lock unavailable");
         return;
     };
-    let mut v = read_prefs();
+    let mut v = read_prefs_fresh();
     let mut rules = v.get("memRules").map(validate_mem_rules).unwrap_or_default();
     if mode == "smart" {
         rules.remove(comm_name);
@@ -4055,12 +4282,29 @@ impl Recovery {
             return false;
         }
         let since = self.since.get_or_insert(now);
-        if now.duration_since(*since) < std::time::Duration::from_secs(10) {
+        if now.duration_since(*since) < std::time::Duration::from_secs(30) {
             return false;
         }
         self.since = Some(now);
         true
     }
+}
+
+/// Pick the smallest auto-paused app whose working set (`mb * 1.25`, capped at
+/// 25% of total RAM so large apps can still resume when headroom is healthy, min
+/// 256 MB) safely fits above the critical memory floor (`crit_mb`).
+pub fn pick_resume_index(sizes_mb: &[u64], avail_mb: u64, crit_mb: u64, total_mb: u64) -> Option<usize> {
+    let headroom = avail_mb.saturating_sub(crit_mb);
+    let max_need = (total_mb / 4).max(256);
+    sizes_mb
+        .iter()
+        .enumerate()
+        .filter(|(_, &mb)| {
+            let need = (mb.saturating_mul(5) / 4).min(max_need).max(256);
+            headroom >= need
+        })
+        .min_by_key(|(_, &mb)| mb)
+        .map(|(i, _)| i)
 }
 
 fn recovery_healthy(
@@ -4409,9 +4653,9 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
             return;
         }
         let drm_kb = drm_family_kb(&family);
-        // Emergency OOM freeze path: use fast /proc/PID/status VmRSS (3-4 ms)
-        // rather than smaps_rollup (~350 ms), stripping RssShmem overlap capped
-        // at drm_kb so UMA GPU memory is not double-counted.
+        // Emergency OOM freeze path: rank by RECLAIMABLE memory (VmRSS minus
+        // pinned UMA GPU RssShmem overlap — never add `drm_kb` because pausing
+        // a process cannot reclaim pinned Aurora/iGPU GEM buffers).
         let mut rss_sum: u64 = 0;
         let mut shmem_sum: u64 = 0;
         for &p in &family {
@@ -4419,7 +4663,7 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
             rss_sum = rss_sum.saturating_add(r);
             shmem_sum = shmem_sum.saturating_add(sh);
         }
-        let kb = rss_sum.saturating_sub(shmem_sum.min(drm_kb)).saturating_add(drm_kb);
+        let kb = rss_sum.saturating_sub(shmem_sum.min(drm_kb));
         if kb < MIN_FREEZE_MB * 1024 || family.iter().any(|p| pid_stopped(*p)) {
             return;
         }
@@ -4427,9 +4671,15 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
         if need_scope && scopes.is_empty() {
             return;
         }
+        let family = filter_family_for_scopes(family, &scopes);
         let with_procs: Vec<(String, Option<Vec<u64>>)> =
             scopes.iter().map(|(cg, _)| (cg.clone(), scope_all_procs(cg))).collect();
         let aff = affected_set(&family, &with_procs);
+        let aff_vec: Vec<u64> = aff.pids.iter().copied().collect();
+        if scope_has_fuse(&aff_vec) {
+            eprintln!("watch: not auto-freezing {name}: holds /dev/fuse mount");
+            return;
+        }
         if let Some(why) = candidate_veto(
             &name,
             &aff,
@@ -4474,7 +4724,7 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
     // freeze_members returns strictly what THIS call froze/stopped and marked
     // under state_lock() (with its newly assigned pause generations), after
     // final_veto already rejected anything still marked under the lock.
-    let owned = freeze_members(&mut LiveOps, &name, || {
+    let owned = freeze_members(&mut LiveOps { async_drain: true }, &name, || {
         if !anr::suppress_once() {
             eprintln!("watch: could not switch the ANR dialog off before freezing {name}; the watchdog keeps retrying");
         }
@@ -4782,21 +5032,84 @@ fn start_sweep(pct: f64) -> bool {
     true
 }
 
+static STDIN_POPUP_OPEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2); // 0=closed, 1=open, 2=unset
+static STDIN_MONITORS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn effective_popup_open() -> bool {
+    match STDIN_POPUP_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => popup_open(),
+    }
+}
+
+fn effective_monitors_open() -> bool {
+    STDIN_MONITORS_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy)]
+enum Wake {
+    Focus,
+    Psi,
+    Ui,
+}
+
 /// Lifeline: the parent (the shell) holds our stdin open; EOF means it is
 /// gone, so the watchdog must not outlive it with apps left frozen.
-fn start_lifeline() {
-    std::thread::spawn(|| {
-        use std::io::Read;
-        let mut buf = [0u8; 256];
-        let mut stdin = std::io::stdin();
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+/// Also accepts lightweight single-line UI hints from QML (`p0`/`p1` for popup,
+/// `m0`/`m1` for visual monitors) so `--stream` reacts in < 1 ms without forks.
+fn start_lifeline(wake_tx: Option<std::sync::mpsc::SyncSender<Wake>>) {
+    std::thread::Builder::new()
+        .name("tm-lifeline".into())
+        .spawn(move || {
+            use std::io::Read;
+            use std::sync::atomic::Ordering;
+            let mut buf = [0u8; 256];
+            let mut line = Vec::with_capacity(32);
+            let mut stdin = std::io::stdin();
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for &b in &buf[..n] {
+                            if b == b'\n' || b == b'\r' {
+                                if !line.is_empty() {
+                                    let changed = match line.as_slice() {
+                                        b"p1" => {
+                                            STDIN_POPUP_OPEN.store(1, Ordering::Relaxed);
+                                            true
+                                        }
+                                        b"p0" => {
+                                            STDIN_POPUP_OPEN.store(0, Ordering::Relaxed);
+                                            true
+                                        }
+                                        b"m1" => {
+                                            STDIN_MONITORS_OPEN.store(true, Ordering::Relaxed);
+                                            true
+                                        }
+                                        b"m0" => {
+                                            STDIN_MONITORS_OPEN.store(false, Ordering::Relaxed);
+                                            true
+                                        }
+                                        _ => false,
+                                    };
+                                    line.clear();
+                                    if changed {
+                                        if let Some(tx) = &wake_tx {
+                                            let _ = tx.try_send(Wake::Ui);
+                                        }
+                                    }
+                                }
+                            } else if line.len() < 32 {
+                                line.push(b);
+                            }
+                        }
+                    }
+                }
             }
-        }
-        STOP.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
+            STOP.store(true, Ordering::SeqCst);
+        })
+        .ok();
 }
 
 /// Sleep in short steps so a lifeline EOF is honoured quickly.
@@ -4812,7 +5125,10 @@ fn nap(ms: u64) {
 /// Memory-pressure watchdog: freeze biggest apps while pressure is critical.
 /// One per user (flock on the runtime dir's watch.lock): two governors would
 /// fight over the same cgroups and the same governor.json.
-fn cmd_watch(lifeline: bool) {
+/// When `stream` is true (`watch --lifeline --stream`), pushes compact NDJSON
+/// state/history frames off-thread (`tm-stream`) so QML runs with zero polling
+/// forks and a stalled shell pipe can never block the watchdog loop.
+fn cmd_watch(lifeline: bool, stream: bool) {
     let Some(rt) = runtime() else {
         std::process::exit(1);
     };
@@ -4827,22 +5143,20 @@ fn cmd_watch(lifeline: bool) {
             std::process::exit(1);
         }
     };
-    if lifeline {
-        start_lifeline();
-    }
     for sig in [sys::SIGTERM, sys::SIGINT] {
         if !sys::set_handler(sig, on_stop_signal) {
             eprintln!("task-manager watch: cannot install the handler for signal {sig}");
         }
     }
     eprintln!(
-        "task-manager watch: pid {} crit avail<{:.0}%, or avail<{:.0}% + psi_full>{:.0}, sustained 5s, recover>{:.0}%, max {} per episode",
+        "task-manager watch: pid {} crit avail<{:.0}%, or avail<{:.0}% + psi_full>{:.0}, sustained 5s, recover>{:.0}%, max {} per episode{}",
         std::process::id(),
         crit_avail_pct(),
         crit_avail_pct() * 1.5,
         crit_psi(),
         recover_avail_pct(),
-        max_freeze_per_episode()
+        max_freeze_per_episode(),
+        if stream { " [ndjson-stream]" } else { "" }
     );
     let mut hits = 0u32;
     let mut frozen_this_episode = 0u32;
@@ -4850,9 +5164,8 @@ fn cmd_watch(lifeline: bool) {
     let mut prev_stat = cpu_times();
     let mut prev_cpu = cpu_times();
     let mut prev_apps: BTreeMap<u64, u64> = BTreeMap::new();
-    // Per-app cooldown: never auto-freeze the same app twice within 10 min —
-    // re-freezing the user's browser every pressure blip reads as "Chrome
-    // keeps hanging".
+    // Per-app cooldown: never auto-freeze the same app twice within 10 min
+    // (120 s after focus-resume or auto-resume; bypassed below raw_emergency_floor).
     let mut last_frozen: BTreeMap<String, std::time::Instant> = BTreeMap::new();
     let mut auto_paused: Vec<AutoPause> = Vec::new();
     let mut recovery = Recovery::default();
@@ -4866,13 +5179,22 @@ fn cmd_watch(lifeline: bool) {
     let boot_now = std::time::Instant::now();
     let mut next_gov = boot_now;
     let mut next_hist = boot_now + std::time::Duration::from_secs(2);
+    let mut next_stream = boot_now;
     let mut next_anr_log = boot_now;
-    let mut was_popup_open = popup_open();
+    let mut was_popup_open = effective_popup_open();
+    let mut was_monitors_open = effective_monitors_open();
+    let mut frozen_any_cached = !nothing_frozen();
+    let mut last_brief_mons_json: Option<String> = None;
+    let mut next_brief_desktop = boot_now;
 
-    // Event-driven focus wakeup via Hyprland socket2: un-naps focused apps in
-    // < 1 ms instead of waiting for the 2 s governor tick, and immediately
-    // thaws an auto-paused window when the user switches back to it.
-    let (focus_tx, focus_rx) = std::sync::mpsc::sync_channel::<()>(4);
+    // Event-driven focus wakeup via Hyprland socket2 + kernel PSI trigger
+    // (unprivileged PSI triggers evaluate on the kernel's 2 s averaging window)
+    // + instant stdin UI wakeups when QML toggles the card or visual monitors.
+    let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<Wake>(16);
+    if lifeline {
+        start_lifeline(Some(wake_tx.clone()));
+    }
+    let focus_tx = wake_tx.clone();
     let _focus_thread = std::thread::Builder::new()
         .name("tm-focus".into())
         .spawn(move || {
@@ -4886,8 +5208,9 @@ fn cmd_watch(lifeline: bool) {
                         || line.starts_with("workspacev2>>")
                         || line.starts_with("focusedmon>>")
                         || line.starts_with("focusedmonv2>>")
+                        || line.starts_with("fullscreen>>")
                     {
-                        let _ = tx.try_send(());
+                        let _ = tx.try_send(Wake::Focus);
                     }
                     !stopping()
                 });
@@ -4903,6 +5226,59 @@ fn cmd_watch(lifeline: bool) {
             }
         });
 
+    let psi_tx = wake_tx;
+    let _psi_thread = std::thread::Builder::new()
+        .name("tm-psi".into())
+        .spawn(move || {
+            // 100 ms stall in 2 s window (2 s multiple allowed for unprivileged callers;
+            // evaluated on the kernel's 2 s PSI averaging cycle, 0-2 s latency).
+            let Some(trig) = sys::PsiTrigger::open_memory(100_000, 2_000_000) else {
+                return;
+            };
+            while !stopping() {
+                if trig.poll_wait(1000) {
+                    let _ = psi_tx.try_send(Wake::Psi);
+                }
+            }
+        });
+
+    enum StreamReq {
+        StateFull,
+        StateBriefFull,
+        StateLite(String),
+        History(String),
+    }
+    // Non-blocking NDJSON producer thread: if Quickshell ever stalls on the
+    // pipe, `try_send` drops frames instead of blocking the watchdog/governor.
+    let stream_tx = if stream {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StreamReq>(2);
+        let _ = std::thread::Builder::new()
+            .name("tm-stream".into())
+            .spawn(move || {
+                use std::io::Write;
+                while let Ok(req) = rx.recv() {
+                    if stopping() {
+                        break;
+                    }
+                    let (kind, payload) = match req {
+                        StreamReq::StateFull => ("state", build_state_json(false)),
+                        StreamReq::StateBriefFull => ("state", build_state_json(true)),
+                        StreamReq::StateLite(s) => ("state", s),
+                        StreamReq::History(s) => ("history", s),
+                    };
+                    let mut out = std::io::stdout().lock();
+                    if writeln!(out, "{{\"type\":\"{kind}\",\"data\":{payload}}}").is_err()
+                        || out.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        Some(tx)
+    } else {
+        None
+    };
+
     let handle_focus_wakeup = |gov: &mut governor::Governor, auto_paused: &mut Vec<AutoPause>, last_frozen: &mut BTreeMap<String, std::time::Instant>| {
         match focus_state() {
             FocusState::Window(pid) => {
@@ -4915,7 +5291,12 @@ fn cmd_watch(lifeline: bool) {
                             || ap.owned.pids.iter().any(|(p, _)| *p == pid)
                             || cg.as_ref().is_some_and(|c| ap.owned.scopes.iter().any(|s| s == c))
                     }) {
-                        last_frozen.remove(&auto_paused[idx].name);
+                        // Keep a 120 s post-focus grace window instead of wiping cooldown
+                        // completely so switching away shortly after never causes a 5 s re-freeze.
+                        let grace_ts = std::time::Instant::now()
+                            .checked_sub(std::time::Duration::from_secs(480))
+                            .unwrap_or_else(std::time::Instant::now);
+                        last_frozen.insert(auto_paused[idx].name.clone(), grace_ts);
                         if auto_paused[idx].resume() {
                             let paused = auto_paused.remove(idx);
                             eprintln!("watch: user focused {} — resumed immediately", paused.name);
@@ -4944,8 +5325,9 @@ fn cmd_watch(lifeline: bool) {
         if anr_log_due {
             next_anr_log = loop_now + std::time::Duration::from_secs(10);
         }
-        let (total, avail, psi_some, psi_full, _, _, psi_some_us, psi_full_us) = mem_info_full();
+        let (total, avail, psi_some, psi_full, swap_total, swap_used, psi_some_us, psi_full_us) = mem_info_full();
         gov.sample_fast(total, avail, psi_some_us, psi_full_us);
+        gov.poll_bg_renderers_restore();
         let (pct, mut crit) = pressure(total, avail, psi_some, psi_full);
         let mem_crit = crit;
         // Governor every 2s (explicit Instant deadline — immune to calm sleep cadence):
@@ -4992,7 +5374,12 @@ fn cmd_watch(lifeline: bool) {
         // dialogs are dismissed meanwhile. While wanted off, the live option
         // is verified every tick until it is off, then every 2 s (a config
         // reload turns it back on).
-        let frozen_any = !auto_paused.is_empty() || !nothing_frozen();
+        let frozen_any = if !auto_paused.is_empty() || gov_due {
+            frozen_any_cached = !auto_paused.is_empty() || !nothing_frozen();
+            frozen_any_cached
+        } else {
+            frozen_any_cached
+        };
         let policy_want = anr_policy.want(anr::busy(gov.level(), crit, frozen_any), std::time::Instant::now());
         let want_anr_off = anr::want_suppress(&anr_mode, policy_want);
         if want_anr_off {
@@ -5025,14 +5412,28 @@ fn cmd_watch(lifeline: bool) {
         if anr_guard.suppressed() && gov_due {
             reaper.sweep();
         }
+        let crit_pct_now = crit_avail_pct();
         let healthy = recovery_healthy(total, pct, psi_some, psi_full, cpu_now, cpu_max,
-                                       crit_avail_pct(), recover_avail_pct());
-        if recovery.ready(std::time::Instant::now(), healthy && !auto_paused.is_empty()) {
-            // Even a partially resumed app must remain freezable in an emergency.
-            last_frozen.remove(&auto_paused[0].name);
-            if auto_paused[0].resume() {
-                let paused = auto_paused.remove(0);
-                eprintln!("watch: resources stable — resumed {}", paused.name);
+                                       crit_pct_now, recover_avail_pct());
+        let crit_mb = ((total as f64) * (crit_pct_now / 100.0)).round() as u64;
+        let sizes_mb: Vec<u64> = auto_paused.iter().map(|a| a.mb).collect();
+        let resume_idx = if healthy { pick_resume_index(&sizes_mb, avail, crit_mb, total) } else { None };
+        if recovery.ready(std::time::Instant::now(), resume_idx.is_some()) {
+            if let Some(idx) = resume_idx {
+                // Set a bounded 120 s cooldown on auto-resume (enough to stop
+                // 45 s yo-yo spirals while still allowing re-freeze if a hog leaks again).
+                let grace_ts = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(480))
+                    .unwrap_or_else(std::time::Instant::now);
+                let app_name = auto_paused[idx].name.clone();
+                if auto_paused[idx].resume() {
+                    last_frozen.insert(app_name, grace_ts);
+                    let paused = auto_paused.remove(idx);
+                    eprintln!("watch: resources stable ({avail} MB avail) — resumed {} ({} MB)", paused.name, paused.mb);
+                    if stream {
+                        next_stream = std::time::Instant::now();
+                    }
+                }
             }
         }
         // Sustained pressure only: 10 ticks × 500ms = 5s. Zram reclaim bursts
@@ -5042,12 +5443,18 @@ fn cmd_watch(lifeline: bool) {
             && no_candidates_since.is_none()
         {
             // Cooldown names are excluded INSIDE the picker so a cooling-down
-            // biggest app (Chrome) doesn't starve the next candidate.
-            let skip: std::collections::BTreeSet<String> = last_frozen
-                .iter()
-                .filter(|(_, t)| t.elapsed() < std::time::Duration::from_secs(600))
-                .map(|(n, _)| n.clone())
-                .collect();
+            // biggest app (Chrome) doesn't starve the next candidate, EXCEPT
+            // below raw_emergency_floor where an active hog must never stay immune.
+            let raw_floor = raw_emergency_floor(crit_pct_now);
+            let skip: std::collections::BTreeSet<String> = if pct < raw_floor {
+                std::collections::BTreeSet::new()
+            } else {
+                last_frozen
+                    .iter()
+                    .filter(|(_, t)| t.elapsed() < std::time::Duration::from_secs(600))
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            };
             match freeze_biggest(&skip) {
                 Pick::Paused(paused) => {
                     eprintln!(
@@ -5077,25 +5484,85 @@ fn cmd_watch(lifeline: bool) {
                 }
             }
         }
-        let pop = popup_open();
+        let pop = effective_popup_open();
+        let mon_open = effective_monitors_open();
         let after_now = std::time::Instant::now();
-        if after_now >= next_hist || (pop && !was_popup_open) {
+        let pop_opened = pop && !was_popup_open;
+        let mon_opened = mon_open && !was_monitors_open;
+        let want_hist = pop || mon_open || pref_str("barMode", "off") == "graph";
+        if after_now >= next_hist || pop_opened || mon_opened {
             next_hist = after_now + std::time::Duration::from_secs(2);
-            sample_history(&mut hist, &mut prev_stat, &mut prev_apps, pop);
+            sample_history(&mut hist, &mut prev_stat, &mut prev_apps, pop || mon_open);
+            if let Some(tx) = &stream_tx {
+                if want_hist {
+                    let _ = tx.try_send(StreamReq::History(hist.to_json()));
+                }
+            }
+        }
+        if let Some(tx) = &stream_tx {
+            if after_now >= next_stream || pop_opened || mon_opened {
+                let cadence_ms = if pop || mon_open || !auto_paused.is_empty() { 2000 } else { 3000 };
+                next_stream = after_now + std::time::Duration::from_millis(cadence_ms);
+                if pop {
+                    let _ = tx.try_send(StreamReq::StateFull);
+                } else if frozen_any {
+                    let _ = tx.try_send(StreamReq::StateBriefFull);
+                } else {
+                    // Ultra-fast closed-card lite frame: tagged `"brief":true,"lite":true`
+                    // and omits unsampled fields (`apps`, `comp`, `file_cache_mb`, `zswap`,
+                    // `swappiness`) so QML never overwrites cached details with fake zeros.
+                    if after_now >= next_brief_desktop {
+                        next_brief_desktop = after_now + std::time::Duration::from_secs(15);
+                        let mons = monitors();
+                        let mons_j: Vec<String> = mons
+                            .iter()
+                            .map(|m| {
+                                format!(
+                                    "{{\"id\":{},\"name\":\"{}\",\"active_ws\":{},\"special_ws\":{},\"special_name\":\"{}\",\"x\":{},\"y\":{},\"focused\":{},\"w\":{},\"h\":{}}}",
+                                    m.id, json_escape(&m.name), m.ws, m.special_ws, json_escape(&m.special_name), m.x, m.y, m.focused, m.w, m.h
+                                )
+                            })
+                            .collect();
+                        last_brief_mons_json = Some(format!(",\"monitors\":[{}]", mons_j.join(",")));
+                    }
+                    let cpu_last = hist.cpu.last().copied().unwrap_or(0.0);
+                    let mem_last = hist.mem.last().copied().unwrap_or_else(|| {
+                        if total > 0 {
+                            (total.saturating_sub(avail)) as f32 * 100.0 / total as f32
+                        } else {
+                            0.0
+                        }
+                    });
+                    let gov_json = governor::status_json();
+                    let prefs_json = read_prefs().to_string();
+                    let default_max_ram = governor::MemProfile::for_total_mb(total).default_max_ram_pct;
+                    let mons_part = last_brief_mons_json.as_deref().unwrap_or("");
+                    let frame = format!(
+                        "{{\"engine\":\"rust\",\"brief\":true,\"lite\":true,\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"psi_some10\":{psi_some:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used}}},\"pressure\":{{\"avail_pct\":{pct:.1},\"critical\":{crit},\"default_max_ram\":{default_max_ram}}},\"governor\":{gov_json},\"now\":{{\"cpu\":{cpu_last:.1},\"mem\":{mem_last:.1}}},\"prefs\":{prefs_json}{mons_part}}}"
+                    );
+                    let _ = tx.try_send(StreamReq::StateLite(frame));
+                }
+            }
         }
         was_popup_open = pop;
+        was_monitors_open = mon_open;
         // Sleep until the next deadline, waking immediately (< 1 ms) on Hyprland
-        // focus events. Explicit Instant deadlines guarantee gov.tick() and
-        // sample_history() keep exact 2.0 s cadence while cutting idle wakeups
-        // from 10 Hz (100 ms slices) to 1 Hz when calm and card closed.
+        // focus events and QML UI hints, and on kernel PSI memory triggers (0-2 s).
+        // Keep max sleep at 1000 ms (500 ms whenever pressure, popup, monitors, or
+        // clamped background renderers are active).
         let calm_idle = gov.level() == governor::Level::Calm
             && hits == 0
             && auto_paused.is_empty()
             && !crit
             && cpu_max == 0.0
-            && !pop;
+            && !pop
+            && !mon_open
+            && !gov.has_bg_renderers();
         let max_sleep = std::time::Duration::from_millis(if calm_idle { 1000 } else { 500 });
-        let wake_at = (after_now + max_sleep).min(next_gov).min(next_hist);
+        let mut wake_at = (after_now + max_sleep).min(next_gov).min(next_hist);
+        if stream {
+            wake_at = wake_at.min(next_stream);
+        }
         loop {
             if stopping() {
                 break;
@@ -5105,11 +5572,25 @@ fn cmd_watch(lifeline: bool) {
                 break;
             }
             let step = (wake_at - now).min(std::time::Duration::from_millis(500));
-            match focus_rx.recv_timeout(step) {
-                Ok(()) => {
-                    // Drain bursts of simultaneous workspace+activewindow events.
-                    while focus_rx.try_recv().is_ok() {}
+            match wake_rx.recv_timeout(step) {
+                Ok(Wake::Focus) => {
+                    while let Ok(w) = wake_rx.try_recv() {
+                        if matches!(w, Wake::Psi) {
+                            gov.mark_dirty();
+                        }
+                    }
+                    next_brief_desktop = std::time::Instant::now();
                     handle_focus_wakeup(&mut gov, &mut auto_paused, &mut last_frozen);
+                }
+                Ok(Wake::Psi) => {
+                    // Wake pressure check & mark next scheduled gov tick dirty;
+                    // do NOT reset `next_gov = now` (avoids doubling reclaim budget under stall).
+                    gov.mark_dirty();
+                    break;
+                }
+                Ok(Wake::Ui) => {
+                    next_stream = std::time::Instant::now();
+                    break;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -5122,7 +5603,7 @@ fn cmd_watch(lifeline: bool) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: task-manager <state [--brief]|freeze T|thaw T|focus T|kill T|freeze-pid T|thaw-pid T|kill-pid T|procs T|governor-explain|governor-release|reclaim|pref K V|rule COMM MODE|popup [0|1]|binds|veil-lock|veil-sync [--force-z]|shell-reset [force|list]|history|watch [--lifeline]|follow>  (T = PID or PID:START)"
+        "usage: task-manager <state [--brief]|freeze T|thaw T|focus T|kill T|freeze-pid T|thaw-pid T|kill-pid T|procs T|governor-explain|governor-release|reclaim|pref K V|rule COMM MODE|popup [0|1]|binds|veil-lock|veil-sync [--force-z]|shell-reset [force|list]|history|watch [--lifeline] [--stream]|follow>  (T = PID or PID:START)"
     );
     std::process::exit(1)
 }
@@ -5261,11 +5742,18 @@ fn main() {
         "reclaim" if args.len() == 2 => println!("{}", governor::reclaim_sweep(true).to_json()),
         "veil-sync" if args.len() == 2 => veil::cmd_veil_sync(false),
         "veil-sync" if args.len() == 3 && args[2] == "--force-z" => veil::cmd_veil_sync(true),
-        "watch" => match args.get(2).map(String::as_str) {
-            None => cmd_watch(false),
-            Some("--lifeline") => cmd_watch(true),
-            Some(_) => usage(),
-        },
+        "watch" => {
+            let mut lifeline = false;
+            let mut stream = false;
+            for a in &args[2..] {
+                match a.as_str() {
+                    "--lifeline" => lifeline = true,
+                    "--stream" => stream = true,
+                    _ => usage(),
+                }
+            }
+            cmd_watch(lifeline, stream);
+        }
         "follow" => cmd_follow(),
         "veil-lock" => cmd_veil_lock(),
         "popup" if args.len() <= 3 => cmd_popup(args.get(2).map(String::as_str)),
@@ -5444,14 +5932,14 @@ mod tests {
         let now = std::time::Instant::now();
         let at = |secs| now + std::time::Duration::from_secs(secs);
         assert!(!r.ready(at(0), true));
-        assert!(!r.ready(at(9), true));
-        assert!(!r.ready(at(10), false));
-        assert!(!r.ready(at(11), true));
-        assert!(!r.ready(at(20), true));
-        assert!(r.ready(at(21), true));
-        assert!(!r.ready(at(22), true));
-        assert!(r.ready(at(31), true));
-        assert!(!r.ready(at(32), false));
+        assert!(!r.ready(at(29), true));
+        assert!(!r.ready(at(30), false));
+        assert!(!r.ready(at(31), true));
+        assert!(!r.ready(at(60), true));
+        assert!(r.ready(at(61), true));
+        assert!(!r.ready(at(62), true));
+        assert!(r.ready(at(91), true));
+        assert!(!r.ready(at(92), false));
     }
 
     #[test]
@@ -6289,6 +6777,37 @@ mod tests {
         // Close to it with a severe stall: yes; with a mild one: no.
         assert!(freeze_critical(8.0, 6.0, 35.0, 30.0));
         assert!(!freeze_critical(8.0, 6.0, 15.0, 30.0));
+
+        // v0.9 ZRAM-aware watchdog gate:
+        // Raw 8.5% avail (< 10% crit) with 6 GiB empty zram (eff 35%) and psi_full 0 -> NO false pause!
+        assert!(!super::freeze_critical_v2(8.5, 35.0, 10.0, 0.0, 30.0, true, 6144, 16384));
+        // Raw 8.5% avail with genuine sustained stall (psi_full >= 10) -> YES.
+        assert!(super::freeze_critical_v2(8.5, 35.0, 10.0, 12.0, 30.0, true, 6144, 16384));
+        // Raw 8.5% avail when zram is below max(512 MB, 5% RAM) -> YES.
+        assert!(super::freeze_critical_v2(8.5, 9.0, 10.0, 0.0, 30.0, true, 512, 16384));
+        // Extreme raw emergency floor (< 5% on crit=10%) -> ALWAYS YES even if zram claims headroom.
+        assert!(super::freeze_critical_v2(4.5, 30.0, 10.0, 0.0, 30.0, true, 6144, 16384));
+        // Respects user watchMaxRam=98 (crit=2%): raw floor caps at crit (2%), never 4%.
+        assert!(!super::freeze_critical_v2(3.0, 30.0, 2.0, 0.0, 30.0, true, 6144, 16384));
+        // Without zram -> behaves like raw threshold.
+        assert!(super::freeze_critical_v2(8.5, 8.5, 10.0, 0.0, 30.0, false, 0, 16384));
+    }
+
+    #[test]
+    fn v09_smart_resume_and_swap_pss() {
+        // 1538 MB crit floor on 16384 MB; 2000 MB avail -> 462 MB headroom:
+        // 962 MB t3code needs 1202 MB (doesn't fit); 285 MB gliff needs 356 MB (fits!).
+        assert_eq!(super::pick_resume_index(&[962, 587, 285], 2000, 1538, 16384), Some(2));
+        // Only 1700 MB avail (162 MB headroom) -> nothing fits (< 256 MB min).
+        assert_eq!(super::pick_resume_index(&[962, 285], 1700, 1538, 16384), None);
+        // Plenty of headroom -> picks smallest first.
+        assert_eq!(super::pick_resume_index(&[962, 400, 700], 4000, 1538, 16384), Some(1));
+        // Large 6 GB browser on 16 GB caps need at 25% RAM (4096 MB) so it can still resume.
+        assert_eq!(super::pick_resume_index(&[6000], 6000, 1538, 16384), Some(0));
+
+        let rollup = "Rss: 100000 kB\nPss: 50000 kB\nSwap: 325984 kB\nSwapPss: 94983 kB\n";
+        assert_eq!(super::parse_smaps_rollup_swap_pss_kb(rollup), 94983);
+        assert_eq!(super::parse_smaps_rollup_swap_pss_kb("Pss: 50000 kB\n"), 0);
     }
 
     #[test]

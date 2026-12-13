@@ -36,6 +36,7 @@ CGROUP_CTRL="${TM_OS_CGROUP_CTRL:-/sys/fs/cgroup/user.slice/user-${UID_NUM}.slic
 ZRAM_SYSFS="${TM_OS_ZRAM_SYSFS:-/sys/block/zram0}"
 THP_SYSFS="${TM_OS_THP_SYSFS:-/sys/kernel/mm/transparent_hugepage}"
 MGLRU_FILE="${TM_OS_MGLRU_FILE:-/sys/kernel/mm/lru_gen/enabled}"
+PROC_LIMITS="${TM_OS_PROC_LIMITS:-/proc/self/limits}"
 
 USER_SCOPE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/app-.scope.d"
 USER_CPU_CONF="${USER_SCOPE_DIR}/10-omarchy-cpu.conf"
@@ -43,11 +44,13 @@ USER_IO_CONF="${USER_SCOPE_DIR}/20-omarchy-io.conf"
 
 UPSTREAM_USER_CPU="${SYS_ROOT}/usr/lib/systemd/user/app-.scope.d/10-omarchy-cpu.conf"
 UPSTREAM_SYS_IO="${SYS_ROOT}/etc/systemd/system/user@.service.d/25-omarchy-io.conf"
+UPSTREAM_SYS_NICE="${SYS_ROOT}/etc/systemd/system/user@.service.d/28-omarchy-nice.conf"
 UPSTREAM_ZRAM_TMR="${SYS_ROOT}/etc/systemd/system/omarchy-zram-recompress.timer"
 UPSTREAM_ZRAM_LOW="${SYS_ROOT}/etc/systemd/zram-generator.conf.d/95-omarchy-low-memory.conf"
 UPSTREAM_THP_SVC="${SYS_ROOT}/etc/systemd/system/omarchy-thp.service"
 
 SYS_IO_CONF="${SYS_ROOT}/etc/systemd/system/user@.service.d/26-omarchy-tm-io.conf"
+SYS_NICE_CONF="${SYS_ROOT}/etc/systemd/system/user@.service.d/28-omarchy-tm-nice.conf"
 SYS_ZRAM_CONF="${SYS_ROOT}/etc/systemd/zram-generator.conf.d/92-omarchy-tm-recomp.conf"
 SYS_ZRAM_BIN="${SYS_ROOT}/usr/local/bin/omarchy-tm-zram-recompress"
 SYS_ZRAM_SVC="${SYS_ROOT}/etc/systemd/system/omarchy-tm-zram-recompress.service"
@@ -125,18 +128,35 @@ detect_status() {
     fi
   fi
 
+  # 6. LimitNICE=20 on user@.service (lets Chromium/Electron renice bg tabs NI=+5 -> NI=0)
+  local nice_live=0
+  if [[ -r $PROC_LIMITS ]]; then
+    local nice_hard
+    nice_hard=$(awk '/^Max nice priority/ { print $(NF); exit }' "$PROC_LIMITS" 2>/dev/null || printf '0')
+    if [[ $nice_hard =~ ^[0-9]+$ ]] && (( nice_hard >= 20 )); then
+      nice_live=1
+    fi
+  fi
+  if (( nice_live )); then
+    ST_NICE="active"
+  elif [[ -f $UPSTREAM_SYS_NICE || -f $SYS_NICE_CONF ]]; then
+    ST_NICE="installed"
+  else
+    ST_NICE="missing"
+  fi
+
   MISSING_COUNT=0
-  for s in "$ST_CPU" "$ST_IO" "$ST_ZRAM" "$ST_THP" "$ST_MGLRU"; do
+  for s in "$ST_CPU" "$ST_IO" "$ST_NICE" "$ST_ZRAM" "$ST_THP" "$ST_MGLRU"; do
     [[ $s == "missing" ]] && MISSING_COUNT=$((MISSING_COUNT + 1))
   done
 
   TM_INSTALLED_COUNT=0
-  for f in "$USER_CPU_CONF" "$USER_IO_CONF" "$SYS_IO_CONF" "$SYS_ZRAM_CONF" "$SYS_THP_SVC" "$SYS_MGLRU_CONF"; do
+  for f in "$USER_CPU_CONF" "$USER_IO_CONF" "$SYS_IO_CONF" "$SYS_NICE_CONF" "$SYS_ZRAM_CONF" "$SYS_THP_SVC" "$SYS_MGLRU_CONF"; do
     [[ -f $f ]] && TM_INSTALLED_COUNT=$((TM_INSTALLED_COUNT + 1))
   done
 
   NEEDS_REBOOT=false
-  if [[ $ST_IO == "installed" || $ST_ZRAM == "installed" ]]; then
+  if [[ $ST_IO == "installed" || $ST_NICE == "installed" || $ST_ZRAM == "installed" ]]; then
     NEEDS_REBOOT=true
   fi
 }
@@ -144,8 +164,8 @@ detect_status() {
 detect_status
 
 if [[ $action == "status" ]]; then
-  printf '{"cpu":"%s","io":"%s","zram":"%s","thp":"%s","mglru":"%s","missing_count":%d,"tm_installed_count":%d,"needs_reboot":%s}\n' \
-    "$ST_CPU" "$ST_IO" "$ST_ZRAM" "$ST_THP" "$ST_MGLRU" \
+  printf '{"cpu":"%s","io":"%s","nice":"%s","zram":"%s","thp":"%s","mglru":"%s","missing_count":%d,"tm_installed_count":%d,"needs_reboot":%s}\n' \
+    "$ST_CPU" "$ST_IO" "$ST_NICE" "$ST_ZRAM" "$ST_THP" "$ST_MGLRU" \
     "$MISSING_COUNT" "$TM_INSTALLED_COUNT" "$NEEDS_REBOOT"
   exit 0
 fi
@@ -202,7 +222,7 @@ if [[ $action == "revert" ]]; then
       "Task Manager — Annuler les correctifs système optionnels" \
       "Task Manager — Optionale System-Patches rückgängig machen"
   echo
-  for f in "$USER_CPU_CONF" "$USER_IO_CONF" "$SYS_IO_CONF" "$SYS_ZRAM_CONF" "$SYS_ZRAM_BIN" "$SYS_ZRAM_SVC" "$SYS_ZRAM_TMR" "$SYS_THP_BIN" "$SYS_THP_SVC" "$SYS_THP_DROPIN" "$SYS_MGLRU_CONF"; do
+  for f in "$USER_CPU_CONF" "$USER_IO_CONF" "$SYS_IO_CONF" "$SYS_NICE_CONF" "$SYS_ZRAM_CONF" "$SYS_ZRAM_BIN" "$SYS_ZRAM_SVC" "$SYS_ZRAM_TMR" "$SYS_THP_BIN" "$SYS_THP_SVC" "$SYS_THP_DROPIN" "$SYS_MGLRU_CONF"; do
     [[ -f $f ]] && printf '  - %s\n' "$f"
   done
 
@@ -216,13 +236,13 @@ if [[ $action == "revert" ]]; then
 
   rm -f "$USER_CPU_CONF" "$USER_IO_CONF"
   local_has_sys=0
-  for f in "$SYS_IO_CONF" "$SYS_ZRAM_CONF" "$SYS_ZRAM_BIN" "$SYS_ZRAM_SVC" "$SYS_ZRAM_TMR" "$SYS_THP_BIN" "$SYS_THP_SVC" "$SYS_THP_DROPIN" "$SYS_MGLRU_CONF"; do
+  for f in "$SYS_IO_CONF" "$SYS_NICE_CONF" "$SYS_ZRAM_CONF" "$SYS_ZRAM_BIN" "$SYS_ZRAM_SVC" "$SYS_ZRAM_TMR" "$SYS_THP_BIN" "$SYS_THP_SVC" "$SYS_THP_DROPIN" "$SYS_MGLRU_CONF"; do
     [[ -f $f ]] && local_has_sys=1
   done
   if (( local_has_sys )); then
     sudo systemctl disable --now omarchy-tm-zram-recompress.timer 2>/dev/null || true
     sudo systemctl disable omarchy-tm-thp.service 2>/dev/null || true
-    sudo rm -f "$SYS_IO_CONF" "$SYS_ZRAM_CONF" "$SYS_ZRAM_BIN" "$SYS_ZRAM_SVC" "$SYS_ZRAM_TMR" \
+    sudo rm -f "$SYS_IO_CONF" "$SYS_NICE_CONF" "$SYS_ZRAM_CONF" "$SYS_ZRAM_BIN" "$SYS_ZRAM_SVC" "$SYS_ZRAM_TMR" \
                "$SYS_THP_BIN" "$SYS_THP_SVC" "$SYS_THP_DROPIN" "$SYS_MGLRU_CONF"
     sudo systemctl daemon-reload 2>/dev/null || true
   fi
@@ -261,6 +281,10 @@ if [[ $ST_CPU == "missing" ]]; then
 fi
 if [[ $ST_IO == "missing" ]]; then
   printf '  [sudo]  +io   : %s + %s (Delegate=io, unlocks io.max)\n' "$SYS_IO_CONF" "$USER_IO_CONF"
+  NEED_SUDO=1
+fi
+if [[ $ST_NICE == "missing" ]]; then
+  printf '  [sudo]  +nice : %s (LimitNICE=20, unlocks browser background tab renicing)\n' "$SYS_NICE_CONF"
   NEED_SUDO=1
 fi
 if [[ $ST_ZRAM == "missing" ]]; then
@@ -316,6 +340,17 @@ if (( NEED_SUDO )); then
 Delegate=io
 EOF
     printf '  +io   : installed (activates on next reboot/login)\n'
+    REBOOT_NOTE=1
+  fi
+
+  if [[ $ST_NICE == "missing" ]]; then
+    write_root_file "$SYS_NICE_CONF" 0644 <<'EOF'
+# Preview drop-in: allow user session apps (Chromium/Electron) to drop
+# background tabs to nice +5 and restore back to nice 0 (reversible from Settings).
+[Service]
+LimitNICE=20
+EOF
+    printf '  +nice : installed (activates on next reboot/login)\n'
     REBOOT_NOTE=1
   fi
 

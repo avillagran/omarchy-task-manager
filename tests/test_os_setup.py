@@ -47,6 +47,8 @@ class OsSetupTests(unittest.TestCase):
             (thp / "enabled").write_text("[madvise]\n", encoding="utf-8")
             mglru = root / "lru_enabled"
             mglru.write_text("0x0000\n", encoding="utf-8")
+            limits = root / "limits"
+            limits.write_text("Max nice priority         0                    0\n", encoding="utf-8")
 
             st = self._run_status({
                 "HOME": str(home),
@@ -57,13 +59,15 @@ class OsSetupTests(unittest.TestCase):
                 "TM_OS_ZRAM_SYSFS": str(zram),
                 "TM_OS_THP_SYSFS": str(thp),
                 "TM_OS_MGLRU_FILE": str(mglru),
+                "TM_OS_PROC_LIMITS": str(limits),
             })
             self.assertEqual(st["cpu"], "missing")
             self.assertEqual(st["io"], "missing")
+            self.assertEqual(st["nice"], "missing")
             self.assertEqual(st["zram"], "missing")
             self.assertEqual(st["thp"], "missing")
             self.assertEqual(st["mglru"], "missing")
-            self.assertEqual(st["missing_count"], 5)
+            self.assertEqual(st["missing_count"], 6)
             self.assertEqual(st["tm_installed_count"], 0)
             self.assertFalse(st["needs_reboot"])
 
@@ -76,6 +80,7 @@ class OsSetupTests(unittest.TestCase):
             (home / ".config/systemd/user/app-.scope.d/10-omarchy-cpu.conf").write_text("[Scope]\nCPUWeight=100\n")
             (sysroot / "etc/systemd/system/user@.service.d").mkdir(parents=True)
             (sysroot / "etc/systemd/system/user@.service.d/26-omarchy-tm-io.conf").write_text("[Service]\nDelegate=io\n")
+            (sysroot / "etc/systemd/system/user@.service.d/28-omarchy-tm-nice.conf").write_text("[Service]\nLimitNICE=20\n")
             meminfo = root / "meminfo"
             meminfo.write_text("MemTotal:        7680000 kB\n", encoding="utf-8")
             cg = root / "cgroup.controllers"
@@ -86,6 +91,8 @@ class OsSetupTests(unittest.TestCase):
             thp = root / "thp_missing"
             mglru = root / "lru_enabled"
             mglru.write_text("0x0007\n", encoding="utf-8")
+            limits = root / "limits"
+            limits.write_text("Max nice priority         0                    0\n", encoding="utf-8")
 
             st = self._run_status({
                 "HOME": str(home),
@@ -96,14 +103,16 @@ class OsSetupTests(unittest.TestCase):
                 "TM_OS_ZRAM_SYSFS": str(zram),
                 "TM_OS_THP_SYSFS": str(thp),
                 "TM_OS_MGLRU_FILE": str(mglru),
+                "TM_OS_PROC_LIMITS": str(limits),
             })
             self.assertEqual(st["cpu"], "active")
             self.assertEqual(st["io"], "installed")
+            self.assertEqual(st["nice"], "installed")
             self.assertEqual(st["zram"], "na")
             self.assertEqual(st["thp"], "na")
             self.assertEqual(st["mglru"], "active")
             self.assertEqual(st["missing_count"], 0)
-            self.assertEqual(st["tm_installed_count"], 2)
+            self.assertEqual(st["tm_installed_count"], 3)
             self.assertTrue(st["needs_reboot"])
 
     def test_upstream_patches_count_as_active_without_tm_files(self):
@@ -116,6 +125,7 @@ class OsSetupTests(unittest.TestCase):
             (sysroot / "usr/lib/systemd/user/app-.scope.d/10-omarchy-cpu.conf").write_text("[Scope]\nCPUWeight=100\n")
             (sysroot / "etc/systemd/system/user@.service.d").mkdir(parents=True)
             (sysroot / "etc/systemd/system/user@.service.d/25-omarchy-io.conf").write_text("[Service]\nDelegate=io\n")
+            (sysroot / "etc/systemd/system/user@.service.d/28-omarchy-nice.conf").write_text("[Service]\nLimitNICE=20\n")
             (sysroot / "etc/systemd/system/omarchy-zram-recompress.timer").write_text("[Timer]\n")
             (sysroot / "etc/systemd/system/omarchy-thp.service").write_text("[Service]\n")
             meminfo = root / "meminfo"
@@ -130,6 +140,8 @@ class OsSetupTests(unittest.TestCase):
             (thp / "enabled").write_text("[madvise]\n", encoding="utf-8")
             mglru = root / "lru_enabled"
             mglru.write_text("0x0007\n", encoding="utf-8")
+            limits = root / "limits"
+            limits.write_text("Max nice priority         20                   20\n", encoding="utf-8")
 
             st = self._run_status({
                 "HOME": str(home),
@@ -140,7 +152,9 @@ class OsSetupTests(unittest.TestCase):
                 "TM_OS_ZRAM_SYSFS": str(zram),
                 "TM_OS_THP_SYSFS": str(thp),
                 "TM_OS_MGLRU_FILE": str(mglru),
+                "TM_OS_PROC_LIMITS": str(limits),
             })
+            self.assertEqual(st["nice"], "active")
             self.assertEqual(st["missing_count"], 0)
             self.assertEqual(st["tm_installed_count"], 0)
             self.assertFalse(st["needs_reboot"])

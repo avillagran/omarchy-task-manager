@@ -158,6 +158,7 @@ pub fn ioprio_set(_pid: u32, _ioprio: i32) -> bool {
 const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
 const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
 const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
 
 #[repr(C)]
 #[derive(Default)]
@@ -358,6 +359,101 @@ pub fn set_task_uclamp_min(tid: u32, util_min: u32) -> bool {
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn set_task_uclamp_min(_tid: u32, _util_min: u32) -> bool {
     false
+}
+
+/// Read a thread's `sched_util_max` (0..1024) via `sched_getattr(2)`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn get_task_uclamp_max(tid: u32) -> Option<u32> {
+    let mut attr = SchedAttr::default();
+    let sz = std::mem::size_of::<SchedAttr>() as c_uint;
+    let rc = unsafe {
+        syscall(
+            SYS_SCHED_GETATTR,
+            tid as c_int,
+            &mut attr as *mut SchedAttr,
+            sz,
+            0 as c_uint,
+        )
+    };
+    if rc == 0 { Some(attr.sched_util_max) } else { None }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn get_task_uclamp_max(_tid: u32) -> Option<u32> {
+    None
+}
+
+/// Set a thread's `sched_util_max` (`0..=1024`, or `u32::MAX` to reset to the
+/// kernel default and clear `user_defined` on Linux ≥ 5.11) via `sched_setattr(2)`
+/// while keeping its existing scheduling policy and parameters untouched.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn set_task_uclamp_max(tid: u32, util_max: u32) -> bool {
+    let want = if util_max == u32::MAX { u32::MAX } else { util_max.min(1024) };
+    let mut attr = SchedAttr {
+        size: std::mem::size_of::<SchedAttr>() as u32,
+        sched_flags: SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MAX,
+        sched_util_max: want,
+        ..Default::default()
+    };
+    let rc = unsafe {
+        syscall(
+            SYS_SCHED_SETATTR,
+            tid as c_int,
+            &mut attr as *mut SchedAttr,
+            0 as c_uint,
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+    if want == u32::MAX {
+        // Fallback for older kernels without -1 reset semantics.
+        attr.sched_util_max = 1024;
+        return unsafe {
+            syscall(
+                SYS_SCHED_SETATTR,
+                tid as c_int,
+                &mut attr as *mut SchedAttr,
+                0 as c_uint,
+            )
+        } == 0;
+    }
+    false
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn set_task_uclamp_max(_tid: u32, _util_max: u32) -> bool {
+    false
+}
+
+/// Unprivileged kernel PSI trigger on `/proc/pressure/memory` (`POLLPRI` wakes
+/// immediately when memory stalls exceed `stall_us` within `window_us`, where
+/// `window_us` is a multiple of 2 s for unprivileged callers).
+pub struct PsiTrigger(OwnedFd);
+
+impl PsiTrigger {
+    pub fn open_memory(stall_us: u64, window_us: u64) -> Option<Self> {
+        use std::io::Write;
+        let fd = open_at(AT_FDCWD, "/proc/pressure/memory", O_RDWR | O_NONBLOCK, 0).ok()?;
+        let mut f = std::fs::File::from(fd);
+        let cmd = format!("some {stall_us} {window_us}\0");
+        if f.write_all(cmd.as_bytes()).is_err() {
+            return None;
+        }
+        Some(PsiTrigger(f.into()))
+    }
+
+    /// Wait up to `timeout_ms` for a PSI event (`POLLPRI`). Returns true if triggered.
+    pub fn poll_wait(&self, timeout_ms: i32) -> bool {
+        const POLLPRI: i16 = 0x0002;
+        let mut p = PollFd {
+            fd: self.0.as_raw_fd(),
+            events: POLLPRI,
+            revents: 0,
+        };
+        let rc = unsafe { poll(&mut p, 1, timeout_ms) };
+        rc > 0 && (p.revents & POLLPRI) != 0
+    }
 }
 
 const SCHED_OTHER: u32 = 0;
@@ -892,6 +988,17 @@ mod tests {
                 assert_eq!(get_task_sched_slice(0), Some(1_000_000));
                 assert!(set_task_sched_slice(0, orig));
                 assert_eq!(get_task_sched_slice(0), Some(orig));
+            }
+        }
+    }
+
+    #[test]
+    fn uclamp_max_round_trip_on_own_thread() {
+        if let Some(orig) = get_task_uclamp_max(0) {
+            if set_task_uclamp_max(0, 512) {
+                assert_eq!(get_task_uclamp_max(0), Some(512));
+                assert!(set_task_uclamp_max(0, orig));
+                assert_eq!(get_task_uclamp_max(0), Some(orig));
             }
         }
     }

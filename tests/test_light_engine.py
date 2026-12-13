@@ -61,11 +61,11 @@ class LightEngine(unittest.TestCase):
 
         def sleep(seconds):
             clock[0] += seconds
-            if clock[0] >= 40:
+            if clock[0] >= 84:
                 handler[0]()
 
         def mem():
-            critical = clock[0] < 6 or 20 <= clock[0] < 28
+            critical = clock[0] < 6 or 40 <= clock[0] < 48
             return (16000, 500 if critical else 8000, 0, 0, 0, 0)
 
         with ExitStack() as stack:
@@ -102,8 +102,8 @@ class LightEngine(unittest.TestCase):
         self.assertLess(sweeps[1], freezes[1])
         # The ANR dialog was switched off while apps were frozen.
         self.assertTrue(guard.suppress.called)
-        self.assertGreaterEqual(resumes[0], 16)
-        self.assertGreaterEqual(resumes[1], 38)
+        self.assertGreaterEqual(resumes[0], 36)
+        self.assertGreaterEqual(resumes[1], 78)
         self.assertLess(resumes[0], freezes[1])
 
     def test_auto_resume_real_child_and_reject_wrong_starttime(self):
@@ -146,14 +146,17 @@ class LightEngine(unittest.TestCase):
     def test_recovery_waits_restarts_and_spaces_apps(self):
         r = tm.Recovery()
         self.assertFalse(r.ready(0, True))
-        self.assertFalse(r.ready(9.5, True))
-        self.assertFalse(r.ready(10, False))
-        self.assertFalse(r.ready(11, True))
-        self.assertFalse(r.ready(20.5, True))
-        self.assertTrue(r.ready(21, True))
-        self.assertFalse(r.ready(21.5, True))
-        self.assertTrue(r.ready(31, True))
-        self.assertFalse(r.ready(32, False))
+        self.assertFalse(r.ready(29.5, True))
+        self.assertFalse(r.ready(30, False))
+        self.assertFalse(r.ready(31, True))
+        self.assertFalse(r.ready(60.5, True))
+        self.assertTrue(r.ready(61, True))
+        self.assertFalse(r.ready(61.5, True))
+        self.assertTrue(r.ready(91, True))
+        self.assertFalse(r.ready(92, False))
+        self.assertEqual(tm.pick_resume_index([962, 587, 285], 2000, 1538, 16384), 2)
+        self.assertIsNone(tm.pick_resume_index([962, 285], 1700, 1538, 16384))
+        self.assertEqual(tm.pick_resume_index([6000], 6000, 1538, 16384), 0)
 
     def test_recovery_requires_memory_psi_and_cpu_headroom(self):
         good = (16000, 30.0, 0.0, 0.0, 50.0, 90.0, 6.0, 12.0)
