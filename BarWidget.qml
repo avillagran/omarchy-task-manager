@@ -153,6 +153,7 @@ BarWidget {
     else rules[name] = next
     p.memRules = rules
     root.prefs = p
+    root._lastPrefsJson = ""
     Quickshell.execDetached([root.binPath, "rule", name, next])
   }
 
@@ -359,6 +360,7 @@ BarWidget {
     Shared.setMonitors(cur)
   }
   onOpenMonitorsChanged: {
+    root.sendWatchHint(root.monitorsOpen ? "m1" : "m0")
     if (root.veilOwner && root.monitorsOpen) {
       root.refreshHistory()
       root.refresh()
@@ -1362,26 +1364,30 @@ BarWidget {
     var p = root.prefs
     p[k] = v
     root.prefs = Object.assign({}, p)  // reassign to trigger bindings
+    root._lastPrefsJson = ""
     var s = (typeof v === "string") ? v : (typeof v === "number") ? String(v) : (v ? "1" : "0")
     Quickshell.execDetached([root.binPath, "pref", k, s])
   }
 
-  // Fast poll while the popup is open, any app is frozen, or a visual monitor is open.
+  // Fast poll fallback: ONLY runs on the single owner instance AND only when
+  // the zero-fork NDJSON stream from `watch --lifeline --stream` is not active
+  // (e.g. startup before Rust settles, Light/Python engine, or watchdog disabled).
+  property bool streamAlive: false
+  property string _lastPrefsJson: ""
+  property string _lastGovEventsJson: ""
+  property string _lastMonitorsJson: ""
   Timer {
-    // Slow cadence is 3s (state scan costs ~30ms): the watchdog's
-    // auto-freeze must surface as a veil almost immediately, not up to
-    // 15s later.
-    interval: (root.popupOpen || root.frozenCount > 0 || (root.veilOwner && root.monitorsOpen)) ? 2000 : 3000
+    interval: (root.popupOpen || root.frozenCount > 0 || root.monitorsOpen) ? 2000 : 3000
     repeat: true
-    running: true
+    running: root.veilOwner && !root.streamAlive
     onTriggered: root.refresh()
   }
 
-  // History poll: while the popup is open, the bar shows the mini graph, OR the owner has a visual monitor open.
+  // History poll fallback: owner-only, disabled while NDJSON stream is active.
   Timer {
-    interval: (root.veilOwner && root.monitorsOpen) ? 1500 : 2000
+    interval: root.monitorsOpen ? 1500 : 2000
     repeat: true
-    running: root.popupOpen || root.barMode === "graph" || (root.veilOwner && root.monitorsOpen)
+    running: root.veilOwner && !root.streamAlive && (root.popupOpen || root.barMode === "graph" || root.monitorsOpen)
     onTriggered: root.refreshHistory()
   }
 
@@ -1551,25 +1557,30 @@ BarWidget {
       onStreamFinished: {
         try {
           var nextHist = JSON.parse(root.clip(text, root.capJson) || "{}")
-          var ts = nextHist && nextHist.ts ? nextHist.ts : null
-          var delta = 0
-          if (ts && ts.length > 0) {
-            var prevTs = root._sparkLastTs
-            var newest = ts[ts.length - 1]
-            if (prevTs > 0 && newest > prevTs) {
-              for (var i = ts.length - 1; i >= 0 && ts[i] > prevTs; i--) delta++
-            }
-            root._sparkLastTs = newest
-          }
-          root.hist = nextHist
-          if (root.sparkGlideActive && delta > 0) {
-            root.sparkShiftSteps = Math.min(3, delta)
-            root.sparkSlideT = 0.0
-            root._sparkLastPaintMs = 0
-            sparkSlideAnim.restart()
-          }
+          Shared.publishHistory(nextHist)
         } catch (e) {}
       }
+    }
+  }
+
+  function applyHistObj(nextHist) {
+    if (!nextHist || typeof nextHist !== "object") return
+    var ts = nextHist.ts ? nextHist.ts : null
+    var delta = 0
+    if (ts && ts.length > 0) {
+      var prevTs = root._sparkLastTs
+      var newest = ts[ts.length - 1]
+      if (prevTs > 0 && newest > prevTs) {
+        for (var i = ts.length - 1; i >= 0 && ts[i] > prevTs; i--) delta++
+      }
+      root._sparkLastTs = newest
+    }
+    root.hist = nextHist
+    if (root.sparkGlideActive && delta > 0) {
+      root.sparkShiftSteps = Math.min(3, delta)
+      root.sparkSlideT = 0.0
+      root._sparkLastPaintMs = 0
+      sparkSlideAnim.restart()
     }
   }
 
@@ -1793,33 +1804,54 @@ BarWidget {
   function parseState(text) {
     try {
       var data = JSON.parse(text)
+      Shared.publishState(data, (typeof data.brief === "boolean") ? data.brief : root.scanBrief)
+    } catch (e) {
+      root.allApps = []
+      root.apps = []
+      root.reconcileApps([])
+      root.frozenWins = []
+      root.frozenWinAddrs = []
+      root.frozenWinMap = {}
+      root.frozenCount = 0
+    }
+  }
+
+  function applyStateObj(data, brief) {
+    if (!data || typeof data !== "object") return
+    try {
+      var isBrief = (typeof data.brief === "boolean") ? data.brief : !!brief
+      var isLite = data.lite === true
+      root.scanBrief = isBrief
       root.engineKind = data.engine === "python" ? "python" : "rust"
-      var nextApps = data.apps || []
-      // A brief scan (card closed) uses cheap VmRSS and skips drm/smaps_rollup
-      // and background/system rows: preserve the last full memory/proc figures
-      // for matching pids so opening the card never flashes VmRSS-then-PSS.
-      if (root.scanBrief && root.allApps && root.allApps.length > 0) {
-        var prevByPid = {}
-        for (var pi = 0; pi < root.allApps.length; pi++) {
-          prevByPid[root.allApps[pi].pid] = root.allApps[pi]
+      if (Array.isArray(data.apps)) {
+        var nextApps = []
+        // Clone entries so Shared.publishState never mutates a shared object across BarWidgets.
+        for (var ci = 0; ci < data.apps.length; ci++) {
+          nextApps.push(Object.assign({}, data.apps[ci]))
         }
-        for (var ni = 0; ni < nextApps.length; ni++) {
-          var prev = prevByPid[nextApps[ni].pid]
-          if (prev) {
-            nextApps[ni].rss_mb = prev.rss_mb
-            nextApps[ni].gpu_mb = prev.gpu_mb
-            nextApps[ni].swap_mb = prev.swap_mb
-            nextApps[ni].procs = prev.procs
+        // A brief scan (card closed) uses cheap VmRSS and skips drm/smaps_rollup
+        // and background/system rows: preserve the last full memory/proc figures
+        // for matching pids so opening the card never flashes VmRSS-then-PSS.
+        if (root.scanBrief && root.allApps && root.allApps.length > 0) {
+          var prevByPid = {}
+          for (var pi = 0; pi < root.allApps.length; pi++) {
+            prevByPid[root.allApps[pi].pid] = root.allApps[pi]
+          }
+          for (var ni = 0; ni < nextApps.length; ni++) {
+            var prev = prevByPid[nextApps[ni].pid]
+            if (prev) {
+              nextApps[ni].rss_mb = prev.rss_mb
+              nextApps[ni].gpu_mb = prev.gpu_mb
+              nextApps[ni].swap_mb = prev.swap_mb
+              nextApps[ni].procs = prev.procs
+            }
           }
         }
+        root.allApps = nextApps
       }
-      root.allApps = nextApps
-      // A brief scan (card closed) carries no background/system rows: keep
+      // A brief/lite scan (card closed) carries no background/system rows: keep
       // the last full lists so the card never opens on empty sections.
-      if (!root.scanBrief) {
-        // History key of each group: "bg:<name>" (its biggest pid changes
-        // between ticks, the name doesn't; a shared scope would mix in the
-        // windowed app's CPU). Matches the engines' sample_history.
+      if (!root.scanBrief && !isLite) {
         var bgRows = data.background || []
         for (var bi = 0; bi < bgRows.length; bi++)
           bgRows[bi].hkey = "bg:" + bgRows[bi].name
@@ -1829,7 +1861,14 @@ BarWidget {
           sysRows[si].hkey = "sys:" + sysRows[si].name
         root.allSystem = sysRows
       }
-      root.monitors = data.monitors || []
+      if (Array.isArray(data.monitors)) {
+        var nextMons = data.monitors
+        var monsJson = JSON.stringify(nextMons)
+        if (monsJson !== root._lastMonitorsJson) {
+          root._lastMonitorsJson = monsJson
+          root.monitors = nextMons
+        }
+      }
       // Workspaces currently shown on some monitor. A frozen window on a
       // HIDDEN workspace (scratchpad/special, another ws) must not get a
       // veil: there is nothing visible to cover, and the veil would map at
@@ -1897,16 +1936,21 @@ BarWidget {
       if (data.mem) {
         root.memAvailMb = data.mem.avail_mb || 0
         root.memTotalMb = data.mem.total_mb || 0
-        root.memFileCacheMb = data.mem.file_cache_mb || 0
-        root.memEffectiveAvailPct = data.mem.effective_avail_pct || 0.0
-        root.memSwappiness = (typeof data.mem.swappiness === "number") ? data.mem.swappiness : -1
+        if (data.mem.file_cache_mb !== undefined)
+          root.memFileCacheMb = data.mem.file_cache_mb || 0
+        if (data.mem.effective_avail_pct !== undefined)
+          root.memEffectiveAvailPct = data.mem.effective_avail_pct || 0.0
+        if (data.mem.swappiness !== undefined)
+          root.memSwappiness = (typeof data.mem.swappiness === "number") ? data.mem.swappiness : -1
         root.psiSome10 = data.mem.psi_some10 || 0.0
         root.swapUsedMb = data.mem.swap_used_mb || 0
-        root.swapDiskUsedMb = data.mem.swap_disk_used_mb || 0
-        if (!root.scanBrief) {
+        if (data.mem.swap_disk_used_mb !== undefined)
+          root.swapDiskUsedMb = data.mem.swap_disk_used_mb || 0
+        if (!root.scanBrief && data.mem.uma_gpu_mb !== undefined) {
           root.umaGpuMb = data.mem.uma_gpu_mb || 0
         }
-        root.compStats = (data.mem.comp && typeof data.mem.comp === "object") ? data.mem.comp : null
+        if (data.mem.comp !== undefined)
+          root.compStats = (data.mem.comp && typeof data.mem.comp === "object") ? data.mem.comp : null
       }
       if (data.zswap) {
         root.zswapAvailable = !!data.zswap.available
@@ -1926,7 +1970,12 @@ BarWidget {
                            ? g.refault_mb_s : 0
       root.govCpuBusy = g.cpu_busy === true
       root.govReclaimedMb = g.reclaimed_mb || 0
-      root.govEvents = Array.isArray(g.events) ? g.events : []
+      var nextEvs = Array.isArray(g.events) ? g.events : []
+      var evsJson = JSON.stringify(nextEvs)
+      if (evsJson !== root._lastGovEventsJson) {
+        root._lastGovEventsJson = evsJson
+        root.govEvents = nextEvs
+      }
       root.govStallSomeMs = (g.stall_ms_5m && g.stall_ms_5m.some) ? g.stall_ms_5m.some : 0
       root.govStallFullMs = (g.stall_ms_5m && g.stall_ms_5m.full) ? g.stall_ms_5m.full : 0
       root.govNudge = (g.nudge && typeof g.nudge === "object" && g.nudge.kind) ? g.nudge : null
@@ -1966,7 +2015,12 @@ BarWidget {
       root.govNappedByUnit = napMap
       root.govHasEcoNap = hasEc
       root.suggestions = data.suggestions || []
-      root.prefs = data.prefs || {}
+      var nextPrefs = data.prefs || {}
+      var prefsJson = JSON.stringify(nextPrefs)
+      if (prefsJson !== root._lastPrefsJson) {
+        root._lastPrefsJson = prefsJson
+        root.prefs = nextPrefs
+      }
       root.memUsedPct = root.memTotalMb > 0 ? Math.round((root.memTotalMb - root.memAvailMb) * 100 / root.memTotalMb) : 0
       root.swapTotalMb = data.mem ? (data.mem.swap_total_mb || 0) : 0
       root.applyView()
@@ -2110,14 +2164,18 @@ BarWidget {
   }
 
   onPopupOpenChanged: {
+    root.sendWatchHint(root.popupOpen ? "p1" : "p0")
     if (root.popupOpen) {
       // No ownership yet? Re-probe: a dead owner instance is claimable now,
       // so the popup can actually render.
       if (!root.veilOwner) root.veilOwner = Shared.claim(root)
-      root.refresh()
-      root.refreshHistory()
-      if (root.activeTab === "gpus") root.refreshGpus()
-      root.readKeybind()
+      if (root.veilOwner) {
+        root.refresh()
+        root.refreshHistory()
+        if (root.activeTab === "gpus") root.refreshGpus()
+        root.readKeybind()
+        root.readSysPatches()
+      }
       root.selIdx = (root.apps.length + root.background.length) ? 0 : -1
       Qt.callLater(function() { if (root.popupOpen) card.forceActiveFocus() })
     } else {
@@ -2286,6 +2344,7 @@ BarWidget {
   readonly property string osSetupPath: root.binDir + "/task-manager-os-setup.sh"
   property string sysCpuState: ""
   property string sysIoState: ""
+  property string sysNiceState: ""
   property string sysZramState: ""
   property string sysThpState: ""
   property string sysMglruState: ""
@@ -2293,6 +2352,21 @@ BarWidget {
   property int sysInstalledCount: 0
   property bool sysNeedsReboot: false
   property bool sysPatchesLoaded: false
+  property bool labBannerDismissed: false
+  function sysMissingNames() {
+    var names = []
+    if (root.sysCpuState === "missing") names.push("+cpu")
+    if (root.sysIoState === "missing") names.push("+io")
+    if (root.sysNiceState === "missing") names.push("+nice")
+    if (root.sysZramState === "missing") names.push("zram")
+    if (root.sysThpState === "missing") names.push("mTHP")
+    if (root.sysMglruState === "missing") names.push("MGLRU")
+    return names.join(", ")
+  }
+  function openLabSettings() {
+    root.prefsTab = "lab"
+    root.prefsOpen = true
+  }
   function sysPatchPrefix(st) {
     return st === "active" ? "✓ " : (st === "installed" ? "↻ " : "○ ")
   }
@@ -2324,6 +2398,7 @@ BarWidget {
           var s = JSON.parse(root.clip(text, 4096) || "{}")
           root.sysCpuState = typeof s.cpu === "string" ? s.cpu : ""
           root.sysIoState = typeof s.io === "string" ? s.io : ""
+          root.sysNiceState = typeof s.nice === "string" ? s.nice : ""
           root.sysZramState = typeof s.zram === "string" ? s.zram : ""
           root.sysThpState = typeof s.thp === "string" ? s.thp : ""
           root.sysMglruState = typeof s.mglru === "string" ? s.mglru : ""
@@ -2419,51 +2494,66 @@ BarWidget {
   }
   Component.onDestruction: Shared.unregister(root)
 
-  // Watchdog + memory governor: a child of this shell, only in the owner.
-  // `--lifeline` makes the engine release every limit it set and resume
-  // everything it paused as soon as the shell (its stdin) goes away.
+  // Watchdog + memory governor + zero-fork NDJSON telemetry stream: a child of
+  // this shell, only in the owner. `--lifeline` releases every limit and resumes
+  // paused apps if the shell exits; `--stream` pushes state/history frames over
+  // stdout directly so QML performs 0 polling forks/min while Rust is active.
   property bool watchDead: false
+  function sendWatchHint(line) {
+    if (root.veilOwner && watchProc.running) {
+      try { watchProc.write(line + "\n") } catch (e) {}
+    }
+  }
   Process {
     id: watchProc
     running: root.veilOwner && root.engineSettled && !root.watchDead && root.pref("watchdog", true)
-    command: [root.binPath, "watch", "--lifeline"]
+    command: root.engineFull
+             ? [root.binPath, "watch", "--lifeline", "--stream"]
+             : [root.binPath, "watch", "--lifeline"]
     stdinEnabled: true
+    onRunningChanged: {
+      if (running) {
+        root.sendWatchHint(root.popupOpen ? "p1" : "p0")
+        root.sendWatchHint(root.monitorsOpen ? "m1" : "m0")
+      }
+    }
+    stdout: SplitParser {
+      onRead: data => {
+        if (!data || data.length > root.capJson) return
+        var t = data.trim()
+        if (t.length < 2 || t.charAt(0) !== "{") return
+        try {
+          var env = JSON.parse(t)
+          if (env.type === "state" && env.data) {
+            root.streamAlive = true
+            streamWatchdog.restart()
+            Shared.publishState(env.data, env.data.brief === true)
+            root.settleEngine()
+          } else if (env.type === "history" && env.data) {
+            root.streamAlive = true
+            streamWatchdog.restart()
+            Shared.publishHistory(env.data)
+          }
+        } catch (e) {}
+      }
+    }
     onExited: {
+      root.streamAlive = false
+      streamWatchdog.stop()
       root.watchDead = true
       watchRestart.restart()
     }
   }
   Timer {
+    id: streamWatchdog
+    interval: 10000
+    repeat: false
+    onTriggered: root.streamAlive = false
+  }
+  Timer {
     id: watchRestart
     interval: 10000
     onTriggered: root.watchDead = false
-  }
-
-  // Cursor position for the veil mascots while the popup is closed (veils
-  // are click-through, so no hover reaches them): poll hyprctl cursorpos.
-  // Cheap (120ms) and only while something is actually frozen.
-  Timer {
-    id: cursorPoll
-    interval: 120
-    repeat: true
-    running: root.frozenCount > 0 && !root.popupOpen && root.veilOwner && root.veilsOn
-             && !root.pressureCritical
-    onTriggered: if (!cursorPosProc.running) cursorPosProc.running = true
-  }
-  Process {
-    id: cursorPosProc
-    command: root.capped(256, 2, ["hyprctl", "cursorpos"])
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var m = /^(-?\d{1,6})[, ]+\s*(-?\d{1,6})\s*$/.exec(root.clip(text, 256))
-        if (m) {
-          root.cursorX = parseInt(m[1])
-          root.cursorY = parseInt(m[2])
-          root.cursorValid = true
-        }
-      }
-    }
   }
 
   // --- Veils as REAL floating windows (compositor z-order, not a layer) ---
@@ -2778,15 +2868,16 @@ BarWidget {
     }
   }
 
-  // 5 independent 100% visual system monitor windows (real Wayland toplevels,
-  // Vitro-ready). Static 5-slot model keeps every window's identity stable.
+  // Visual system monitor windows (real Wayland toplevels, Vitro-ready).
+  // Model ONLY open monitors on the single owner instance so 0 windows /
+  // 0 Canvas trees are instantiated at shell startup while none are open.
   Variants {
-    model: root.monitorModes
+    model: root.veilOwner ? root.openMonitors : []
     delegate: SystemMonitorWindow {
       required property string modelData
       slotMode: modelData
       viewMode: modelData
-      visible: root.veilOwner && root.openMonitors.indexOf(modelData) >= 0
+      visible: true
       surfaceMode: root.monitorSurface
       showLabels: root.monitorLabels
       cpuPct: root.cpuNow
@@ -3355,6 +3446,78 @@ BarWidget {
                 hoverEnabled: true
                 cursorShape: root.updateRunning ? Qt.BusyCursor : Qt.PointingHandCursor
                 onClicked: root.runPluginUpdate()
+              }
+            }
+          }
+        }
+
+        // Home-screen Lab badge/banner: surfaces missing optional Lab / OS
+        // patches (+cpu, +io, +nice, zram, mTHP, MGLRU) and jumps straight to
+        // Settings -> Lab in one click. Vanishes automatically once active.
+        Rectangle {
+          id: labBanner
+          visible: !root.prefsOpen
+                   && !root.labBannerDismissed
+                   && root.launcherPathSafe
+                   && root.sysPatchesLoaded
+                   && (root.sysMissingCount > 0 || root.sysNeedsReboot)
+          Layout.fillWidth: true
+          implicitHeight: labBannerRow.implicitHeight + Style.space(12)
+          readonly property color tint: root.sysMissingCount > 0 ? Color.accent : Color.warning
+          color: Qt.rgba(tint.r, tint.g, tint.b, 0.12)
+          border.color: Qt.rgba(tint.r, tint.g, tint.b, 0.45)
+          border.width: 1
+          radius: Style.cornerRadius - 2
+
+          RowLayout {
+            id: labBannerRow
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(8)
+            spacing: Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              text: "\uF0C3"
+              color: labBanner.tint
+              font.family: root.iconFont
+              font.pixelSize: Style.font.body
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.sysMissingCount > 0
+                    ? root.trFmt("labBannerMissing", root.sysMissingNames())
+                    : root.tr("labBannerReboot")
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              elide: Text.ElideRight
+            }
+
+            Chip {
+              label: root.sysMissingCount > 0 ? root.tr("labBannerBtn") : root.tr("prefsTabLab")
+              active: root.sysMissingCount > 0
+              onClicked: root.openLabSettings()
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: "×"
+              color: root.dimText(labDismissMa.containsMouse ? 0.95 : 0.5)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              MouseArea {
+                id: labDismissMa
+                anchors.fill: parent
+                anchors.margins: -4
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.labBannerDismissed = true
               }
             }
           }
@@ -4147,7 +4310,7 @@ BarWidget {
                 title: root.tr("sysPatchesTitle")
                 hint: root.tr("sysPatchesHint")
 
-                RowLayout {
+                Flow {
                   width: parent.width
                   spacing: Style.space(4)
                   Pill {
@@ -4159,6 +4322,11 @@ BarWidget {
                     visible: root.sysIoState !== "" && root.sysIoState !== "na"
                     label: root.sysPatchPrefix(root.sysIoState) + "+io"
                     tint: root.sysPatchTint(root.sysIoState)
+                  }
+                  Pill {
+                    visible: root.sysNiceState !== "" && root.sysNiceState !== "na"
+                    label: root.sysPatchPrefix(root.sysNiceState) + "+nice"
+                    tint: root.sysPatchTint(root.sysNiceState)
                   }
                   Pill {
                     visible: root.sysZramState !== "" && root.sysZramState !== "na"
@@ -4175,7 +4343,6 @@ BarWidget {
                     label: root.sysPatchPrefix(root.sysMglruState) + "MGLRU"
                     tint: root.sysPatchTint(root.sysMglruState)
                   }
-                  Item { Layout.fillWidth: true; height: 1 }
                 }
 
                 PrefRow {
@@ -5355,7 +5522,9 @@ BarWidget {
 
   Component.onCompleted: {
     root.veilOwner = Shared.register(root)
-    Quickshell.execDetached([root.lightPath, "popup", "0"])
-    root.refresh()
+    if (root.veilOwner) {
+      Quickshell.execDetached([root.lightPath, "popup", Shared.popupOpen ? "1" : "0"])
+      root.refresh()
+    }
   }
 }

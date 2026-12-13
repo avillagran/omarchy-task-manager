@@ -137,7 +137,7 @@ class Classification(unittest.TestCase):
         C = tm.gov_classify
         ses = "/user.slice/user-1001.slice/user@1001.service/session.slice/wayland-wm@hyprland.desktop.service"
         self.assertEqual(C(ses, [], True, True, True), "protected")
-        self.assertEqual(C("/u/app.slice/hermes-gateway.service", ["hermes"], False, False, False), "protected")
+        self.assertEqual(C("/u/app.slice/hermes-gateway.service", ["hermes"], False, False, False), "service")
         self.assertEqual(C("/u/app.slice/app-hyprland-dialog-1.scope", ["hyprland-dialog"], False, True, False),
                          "protected")
         chrome = "/u/app.slice/app-com.google.Chrome-1.scope"
@@ -292,15 +292,22 @@ class Reclaim(unittest.TestCase):
         cur = [4096 * M]
 
         def reclaim(cg, n, swp):
-            self.assertEqual(swp, 200)
+            self.assertEqual(swp, tm.SWAPPINESS_ANON_ONLY)
             self.assertLessEqual(n, tm.FREEZE_DRAIN_CHUNK)
             cur[0] -= n
             return n
-        with patch.object(tm, "mem_current", side_effect=lambda cg: cur[0]), \
+        with patch.object(tm, "scope_frozen", return_value=True), \
+                patch.object(tm, "mem_current", side_effect=lambda cg: cur[0]), \
                 patch.object(tm, "cg_reclaim", side_effect=reclaim):
             freed = tm.drain_frozen("/x", 48 * M, tm.time.monotonic() + 10)
         self.assertEqual(freed, tm.FREEZE_DRAIN_CHUNKS * tm.FREEZE_DRAIN_CHUNK)
-        with patch.object(tm, "mem_current", return_value=40 * M), patch.object(tm, "cg_reclaim") as r:
+        with patch.object(tm, "scope_frozen", return_value=False), \
+                patch.object(tm, "mem_current", return_value=4096 * M), \
+                patch.object(tm, "cg_reclaim") as r:
+            self.assertEqual(tm.drain_frozen("/x", 48 * M, tm.time.monotonic() + 10), 0)
+            r.assert_not_called()
+        with patch.object(tm, "scope_frozen", return_value=True), \
+                patch.object(tm, "mem_current", return_value=40 * M), patch.object(tm, "cg_reclaim") as r:
             self.assertEqual(tm.drain_frozen("/x", 48 * M, tm.time.monotonic() + 10), 0)
             r.assert_not_called()
 

@@ -238,10 +238,13 @@
     "sysPatchesTitle": "System patches",
     "sysPatchesHint": "Optional · Reversible",
     "sysPatchesAllActive": "All applicable system patches are active",
-    "sysPatchesReboot": "Installed — reboot once to finish activating +io / zram",
-    "sysPatchesMissing": "%1 optional patch(es) available (+cpu / OS drop-ins)",
+    "sysPatchesReboot": "Installed — reboot or re-login once to activate",
+    "sysPatchesMissing": "%1 optional patch(es) available (+cpu / +nice / OS)",
     "sysPatchesApply": "Install missing",
-    "sysPatchesRevert": "Revert"
+    "sysPatchesRevert": "Revert",
+    "labBannerMissing": "Enable Lab options: %1",
+    "labBannerReboot": "Lab patches installed — reboot or re-login to activate",
+    "labBannerBtn": "Enable Lab"
   },
   "es": {
     "title": "Administrador de tareas",
@@ -482,10 +485,13 @@
     "sysPatchesTitle": "Parches del sistema",
     "sysPatchesHint": "Opcional · Reversible",
     "sysPatchesAllActive": "Todos los parches aplicables están activos",
-    "sysPatchesReboot": "Instalado — reinicia una vez para activar +io / zram",
-    "sysPatchesMissing": "%1 parche(s) opcional(es) disponible(s) (+cpu / OS)",
+    "sysPatchesReboot": "Instalado — reinicia o vuelve a iniciar sesión para activar",
+    "sysPatchesMissing": "%1 parche(s) opcional(es) disponible(s) (+cpu / +nice / OS)",
     "sysPatchesApply": "Instalar faltantes",
-    "sysPatchesRevert": "Revertir"
+    "sysPatchesRevert": "Revertir",
+    "labBannerMissing": "Habilita las opciones de Lab: %1",
+    "labBannerReboot": "Parches de Lab instalados — reinicia o vuelve a iniciar sesión",
+    "labBannerBtn": "Habilitar Lab"
   },
   "pt": {
     "title": "Gerenciador de tarefas",
@@ -726,10 +732,13 @@
     "sysPatchesTitle": "Patches do sistema",
     "sysPatchesHint": "Opcional · Reversível",
     "sysPatchesAllActive": "Todos os patches aplicáveis estão ativos",
-    "sysPatchesReboot": "Instalado — reinicie uma vez para ativar +io / zram",
-    "sysPatchesMissing": "%1 patch(es) opcional(is) disponível(is) (+cpu / OS)",
+    "sysPatchesReboot": "Instalado — reinicie ou entre novamente para ativar",
+    "sysPatchesMissing": "%1 patch(es) opcional(is) disponível(is) (+cpu / +nice / OS)",
     "sysPatchesApply": "Instalar faltantes",
-    "sysPatchesRevert": "Reverter"
+    "sysPatchesRevert": "Reverter",
+    "labBannerMissing": "Ative as opções do Lab: %1",
+    "labBannerReboot": "Patches do Lab instalados — reinicie ou entre novamente",
+    "labBannerBtn": "Ativar Lab"
   },
   "fr": {
     "title": "Gestionnaire des tâches",
@@ -970,10 +979,13 @@
     "sysPatchesTitle": "Correctifs système",
     "sysPatchesHint": "Optionnel · Réversible",
     "sysPatchesAllActive": "Tous les correctifs applicables sont actifs",
-    "sysPatchesReboot": "Installé — redémarrez une fois pour activer +io / zram",
-    "sysPatchesMissing": "%1 correctif(s) optionnel(s) disponible(s) (+cpu / OS)",
+    "sysPatchesReboot": "Installé — redémarrez ou reconnectez-vous pour activer",
+    "sysPatchesMissing": "%1 correctif(s) optionnel(s) disponible(s) (+cpu / +nice / OS)",
     "sysPatchesApply": "Installer",
-    "sysPatchesRevert": "Annuler"
+    "sysPatchesRevert": "Annuler",
+    "labBannerMissing": "Activer les options Lab : %1",
+    "labBannerReboot": "Correctifs Lab installés — redémarrez ou reconnectez-vous",
+    "labBannerBtn": "Activer Lab"
   },
   "de": {
     "title": "Task-Manager",
@@ -1214,9 +1226,12 @@
     "sysPatchesTitle": "System-Patches",
     "sysPatchesHint": "Optional · Reversibel",
     "sysPatchesAllActive": "Alle zutreffenden System-Patches sind aktiv",
-    "sysPatchesReboot": "Installiert — einmal neu starten für +io / zram",
-    "sysPatchesMissing": "%1 optionale(r) Patch(es) verfügbar (+cpu / OS)",
+    "sysPatchesReboot": "Installiert — neu starten oder neu anmelden zum Aktivieren",
+    "sysPatchesMissing": "%1 optionale(r) Patch(es) verfügbar (+cpu / +nice / OS)",
     "sysPatchesApply": "Fehlende installieren",
-    "sysPatchesRevert": "Rückgängig"
+    "sysPatchesRevert": "Rückgängig",
+    "labBannerMissing": "Labor-Optionen aktivieren: %1",
+    "labBannerReboot": "Labor-Patches installiert — neu starten oder neu anmelden",
+    "labBannerBtn": "Labor öffnen"
   }
 }

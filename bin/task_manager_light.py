@@ -62,7 +62,7 @@ SELF = os.getpid()
 # Never touch the compositor, shell, audio stack, or terminals.
 EXCLUDE_COMMS = {
     "Hyprland", "quickshell", "qs", "pipewire", "wireplumber", "waybar", "hyprpaper",
-    "hypridle", "hyprlock", "uwsm", "dbus-broker", "hermes", "systemd", "foot",
+    "hypridle", "hyprlock", "uwsm", "dbus-broker", "systemd", "foot",
     "alacritty", "kitty", "ghostty", "wezterm", "bash", "zsh", "fish",
     "task-manager",
     # Hyprland's own dialogs (ANR, permissions): freezing one leaks its EGL
@@ -810,7 +810,37 @@ def family_scopes(family):
         cg = proc_cgroup(p)
         if cg and all(u != cg[1] for _, u in seen) and scope_safe_to_freeze(*cg):
             seen.append(cg)
+    if any(u.endswith(".scope") for _, u in seen):
+        seen = [(cg, u) for cg, u in seen if u.endswith(".scope")]
     return seen
+
+
+def filter_family_for_scopes(family, scopes):
+    if not any(u.endswith(".scope") for _, u in scopes):
+        return family
+    out = []
+    for p in family:
+        cg = proc_cgroup(p)
+        if cg and cg[1].endswith(".service"):
+            continue
+        out.append(p)
+    return out
+
+
+def scope_has_fuse(pids):
+    for p in list(pids)[:64]:
+        fd_dir = "/proc/%d/fd" % p
+        try:
+            names = os.listdir(fd_dir)[:128]
+        except OSError:
+            continue
+        for name in names:
+            try:
+                if os.readlink(os.path.join(fd_dir, name)) == "/dev/fuse":
+                    return True
+            except OSError:
+                continue
+    return False
 
 
 def scope_frozen(cgpath):
@@ -2764,14 +2794,13 @@ def _mark_pid(pid, st_):
 
 
 def _drain_and_squeeze(cg, deadline):
-    # Drain: the frozen app's pages go to zram/swap NOW (swappiness=200
-    # ignores vm.swappiness=1), then memory.high holds it near the floor.
+    # Drain ONLY anonymous pages (swappiness=max), and NEVER write a
+    # synchronous memory.high=48M squeeze (at swappiness=1 that strips
+    # .text/.pak/FUSE file pages and risks AppImage SIGBUS).
     floor = MemProfile.current().freeze_floor_bytes()
     freed = drain_frozen(cg, floor, deadline)
     if freed:
-        sys.stderr.write("freeze: drained %d MB from %s\n" % (freed >> 20, unit_of(cg)))
-    if mem_current(cg) > 0:
-        squeeze_high(cg, floor)
+        sys.stderr.write("freeze: drained %d MB anon from %s\n" % (freed >> 20, unit_of(cg)))
 
 
 def freeze_members(c, prepare, gens_out=None):
@@ -2832,13 +2861,15 @@ def freeze_family(pid):
 
 
 def drain_frozen(cgpath, floor, deadline):
-    """Bounded drain loop for a frozen leaf (see the Rust engine)."""
+    """Bounded anon-only drain loop for a frozen leaf (see the Rust engine)."""
     total = 0
     for _ in range(FREEZE_DRAIN_CHUNKS):
+        if not scope_frozen(cgpath):
+            break
         cur = mem_current(cgpath)
         if cur <= floor or time.monotonic() >= deadline:
             break
-        freed = cg_reclaim(cgpath, min(cur - floor, FREEZE_DRAIN_CHUNK), SWAPPINESS_CRITICAL)
+        freed = cg_reclaim(cgpath, min(cur - floor, FREEZE_DRAIN_CHUNK), SWAPPINESS_ANON_ONLY)
         total += freed
         if not freed:
             break
@@ -4096,7 +4127,7 @@ SWAPPINESS_CRITICAL = 200
 GENERIC_COMMS = {"bash", "sh", "dash", "zsh", "fish", "env", "nice", "timeout", "make",
                  "python", "python3", "node", "bun", "deno", "perl", "ruby", "java", "uwsm"}
 PROTECT_COMMS = {"Hyprland", "quickshell", "qs", "pipewire", "pipewire-pulse", "wireplumber",
-                 "hyprlock", "hypridle", "uwsm", "dbus-broker", "dbus-daemon", "hermes",
+                 "hyprlock", "hypridle", "uwsm", "dbus-broker", "dbus-daemon",
                  "task-manager", "hyprland-dialog"}
 # Compilers, linkers, bundlers and coding agents: a windowless leaf running
 # one is batch work even when it shares a name with some window.
@@ -7937,7 +7968,7 @@ def notify_text(name, mb):
 
 
 class Recovery:
-    """One app per ten continuously healthy seconds, using monotonic time."""
+    """One app per 30 continuously healthy seconds, using monotonic time."""
     def __init__(self):
         self.since = None
 
@@ -7947,10 +7978,23 @@ class Recovery:
             return False
         if self.since is None:
             self.since = now
-        if now - self.since < 10.0:
+        if now - self.since < 30.0:
             return False
         self.since = now
         return True
+
+
+def pick_resume_index(sizes_mb, avail_mb, crit_mb, total_mb):
+    headroom = max(0, avail_mb - crit_mb)
+    max_need = max(total_mb // 4, 256)
+    best_i = None
+    best_mb = None
+    for i, mb in enumerate(sizes_mb):
+        need = max(min((mb * 5) // 4, max_need), 256)
+        if headroom >= need and (best_mb is None or mb < best_mb):
+            best_i = i
+            best_mb = mb
+    return best_i
 
 
 def recovery_healthy(total, pct, some, full, cpu, cpu_max, crit_avail, recover):
@@ -8183,17 +8227,21 @@ def freeze_biggest(skip):
             return
         seen.add(name)
         drm_kb = drm_family_kb(family)
-        # Emergency OOM freeze path: fast status VmRSS (avoid ~350ms smaps_rollup)
-        # with RssShmem overlap capped at drm_kb stripped so UMA isn't doubled.
+        # Emergency OOM freeze path: rank by reclaimable memory (excluding
+        # pinned UMA GPU allocations that freezing cannot free).
         rss_sum = sum(rss_kb(p) for p in family)
         shmem_sum = sum(shmem_kb(p) for p in family)
-        kb = max(0, rss_sum - min(shmem_sum, drm_kb)) + drm_kb
+        kb = max(0, rss_sum - min(shmem_sum, drm_kb))
         if kb < MIN_FREEZE_MB * 1024 or any(pid_stopped(p) for p in family):
             return
         scopes = family_scopes(family)
         if need_scope and not scopes:
             return
+        family = filter_family_for_scopes(family, scopes)
         aff = affected_set(family, [(cg, scope_all_procs(cg)) for cg, _ in scopes])
+        if scope_has_fuse(aff["pids"]):
+            sys.stderr.write("watch: not auto-freezing %s: holds /dev/fuse mount\n" % name)
+            return
         why = candidate_veto(name, aff, comm, is_shell_process, facts, scope_frozen,
                              cg_of=lambda p: (proc_cgroup(p) or (None,))[0])
         if why:
@@ -8503,7 +8551,8 @@ def cmd_watch(lifeline):
             for idx, ap in enumerate(auto_paused):
                 if (ap.name == cname or any(p == fstate for p, _ in ap.pids)
                         or (cg_p and cg_p in ap.scopes)):
-                    last_frozen.pop(ap.name, None)
+                    # 120 s grace window after user focus-resume.
+                    last_frozen[ap.name] = time.monotonic() - 480.0
                     if ap.resume():
                         auto_paused.pop(idx)
                         sys.stderr.write("watch: user focused %s — resumed immediately\n" % ap.name)
@@ -8639,16 +8688,20 @@ def cmd_watch(lifeline):
             reaper.sweep()
         healthy = recovery_healthy(total, pct, some, full, cpu_now, cpu_max,
                                    crit_avail, _env_num("TM_RECOVER_AVAIL_PCT", 12.0))
-        if recovery.ready(time.monotonic(), healthy and bool(auto_paused)):
-            paused = auto_paused[0]
-            # Even a partial resume must remain freezable in an emergency.
-            last_frozen.pop(paused.name, None)
+        crit_mb = int(round(total * (crit_avail / 100.0)))
+        r_idx = pick_resume_index([a.mb for a in auto_paused], avail, crit_mb, total) if healthy else None
+        if recovery.ready(time.monotonic(), r_idx is not None) and r_idx is not None:
+            paused = auto_paused[r_idx]
+            # 120 s cooldown after auto-resume (prevents 45 s yo-yo spirals while
+            # still letting a re-leaking hog be caught before freezing bystanders).
             if paused.resume():
-                auto_paused.pop(0)
+                last_frozen[paused.name] = time.monotonic() - 480.0
+                auto_paused.pop(r_idx)
                 sys.stderr.write("watch: resources stable — resumed %s\n" % paused.name)
         if hits >= 10 and frozen_episode < _env_num("TM_MAX_FREEZE", 3) and not no_candidates:
             now = time.monotonic()
-            skip = {n for n, t in last_frozen.items() if now - t < 600}
+            raw_floor = min(max(crit_avail * 0.5, 4.0), 6.0, crit_avail)
+            skip = set() if pct < raw_floor else {n for n, t in last_frozen.items() if now - t < 600}
             got = freeze_biggest(skip)
             hits = 0
             if got is FREEZE_DEFERRED:
