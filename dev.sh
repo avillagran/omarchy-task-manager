@@ -1,11 +1,12 @@
 #!/bin/sh
-# Omarchy Task Manager v0.8 (dev) + OS memory patches preview one-liner.
+# Omarchy Task Manager v0.9 (dev) + OS performance patches preview one-liner.
 #
-# Installs/updates Task Manager from the `dev` branch, builds the Rust v0.8
+# Installs/updates Task Manager from the `dev` branch, builds the Rust v0.9
 # engine (if cargo is present), places it on the Omarchy bar, and installs
-# reversible preview drop-ins for the upstream memory PRs:
+# reversible preview drop-ins for the upstream Omarchy PRs:
 #   - omacom/omarchy#22607 : +cpu controller on desktop app scopes (CPUWeight=100)
 #   - omacom/omarchy#22833 : cgroup v2 io delegation (Delegate=io + IOAccounting=yes)
+#   - omacom/omarchy#23096 : user session LimitNICE=20 (unblocks Chromium/Electron bg tab nice)
 #   - omacom/omarchy#22832 : two-tier zram recompression (lzo-rle + zstd, 15m timer)
 #   - omacom/omarchy#22929 : RAM + PMD-size-aware THP/mTHP boot policy
 #   - MGLRU runtime guard  : ensures /sys/kernel/mm/lru_gen/enabled=y when supported
@@ -29,6 +30,7 @@ USER_CPU_CONF="${USER_SCOPE_DIR}/10-omarchy-cpu.conf"
 USER_IO_CONF="${USER_SCOPE_DIR}/20-omarchy-io.conf"
 
 SYS_IO_CONF="/etc/systemd/system/user@.service.d/26-omarchy-tm-io.conf"
+SYS_NICE_CONF="/etc/systemd/system/user@.service.d/28-omarchy-tm-nice.conf"
 SYS_ZRAM_CONF="/etc/systemd/zram-generator.conf.d/92-omarchy-tm-recomp.conf"
 SYS_ZRAM_BIN="/usr/local/bin/omarchy-tm-zram-recompress"
 SYS_ZRAM_SVC="/etc/systemd/system/omarchy-tm-zram-recompress.service"
@@ -90,7 +92,7 @@ acquire_sudo() {
     if [ "$MODE" = "revert" ]; then
       printf '\nRemoving OS preview patches requires sudo.\n'
     else
-      printf '\nApplying OS preview patches (Delegate=io, zram lzo-rle+zstd, THP/mTHP policy, MGLRU) requires sudo.\n'
+      printf '\nApplying OS preview patches (Delegate=io, LimitNICE=20, zram lzo-rle+zstd, THP/mTHP policy, MGLRU) requires sudo.\n'
     fi
     sudo -v </dev/tty && return 0
   fi
@@ -98,13 +100,14 @@ acquire_sudo() {
 }
 
 if [ "$MODE" = "revert" ]; then
-  printf 'Reverting Task Manager v0.8 OS preview patches...\n'
+  printf 'Reverting Task Manager v0.9 OS preview patches...\n'
   rm -f "${USER_IO_CONF}"
   if acquire_sudo; then
     sudo systemctl disable --now omarchy-tm-zram-recompress.timer 2>/dev/null || true
     sudo systemctl disable omarchy-tm-thp.service 2>/dev/null || true
     sudo rm -f \
       "${SYS_IO_CONF}" \
+      "${SYS_NICE_CONF}" \
       "${SYS_ZRAM_CONF}" \
       "${SYS_ZRAM_BIN}" \
       "${SYS_ZRAM_SVC}" \
@@ -138,7 +141,7 @@ if ! command -v omarchy >/dev/null 2>&1; then
   exit 1
 fi
 
-printf '==> 1/4 Installing / updating Task Manager v0.8 (dev branch)...\n'
+printf '==> 1/4 Installing / updating Task Manager v0.9 (dev branch)...\n'
 if [ -L "${PLUGIN_PATH}" ]; then
   if [ -d "${PLUGIN_PATH}/.git" ]; then
     if git -C "${PLUGIN_PATH}" diff --quiet && git -C "${PLUGIN_PATH}" diff --cached --quiet; then
@@ -167,14 +170,14 @@ omarchy bar put "${ID}" --section right
 
 ENGINE="python-light"
 if command -v cargo >/dev/null 2>&1 && [ -x "${PLUGIN_PATH}/bin/task-manager-build.sh" ]; then
-  printf '==> 2/4 Building Rust v0.8 engine (release)...\n'
+  printf '==> 2/4 Building Rust v0.9 engine (release)...\n'
   if "${PLUGIN_PATH}/bin/task-manager-build.sh"; then
     ENGINE="rust"
   else
     printf 'Warning: Rust build failed; falling back to Python light engine.\n' >&2
   fi
 else
-  printf '==> 2/4 cargo not found — using built-in Python v0.8 engine (100%% parity).\n'
+  printf '==> 2/4 cargo not found — using built-in Python v0.9 engine (100%% parity).\n'
 fi
 
 printf '==> 3/4 Installing user cgroup drop-ins (+cpu, +io)...\n'
@@ -193,6 +196,7 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 IO_STATUS="skipped (--rootless)"
+NICE_STATUS="skipped (--rootless)"
 ZRAM_STATUS="skipped (--rootless)"
 THP_STATUS="skipped (--rootless)"
 MGLRU_STATUS="skipped (--rootless)"
@@ -212,6 +216,19 @@ if [ "$ROOTLESS" -eq 0 ]; then
 Delegate=io
 EOF
       IO_STATUS="installed (takes full effect on next login/reboot)"
+      REBOOT_NOTE=1
+    fi
+
+    # Patch A2: LimitNICE=20 on user@.service (omacom/omarchy#23096)
+    if [ -f /etc/systemd/system/user@.service.d/28-omarchy-nice.conf ]; then
+      NICE_STATUS="upstream installed"
+    else
+      write_root_file "${SYS_NICE_CONF}" 0644 <<'EOF'
+# Preview drop-in for omacom/omarchy#23096 (reversible via dev.sh --revert).
+[Service]
+LimitNICE=20
+EOF
+      NICE_STATUS="installed (takes full effect on next login/reboot)"
       REBOOT_NOTE=1
     fi
 
@@ -402,31 +419,33 @@ EOF
 
     sudo systemctl daemon-reload 2>/dev/null || true
   else
-    printf 'Note: sudo skipped/unavailable — installed rootless Task Manager v0.8 + user drop-ins only.\n' >&2
+    printf 'Note: sudo skipped/unavailable — installed rootless Task Manager v0.9 + user drop-ins only.\n' >&2
     IO_STATUS="skipped (no sudo)"
+    NICE_STATUS="skipped (no sudo)"
     ZRAM_STATUS="skipped (no sudo)"
     THP_STATUS="skipped (no sudo)"
     MGLRU_STATUS="skipped (no sudo)"
   fi
 fi
 
-# Restart or reload Omarchy shell so the v0.8 plugin + governor start live.
+# Restart or reload Omarchy shell so the v0.9 plugin + governor start live.
 if command -v omarchy-restart-shell >/dev/null 2>&1; then
   omarchy-restart-shell >/dev/null 2>&1 || true
 elif command -v omarchy-shell >/dev/null 2>&1; then
   omarchy-shell shell reloadPlugins >/dev/null 2>&1 || true
 fi
 
-printf '\n=== Omarchy Task Manager v0.8 (dev) ready ===\n'
+printf '\n=== Omarchy Task Manager v0.9 (dev) ready ===\n'
 printf '  Plugin : %s (dev @ %s)\n' "${ID}" "${DEV_SHA}"
 printf '  Engine : %s\n' "${ENGINE}"
 printf '  +cpu   : active (%s)\n' "${USER_CPU_CONF}"
 printf '  +io    : %s\n' "${IO_STATUS}"
+printf '  +nice  : %s\n' "${NICE_STATUS}"
 printf '  zram   : %s\n' "${ZRAM_STATUS}"
 printf '  THP    : %s\n' "${THP_STATUS}"
 printf '  MGLRU  : %s\n' "${MGLRU_STATUS}"
 if [ "$REBOOT_NOTE" -eq 1 ]; then
-  printf '\nTip: reboot once so zram0 picks up lzo-rle+zstd and user@.service activates Delegate=io.\n'
+  printf '\nTip: reboot once so zram0 picks up lzo-rle+zstd and user@.service activates Delegate=io + LimitNICE=20.\n'
 fi
 printf 'Revert OS patches anytime:\n'
 printf '  curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh -s -- --revert\n'

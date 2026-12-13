@@ -1,5 +1,5 @@
 #!/bin/sh
-# Omarchy Task Manager v0.8 — direct rootless one-liner installer/updater.
+# Omarchy Task Manager v0.9 — direct rootless one-liner installer/updater.
 # Installs (or updates) Task Manager from main, compiles the Rust engine when
 # cargo is available, places it on the Omarchy bar, adds the user-space +cpu
 # App Nap drop-in, and reloads the Omarchy shell.
@@ -42,7 +42,7 @@ if ! command -v omarchy >/dev/null 2>&1; then
   exit 1
 fi
 
-printf '==> 1/3 Installing / updating Task Manager v0.8 (main)...\n'
+printf '==> 1/3 Installing / updating Task Manager v0.9 (main)...\n'
 if [ -L "${PLUGIN_PATH}" ]; then
   # Developer symlink checkout: fast-forward if clean without breaking the link.
   if [ -d "${PLUGIN_PATH}/.git" ]; then
@@ -68,14 +68,14 @@ omarchy bar put "${ID}" --section right
 
 ENGINE="python-light"
 if command -v cargo >/dev/null 2>&1 && [ -x "${PLUGIN_PATH}/bin/task-manager-build.sh" ]; then
-  printf '==> 2/3 Building Rust v0.8 engine (release)...\n'
+  printf '==> 2/3 Building Rust v0.9 engine (release)...\n'
   if "${PLUGIN_PATH}/bin/task-manager-build.sh"; then
     ENGINE="rust"
   else
     printf 'Warning: Rust build failed; falling back to Python light engine.\n' >&2
   fi
 else
-  printf '==> 2/3 cargo not found — using built-in Python v0.8 engine (100%% parity).\n'
+  printf '==> 2/3 cargo not found — using built-in Python v0.9 engine (100%% parity).\n'
 fi
 
 printf '==> 3/3 Enabling persistent +cpu App Nap drop-in and reloading shell...\n'
@@ -96,9 +96,9 @@ elif command -v omarchy-shell >/dev/null 2>&1; then
   omarchy-shell shell reloadPlugins >/dev/null 2>&1 || true
 fi
 
-printf '\n=== Omarchy Task Manager v0.8 ready (rootless) ===\n'
+printf '\n=== Omarchy Task Manager v0.9 ready (rootless) ===\n'
 printf '  Plugin : %s (main @ %s)\n' "${ID}" "${SHA}"
 printf '  Engine : %s\n' "${ENGINE}"
 printf '  +cpu   : active (%s)\n' "${DROPIN_FILE}"
-printf '\nWant the reversible OS preview patches too (Delegate=io, two-tier zram, RAM-gated THP/mTHP)?\n'
+printf '\nWant the reversible OS preview patches too (Delegate=io, LimitNICE=20, two-tier zram, RAM-gated THP/mTHP)?\n'
 printf '  curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh\n'
