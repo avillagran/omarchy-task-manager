@@ -68,6 +68,12 @@ Item {
   property int captionSize: 11
   property int titleSize: 15
 
+  Typo {
+    id: typo
+    family: gv.monoFamily
+    dpr: Screen.devicePixelRatio || 1
+  }
+
   // Callbacks & translations supplied by BarWidget.
   property var trFn: function(k) { return k }
   property var fmtMemFn: function(mb) { return mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : Math.round(mb) + " MB" }
@@ -457,8 +463,10 @@ Item {
           radius: 4
           color: gv.tint(kc.tintColor, 0.15)
           Text {
+            id: kcIcon
             textFormat: Text.PlainText
-            anchors.centerIn: parent
+            x: typo.glyphX(parent.width, kcIcon)
+            y: typo.glyphY(parent.height, kcIcon)
             text: kc.glyph
             color: kc.tintColor
             font.family: gv.iconFamily
@@ -544,16 +552,22 @@ Item {
     property string label: ""
     property color tintColor: gv.accentColor
     property bool outlined: true
-    implicitWidth: tgTxt.implicitWidth + 12
-    implicitHeight: 18
-    radius: 9
+    property int padX: Math.max(6, Math.round(height * 0.40))
+    implicitHeight: Math.max(18, Math.round(gv.cap2 * 1.9))
+    implicitWidth: Math.ceil(tgTxt.implicitWidth) + 2 * padX
+    baselineOffset: tgTxt.y + tgTxt.baselineOffset
+    radius: height / 2
     color: gv.tint(tg.tintColor, 0.13)
     border.width: tg.outlined ? 1 : 0
     border.color: gv.tint(tg.tintColor, 0.42)
     Text {
       id: tgTxt
       textFormat: Text.PlainText
-      anchors.centerIn: parent
+      x: tg.padX
+      width: Math.max(0, tg.width - 2 * tg.padX)
+      y: typo.capY(tg.height, tgTxt)
+      horizontalAlignment: Text.AlignHCenter
+      elide: Text.ElideRight
       text: tg.label
       color: tg.tintColor
       font.family: gv.monoFamily
@@ -571,19 +585,26 @@ Item {
     property bool on: true
     property bool dashed: false
     signal toggled()
-    implicitWidth: lpRow.implicitWidth + 14
-    implicitHeight: 20
-    radius: 10
+    readonly property int padX: 7
+    implicitHeight: Math.max(20, Math.round(gv.cap1 * 2.0))
+    implicitWidth: Math.ceil(lpRow.implicitWidth) + 2 * padX
+    baselineOffset: lpLbl.y + lpLbl.baselineOffset
+    radius: height / 2
     color: lp.on ? gv.tint(lp.tintColor, lpMa.containsMouse ? 0.20 : 0.12)
                  : (lpMa.containsMouse ? gv.dim(0.07) : "transparent")
     border.width: 1
     border.color: lp.on ? gv.tint(lp.tintColor, 0.38) : gv.dim(0.14)
-    Row {
+    Item {
       id: lpRow
-      anchors.centerIn: parent
-      spacing: 5
+      x: lp.padX
+      y: 0
+      width: Math.max(0, lp.width - 2 * lp.padX)
+      height: lp.height
+      implicitWidth: lpDot.width + 5 + Math.ceil(lpLbl.implicitWidth) + (lp.value !== "" ? 5 + Math.ceil(lpVal.implicitWidth) : 0)
       Rectangle {
-        anchors.verticalCenter: parent.verticalCenter
+        id: lpDot
+        x: 0
+        y: typo.snap(typo.capMidY(lpLbl) - height / 2)
         width: lp.dashed ? 9 : 7
         height: lp.dashed ? 2 : 7
         radius: lp.dashed ? 1 : 3.5
@@ -592,15 +613,21 @@ Item {
         border.color: gv.dim(0.40)
       }
       Text {
+        id: lpLbl
         textFormat: Text.PlainText
+        x: lpDot.width + 5
+        y: typo.capY(lp.height, lpLbl)
         text: lp.label
         color: lp.on ? gv.dim(0.88) : gv.dim(0.50)
         font.family: gv.fontFamily
         font.pixelSize: gv.cap1
       }
       Text {
+        id: lpVal
         textFormat: Text.PlainText
         visible: lp.value !== ""
+        x: lpLbl.x + Math.ceil(lpLbl.implicitWidth) + 5
+        y: typo.capY(lp.height, lpVal)
         text: lp.value
         color: lp.on ? lp.tintColor : gv.dim(0.42)
         font.family: gv.monoFamily
@@ -617,7 +644,8 @@ Item {
     }
   }
 
-  // Process table column title; sortable ones light up in the accent.
+  // Process table column title; label stays pinned to the column's right edge
+  // (or centre) while the sort arrow hangs cleanly outside without shifting text.
   component HeadCell: Item {
     id: hc
     property string label: ""
@@ -633,8 +661,20 @@ Item {
       textFormat: Text.PlainText
       anchors.right: hc.center ? undefined : parent.right
       anchors.horizontalCenter: hc.center ? parent.horizontalCenter : undefined
-      text: hc.label + (hc.on ? " ▾" : "")
+      text: hc.label
       color: hc.on ? gv.accentColor : gv.dim(hcMa.containsMouse ? 0.85 : 0.58)
+      font.family: gv.fontFamily
+      font.pixelSize: gv.cap1
+      font.bold: true
+    }
+    Text {
+      visible: hc.on
+      textFormat: Text.PlainText
+      anchors.right: hcLbl.left
+      anchors.rightMargin: 2
+      anchors.baseline: hcLbl.baseline
+      text: "▾"
+      color: gv.accentColor
       font.family: gv.fontFamily
       font.pixelSize: gv.cap1
       font.bold: true
@@ -762,8 +802,11 @@ Item {
                 Component.onCompleted: requestPaint()
               }
               Text {
+                id: ringPctTxt
                 textFormat: Text.PlainText
-                anchors.centerIn: parent
+                width: parent.width
+                y: typo.capY(parent.height, ringPctTxt)
+                horizontalAlignment: Text.AlignHCenter
                 text: Math.round(gcard.animUPct)
                 color: gv.usageColorFn(gcard.animUPct)
                 font.family: gv.monoFamily
@@ -781,6 +824,7 @@ Item {
                 Text {
                   textFormat: Text.PlainText
                   Layout.fillWidth: true
+                  Layout.alignment: Qt.AlignBaseline
                   text: gv.shortGpuName(gcard.g.name)
                   color: gcard.isSel ? gv.textColor : gv.dim(0.86)
                   font.family: gv.fontFamily
@@ -789,14 +833,20 @@ Item {
                   elide: Text.ElideRight
                 }
                 Rectangle {
-                  implicitWidth: idxTxt.implicitWidth + 10
-                  implicitHeight: 16
-                  radius: 8
+                  Layout.alignment: Qt.AlignBaseline
+                  readonly property int padX: 6
+                  implicitHeight: Math.max(16, Math.round(gv.cap2 * 1.85))
+                  implicitWidth: Math.ceil(idxTxt.implicitWidth) + 2 * padX
+                  baselineOffset: idxTxt.y + idxTxt.baselineOffset
+                  radius: height / 2
                   color: gcard.isSel ? gv.accentColor : gv.dim(0.12)
                   Text {
                     id: idxTxt
                     textFormat: Text.PlainText
-                    anchors.centerIn: parent
+                    x: parent.padX
+                    width: Math.max(0, parent.width - 2 * parent.padX)
+                    y: typo.capY(parent.height, idxTxt)
+                    horizontalAlignment: Text.AlignHCenter
                     text: "GPU " + (gcard.g.index !== undefined ? gcard.g.index : gcard.index)
                     color: gcard.isSel ? gv.bgColor : gv.dim(0.80)
                     font.family: gv.monoFamily
@@ -1010,21 +1060,20 @@ Item {
             }
           }
 
-          Row {
+          RowLayout {
             Layout.alignment: Qt.AlignHCenter
             Layout.topMargin: -2
             visible: gv.showKpis && !!gv.activeGpu && (gv.has(gv.activeGpu.clock_mhz) || !!gv.activeGpu.pstate)
             spacing: 6
             Tag {
-              anchors.verticalCenter: parent.verticalCenter
+              Layout.alignment: Qt.AlignBaseline
               visible: !!gv.activeGpu && !!gv.activeGpu.pstate
               label: (gv.activeGpu && gv.activeGpu.pstate) ? String(gv.activeGpu.pstate) : ""
               tintColor: gv.accentColor
-              implicitHeight: 16
             }
             Text {
               textFormat: Text.PlainText
-              anchors.verticalCenter: parent.verticalCenter
+              Layout.alignment: Qt.AlignBaseline
               visible: !!gv.activeGpu && gv.has(gv.activeGpu.clock_mhz)
               text: (gv.activeGpu && gv.has(gv.activeGpu.clock_mhz)) ? gv.groupNum(gv.activeGpu.clock_mhz) + " MHz" : ""
               color: gv.dim(0.70)
@@ -1048,6 +1097,7 @@ Item {
             Text {
               textFormat: Text.PlainText
               Layout.fillWidth: true
+              Layout.alignment: Qt.AlignBaseline
               text: gv.activeGpu ? (gv.activeGpu.name || "GPU") : ""
               color: gv.textColor
               font.family: gv.fontFamily
@@ -1056,11 +1106,13 @@ Item {
               elide: Text.ElideRight
             }
             Tag {
+              Layout.alignment: Qt.AlignBaseline
               visible: !!gv.activeGpu && !!gv.activeGpu.unified
               label: "UMA"
               tintColor: gv.textColor
             }
             Tag {
+              Layout.alignment: Qt.AlignBaseline
               visible: !!gv.activeGpu && !!gv.activeGpu.driver
               label: gv.activeGpu ? String(gv.activeGpu.driver || "") : ""
               tintColor: gv.accentColor
@@ -1076,6 +1128,7 @@ Item {
               Text {
                 id: memLabel
                 textFormat: Text.PlainText
+                Layout.alignment: Qt.AlignBaseline
                 text: gv.activeGpu && gv.activeGpu.unified ? gv.trFn("gpuUnifiedMem") : gv.trFn("gpuVram")
                 color: gv.dim(0.62)
                 font.family: gv.fontFamily
@@ -1114,12 +1167,12 @@ Item {
                 font.pixelSize: gv.cap1
               }
               Tag {
+                Layout.alignment: Qt.AlignBaseline
                 visible: !!gv.activeGpu && gv.has(gv.activeGpu.mem_util_pct)
                 label: (gv.activeGpu && gv.has(gv.activeGpu.mem_util_pct))
                        ? gv.trFn("gpuMemCtrl") + " " + Math.round(gv.activeGpu.mem_util_pct) + "%" : ""
                 tintColor: gv.textColor
                 outlined: false
-                implicitHeight: 16
               }
               Text {
                 textFormat: Text.PlainText
@@ -1682,14 +1735,19 @@ Item {
           font.bold: true
         }
         Rectangle {
-          implicitWidth: Math.max(18, cntTxt.implicitWidth + 10)
-          implicitHeight: 16
-          radius: 8
+          readonly property int padX: 6
+          implicitHeight: Math.max(16, Math.round(gv.cap2 * 1.85))
+          implicitWidth: Math.max(20, Math.ceil(cntTxt.implicitWidth) + 2 * padX)
+          baselineOffset: cntTxt.y + cntTxt.baselineOffset
+          radius: height / 2
           color: gv.dim(0.09)
           Text {
             id: cntTxt
             textFormat: Text.PlainText
-            anchors.centerIn: parent
+            x: parent.padX
+            width: Math.max(0, parent.width - 2 * parent.padX)
+            y: typo.capY(parent.height, cntTxt)
+            horizontalAlignment: Text.AlignHCenter
             text: gv.filteredProcs.length
             color: gv.dim(0.72)
             font.family: gv.monoFamily
@@ -1785,8 +1843,11 @@ Item {
             radius: 6
             color: gv.tint(prow.kindColor, prow.kind === "G" ? 0.09 : 0.16)
             Text {
+              id: avatarTxt
               textFormat: Text.PlainText
-              anchors.centerIn: parent
+              width: parent.width
+              y: typo.capY(parent.height, avatarTxt)
+              horizontalAlignment: Text.AlignHCenter
               text: (prow.p.name && prow.p.name.length > 0) ? prow.p.name.charAt(0).toUpperCase() : "?"
               color: prow.kind === "G" ? gv.textColor : prow.kindColor
               font.family: gv.fontFamily
@@ -1830,11 +1891,12 @@ Item {
           Item {
             Layout.preferredWidth: gv.typeColW
             Layout.minimumWidth: gv.typeColW
-            implicitHeight: 16
+            implicitHeight: Math.max(16, Math.round(gv.cap2 * 1.85))
             Rectangle {
               anchors.centerIn: parent
-              width: kindTxt.implicitWidth + 10
-              height: 16
+              readonly property int padX: 6
+              width: Math.ceil(kindTxt.implicitWidth) + 2 * padX
+              height: parent.implicitHeight
               radius: 4
               color: gv.tint(prow.kindColor, prow.kind === "G" ? 0.09 : 0.15)
               border.width: 1
@@ -1842,7 +1904,10 @@ Item {
               Text {
                 id: kindTxt
                 textFormat: Text.PlainText
-                anchors.centerIn: parent
+                x: parent.padX
+                width: Math.max(0, parent.width - 2 * parent.padX)
+                y: typo.capY(parent.height, kindTxt)
+                horizontalAlignment: Text.AlignHCenter
                 text: prow.kind
                 color: prow.kind === "G" ? gv.dim(0.72) : prow.kindColor
                 font.family: gv.monoFamily
@@ -1936,8 +2001,10 @@ Item {
             border.width: 1
             border.color: killMa.containsMouse ? gv.tint(gv.urgentColor, 0.75) : "transparent"
             Text {
+              id: killGlyph
               textFormat: Text.PlainText
-              anchors.centerIn: parent
+              x: typo.glyphX(parent.width, killGlyph)
+              y: typo.glyphY(parent.height, killGlyph)
               text: gv.glyphKill
               color: killMa.containsMouse ? gv.urgentColor : gv.dim(0.60)
               font.family: gv.iconFamily

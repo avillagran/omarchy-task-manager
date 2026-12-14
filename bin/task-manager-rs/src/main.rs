@@ -5201,6 +5201,7 @@ fn cmd_watch(lifeline: bool, stream: bool) {
     let mut next_gov = boot_now;
     let mut next_hist = boot_now + std::time::Duration::from_secs(2);
     let mut next_stream = boot_now;
+    let mut next_mem_stream = boot_now + std::time::Duration::from_millis(500);
     let mut next_anr_log = boot_now;
     let mut was_popup_open = effective_popup_open();
     let mut was_monitors_open = effective_monitors_open();
@@ -5267,12 +5268,13 @@ fn cmd_watch(lifeline: bool, stream: bool) {
         StateFull,
         StateBriefFull,
         StateLite(String),
+        StateMem(String),
         History(String),
     }
     // Non-blocking NDJSON producer thread: if Quickshell ever stalls on the
     // pipe, `try_send` drops frames instead of blocking the watchdog/governor.
     let stream_tx = if stream {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<StreamReq>(2);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StreamReq>(4);
         let _ = std::thread::Builder::new()
             .name("tm-stream".into())
             .spawn(move || {
@@ -5285,6 +5287,7 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                         StreamReq::StateFull => ("state", build_state_json(false)),
                         StreamReq::StateBriefFull => ("state", build_state_json(true)),
                         StreamReq::StateLite(s) => ("state", s),
+                        StreamReq::StateMem(s) => ("mem", s),
                         StreamReq::History(s) => ("history", s),
                     };
                     let mut out = std::io::stdout().lock();
@@ -5525,6 +5528,7 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                 let cadence_ms = if pop || mon_open || !auto_paused.is_empty() { 2000 } else { 3000 };
                 next_stream = after_now + std::time::Duration::from_millis(cadence_ms);
                 if pop {
+                    next_mem_stream = after_now + std::time::Duration::from_millis(500);
                     let _ = tx.try_send(StreamReq::StateFull);
                 } else if frozen_any {
                     let _ = tx.try_send(StreamReq::StateBriefFull);
@@ -5563,6 +5567,25 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                     );
                     let _ = tx.try_send(StreamReq::StateLite(frame));
                 }
+            } else if pop && after_now >= next_mem_stream {
+                // Live 500 ms RAM bar update while the card is open (< 0.15 ms,
+                // zero /proc/<pid> scan — reads only /proc/meminfo + zram mm_stat).
+                next_mem_stream = after_now + std::time::Duration::from_millis(500);
+                let file_cache = file_cache_mb();
+                let comp_json = comp_stats()
+                    .as_ref()
+                    .map(|c| c.to_json().to_string())
+                    .unwrap_or_else(|| "null".to_string());
+                let swap_disk_used = disk_swap_used_mb();
+                let mem_now = if total > 0 {
+                    (total.saturating_sub(avail)) as f32 * 100.0 / total as f32
+                } else {
+                    0.0
+                };
+                let frame = format!(
+                    "{{\"engine\":\"rust\",\"mem_only\":true,\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swap_disk_used_mb\":{swap_disk_used},\"comp\":{comp_json}}},\"now\":{{\"mem\":{mem_now:.1}}}}}"
+                );
+                let _ = tx.try_send(StreamReq::StateMem(frame));
             }
         }
         was_popup_open = pop;
@@ -5589,6 +5612,9 @@ fn cmd_watch(lifeline: bool, stream: bool) {
         let mut wake_at = (after_now + max_sleep).min(next_gov).min(next_hist);
         if stream {
             wake_at = wake_at.min(next_stream);
+            if pop {
+                wake_at = wake_at.min(next_mem_stream);
+            }
         }
         loop {
             if stopping() {

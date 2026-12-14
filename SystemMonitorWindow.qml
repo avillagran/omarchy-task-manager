@@ -1085,6 +1085,7 @@ FloatingWindow {
           textFormat: Text.PlainText
           text: "\u28BF"  // ⠿
           color: Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.72)
+          font.family: win.monoFont
           font.pixelSize: 12
           anchors.verticalCenter: parent.verticalCenter
         }
@@ -1117,14 +1118,22 @@ FloatingWindow {
         anchors.verticalCenter: parent.verticalCenter
         spacing: 3
 
+        Typo {
+          id: monTypo
+          family: win.monoFont
+          dpr: Screen.devicePixelRatio || 1
+        }
         Rectangle {
           width: 19; height: 18; radius: 6
           color: surfMa.containsMouse ? Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.16) : "transparent"
           Text {
+            id: surfTxt
             textFormat: Text.PlainText
-            anchors.centerIn: parent
+            x: monTypo.glyphX(parent.width, surfTxt)
+            y: monTypo.glyphY(parent.height, surfTxt)
             text: win.surfaceMode === "clear" ? "○" : (win.surfaceMode === "glass" ? "◐" : "●")
             color: win.textColor
+            font.family: win.monoFont
             font.pixelSize: 11
           }
           MouseArea {
@@ -1140,8 +1149,11 @@ FloatingWindow {
           width: 19; height: 18; radius: 6
           color: lblMa.containsMouse ? Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.16) : "transparent"
           Text {
+            id: lblTxt
             textFormat: Text.PlainText
-            anchors.centerIn: parent
+            width: parent.width
+            y: monTypo.capY(parent.height, lblTxt)
+            horizontalAlignment: Text.AlignHCenter
             text: "#"
             color: win.showLabels ? win.accentColor : Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.45)
             font.family: win.monoFont
@@ -1161,10 +1173,13 @@ FloatingWindow {
           width: 19; height: 18; radius: 6
           color: clsMa.containsMouse ? Qt.rgba(win.critColor.r, win.critColor.g, win.critColor.b, 0.25) : "transparent"
           Text {
+            id: clsTxt
             textFormat: Text.PlainText
-            anchors.centerIn: parent
+            x: monTypo.glyphX(parent.width, clsTxt)
+            y: monTypo.glyphY(parent.height, clsTxt)
             text: "×"
             color: clsMa.containsMouse ? win.critColor : win.textColor
+            font.family: win.monoFont
             font.pixelSize: 13
             font.bold: true
           }
