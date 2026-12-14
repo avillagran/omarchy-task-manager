@@ -22,7 +22,15 @@ Item {
   property color critColor: "#f7768e"
   property string uiFont: "sans-serif"
   property string monoFont: "monospace"
+  property int captionSize: 10
+  property int bodySize: 12
   property var trFn: function(k) { return k }
+
+  Typo {
+    id: typo
+    family: tab.uiFont
+    dpr: Screen.devicePixelRatio || 1
+  }
 
   function tr(k) { return trFn ? trFn(k) : k }
   function dimText(a) { return Qt.rgba(textColor.r, textColor.g, textColor.b, a) }
@@ -460,21 +468,25 @@ Item {
           property string sub: ""
           property color valColor: tab.textColor
           Layout.fillWidth: true
-          implicitHeight: 54
+          implicitHeight: tileCol.implicitHeight + 14
           radius: 7
           color: Qt.rgba(tab.textColor.r, tab.textColor.g, tab.textColor.b, 0.05)
           border.width: 1
           border.color: Qt.rgba(tab.borderColor.r, tab.borderColor.g, tab.borderColor.b, 0.55)
           Column {
-            anchors.fill: parent
-            anchors.margins: 7
+            id: tileCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: 8
+            anchors.rightMargin: 8
             spacing: 2
             Text {
               textFormat: Text.PlainText
               text: tile.label
               color: tab.dimText(0.58)
               font.family: tab.uiFont
-              font.pixelSize: 9
+              font.pixelSize: Math.max(9, tab.captionSize - 1)
               font.bold: true
             }
             Text {
@@ -482,7 +494,7 @@ Item {
               text: tile.value
               color: tile.valColor
               font.family: tab.monoFont
-              font.pixelSize: 15
+              font.pixelSize: tab.bodySize + 3
               font.bold: true
             }
             Text {
@@ -491,7 +503,7 @@ Item {
               text: tile.sub
               color: tab.dimText(0.55)
               font.family: tab.uiFont
-              font.pixelSize: 9
+              font.pixelSize: Math.max(9, tab.captionSize - 1)
               elide: Text.ElideRight
             }
           }
@@ -564,8 +576,9 @@ Item {
             }
             // Pause / Resume chip
             Rectangle {
-              implicitWidth: pauseLbl.implicitWidth + 12
-              implicitHeight: 20
+              readonly property int padX: 7
+              implicitHeight: Math.max(20, Math.round(tab.captionSize * 2.0))
+              implicitWidth: Math.ceil(pauseLbl.implicitWidth) + 2 * padX
               radius: 4
               color: tab.paused
                      ? Qt.rgba(tab.warnColor.r, tab.warnColor.g, tab.warnColor.b, 0.22)
@@ -576,11 +589,14 @@ Item {
               Text {
                 id: pauseLbl
                 textFormat: Text.PlainText
-                anchors.centerIn: parent
+                x: parent.padX
+                width: Math.max(0, parent.width - 2 * parent.padX)
+                y: typo.capY(parent.height, pauseLbl)
+                horizontalAlignment: Text.AlignHCenter
                 text: tab.paused ? tab.tr("fpsResume") : tab.tr("fpsPause")
                 color: tab.paused ? tab.warnColor : tab.dimText(0.85)
                 font.family: tab.uiFont
-                font.pixelSize: 10
+                font.pixelSize: tab.captionSize
               }
               MouseArea {
                 id: pauseMa
@@ -595,8 +611,9 @@ Item {
             }
             // Reset graph chip
             Rectangle {
-              implicitWidth: rstLbl.implicitWidth + 12
-              implicitHeight: 20
+              readonly property int padX: 7
+              implicitHeight: Math.max(20, Math.round(tab.captionSize * 2.0))
+              implicitWidth: Math.ceil(rstLbl.implicitWidth) + 2 * padX
               radius: 4
               color: rstMa.containsMouse ? Qt.rgba(tab.textColor.r, tab.textColor.g, tab.textColor.b, 0.12)
                                          : Qt.rgba(tab.textColor.r, tab.textColor.g, tab.textColor.b, 0.06)
@@ -605,11 +622,14 @@ Item {
               Text {
                 id: rstLbl
                 textFormat: Text.PlainText
-                anchors.centerIn: parent
+                x: parent.padX
+                width: Math.max(0, parent.width - 2 * parent.padX)
+                y: typo.capY(parent.height, rstLbl)
+                horizontalAlignment: Text.AlignHCenter
                 text: tab.tr("fpsReset")
                 color: tab.dimText(0.85)
                 font.family: tab.uiFont
-                font.pixelSize: 10
+                font.pixelSize: tab.captionSize
               }
               MouseArea {
                 id: rstMa
@@ -671,13 +691,15 @@ Item {
               }
               ctx.setLineDash([])
 
-              // Reference labels
+              // Reference labels (placed clear of the top rule and curve)
               ctx.font = "10px " + tab.monoFont
+              ctx.textAlign = "left"
+              ctx.textBaseline = "top"
               ctx.fillStyle = tab.tint(ac, 0.85)
-              ctx.fillText(Math.round(tab.targetHz) + " FPS", 4, Math.max(11, yTarget - 3))
+              ctx.fillText(Math.round(tab.targetHz) + " FPS", 4, yTarget < 14 ? yTarget + 3 : yTarget - 13)
               if (tab.targetHz > 75) {
                 ctx.fillStyle = tab.tint(wn, 0.85)
-                ctx.fillText("60 FPS", 4, yOf(60) - 3)
+                ctx.fillText("60 FPS", 4, yOf(60) - 13)
               }
 
               var arr = tab.history || []
@@ -814,10 +836,14 @@ Item {
               ctx.setLineDash([])
 
               ctx.font = "9px " + tab.monoFont
+              ctx.textBaseline = "top"
+              ctx.textAlign = "left"
               ctx.fillStyle = tab.tint(wn, 0.85)
-              ctx.fillText("16.7ms", 4, Math.max(9, y16 - 2))
-              ctx.fillStyle = tab.tint(fg, 0.45)
-              ctx.fillText(Math.round(maxScale) + "ms", w - 32, 10)
+              ctx.fillText("16.7ms", 4, Math.max(2, y16 - 12))
+              ctx.textAlign = "right"
+              ctx.fillStyle = tab.tint(fg, 0.52)
+              ctx.fillText(Math.round(maxScale) + "ms", xr - 2, y0 + 2)
+              ctx.textAlign = "left"
 
               if (n < 2) return
               var shift = (1.0 - tab.slideT) * xStep
@@ -923,8 +949,9 @@ Item {
             }
             // Reload saved Hyprland config (restores all runtime toggles)
             Rectangle {
-              implicitWidth: relLbl.implicitWidth + 12
-              implicitHeight: 20
+              readonly property int padX: 7
+              implicitHeight: Math.max(20, Math.round(tab.captionSize * 2.0))
+              implicitWidth: Math.ceil(relLbl.implicitWidth) + 2 * padX
               radius: 4
               color: relMa.containsMouse ? Qt.rgba(tab.textColor.r, tab.textColor.g, tab.textColor.b, 0.12)
                                          : Qt.rgba(tab.textColor.r, tab.textColor.g, tab.textColor.b, 0.06)
@@ -933,11 +960,14 @@ Item {
               Text {
                 id: relLbl
                 textFormat: Text.PlainText
-                anchors.centerIn: parent
+                x: parent.padX
+                width: Math.max(0, parent.width - 2 * parent.padX)
+                y: typo.capY(parent.height, relLbl)
+                horizontalAlignment: Text.AlignHCenter
                 text: tab.tr("fpsRestoreConfig")
                 color: tab.dimText(0.82)
                 font.family: tab.uiFont
-                font.pixelSize: 10
+                font.pixelSize: tab.captionSize
               }
               MouseArea {
                 id: relMa
@@ -960,8 +990,9 @@ Item {
                 readonly property bool isOn: !!tab.optState[modelData.key]
                 readonly property bool isDebug: modelData.key.indexOf("debug:") === 0
                 readonly property color tint: isDebug ? tab.warnColor : tab.accentColor
-                implicitWidth: chipRow.implicitWidth + 14
-                implicitHeight: 26
+                readonly property int padX: 9
+                implicitHeight: Math.max(26, Math.round((tab.captionSize + 1) * 2.35))
+                implicitWidth: chipDot.width + 6 + Math.ceil(optLbl.implicitWidth) + 2 * padX
                 radius: 6
                 color: optChip.isOn
                        ? Qt.rgba(optChip.tint.r, optChip.tint.g, optChip.tint.b, chipMa.containsMouse ? 0.24 : 0.16)
@@ -969,24 +1000,23 @@ Item {
                 border.width: 1
                 border.color: optChip.isOn ? Qt.rgba(optChip.tint.r, optChip.tint.g, optChip.tint.b, 0.7)
                                            : Qt.rgba(tab.borderColor.r, tab.borderColor.g, tab.borderColor.b, 0.5)
-                Row {
-                  id: chipRow
-                  anchors.centerIn: parent
-                  spacing: 6
-                  Rectangle {
-                    width: 7; height: 7; radius: 3.5
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: optChip.isOn ? optChip.tint : tab.dimText(0.28)
-                  }
-                  Text {
-                    textFormat: Text.PlainText
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: tab.tr(optChip.modelData.labelKey)
-                    color: optChip.isOn ? tab.textColor : tab.dimText(0.68)
-                    font.family: tab.uiFont
-                    font.pixelSize: 11
-                    font.bold: optChip.isOn
-                  }
+                Rectangle {
+                  id: chipDot
+                  x: optChip.padX
+                  y: typo.snap(typo.capMidY(optLbl) - height / 2)
+                  width: 7; height: 7; radius: 3.5
+                  color: optChip.isOn ? optChip.tint : tab.dimText(0.28)
+                }
+                Text {
+                  id: optLbl
+                  textFormat: Text.PlainText
+                  x: chipDot.x + chipDot.width + 6
+                  y: typo.capY(optChip.height, optLbl)
+                  text: tab.tr(optChip.modelData.labelKey)
+                  color: optChip.isOn ? tab.textColor : tab.dimText(0.68)
+                  font.family: tab.uiFont
+                  font.pixelSize: tab.captionSize + 1
+                  font.bold: optChip.isOn
                 }
                 MouseArea {
                   id: chipMa

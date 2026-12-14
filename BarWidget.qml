@@ -18,6 +18,12 @@ BarWidget {
   id: root
   moduleName: "io.github.avillagran.omarchy-task-manager"
 
+  Typo {
+    id: typo
+    family: Style.font.family
+    dpr: Screen.devicePixelRatio || 1
+  }
+
   property var apps: []
   // Foreign (system) daemons: informational section, no actions.
   property var system: []
@@ -607,6 +613,9 @@ BarWidget {
       if (code === 0) {
         root.updateError = ""
         root.runUpdateCheck(true)
+        // Quickshell caches compiled QML across in-process reloadPlugins;
+        // trigger a detached shell restart so updated QML loads cleanly.
+        root.shellReset(0)
       }
     }
   }
@@ -710,10 +719,12 @@ BarWidget {
                                                        : "transparent"
     border.width: 1
     Text {
+      id: ibGlyph
       textFormat: Text.PlainText
-      anchors.centerIn: parent
-      text: parent.glyph
-      color: parent.danger ? Color.urgent : parent.active ? Color.accent : root.dimText(ibMa.containsMouse ? 1.0 : 0.78)
+      x: typo.glyphX(ib.width, ibGlyph)
+      y: typo.glyphY(ib.height, ibGlyph)
+      text: ib.glyph
+      color: ib.danger ? Color.urgent : ib.active ? Color.accent : root.dimText(ibMa.containsMouse ? 1.0 : 0.78)
       font.family: root.iconFont
       font.pixelSize: Style.font.body
     }
@@ -752,6 +763,7 @@ BarWidget {
   // Compact row action button (pause/resume/kill): neutral at rest, lights up
   // on hover or when active (resume), keeping rows visually calm.
   component RowBtn: Rectangle {
+    id: rb
     property string glyph: ""
     property bool danger: false
     property bool accent: false
@@ -770,11 +782,13 @@ BarWidget {
                   : (accent ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.75) : "transparent")
     border.width: 1
     Text {
+      id: rbGlyph
       textFormat: Text.PlainText
-      anchors.centerIn: parent
-      text: parent.glyph
-      color: (parent.danger && rbMa.containsMouse) ? Color.urgent
-             : parent.accent ? Color.accent
+      x: typo.glyphX(rb.width, rbGlyph)
+      y: typo.glyphY(rb.height, rbGlyph)
+      text: rb.glyph
+      color: (rb.danger && rbMa.containsMouse) ? Color.urgent
+             : rb.accent ? Color.accent
              : root.dimText(rbMa.containsMouse ? 0.95 : 0.55)
       font.family: root.iconFont
       font.pixelSize: 10
@@ -816,8 +830,12 @@ BarWidget {
       radius: 5
       color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, ai.dim ? 0.10 : 0.22)
       Text {
+        id: aiLetter
         textFormat: Text.PlainText
-        anchors.centerIn: parent
+        x: 0
+        width: parent.width
+        y: typo.capY(parent.height, aiLetter)
+        horizontalAlignment: Text.AlignHCenter
         text: (ai.name || "?").charAt(0).toUpperCase()
         color: Color.popups.text
         font.family: Style.font.family
@@ -843,21 +861,25 @@ BarWidget {
 
   // Small rounded verdict tag ("PAUSED", "≤1.2G", "ECO").
   component Pill: Rectangle {
+    id: pill
     property string label: ""
     property color tint: Color.accent
-    implicitWidth: pillText.implicitWidth + 10
-    implicitHeight: Math.max(16, pillText.implicitHeight + 2)
+    readonly property int padX: 6
+    implicitWidth: Math.ceil(pillText.implicitWidth) + padX * 2
+    implicitHeight: Math.max(16, Math.round(pillText.font.pixelSize * 1.65))
     radius: height / 2
+    baselineOffset: pillText.y + pillText.baselineOffset
     color: Qt.rgba(tint.r, tint.g, tint.b, 0.18)
     Text {
       id: pillText
       textFormat: Text.PlainText
-      anchors.centerIn: parent
-      width: Math.min(implicitWidth, Math.max(0, parent.width - 10))
+      x: pill.padX
+      width: Math.max(0, pill.width - pill.padX * 2)
+      y: typo.capY(pill.height, pillText)
       elide: Text.ElideRight
       horizontalAlignment: Text.AlignHCenter
-      text: parent.label
-      color: parent.tint
+      text: pill.label
+      color: pill.tint
       font.family: Style.font.family
       font.pixelSize: Style.font.caption - 1
       font.bold: true
@@ -868,9 +890,11 @@ BarWidget {
     property string label: ""
     property bool active: false
     signal clicked()
-    implicitWidth: chipText.implicitWidth + 16
-    implicitHeight: 22
-    radius: 11
+    readonly property int padX: 9
+    implicitWidth: Math.ceil(chipText.implicitWidth) + padX * 2
+    implicitHeight: Math.max(22, Math.round(chipText.font.pixelSize * 2.0))
+    radius: height / 2
+    baselineOffset: chipText.y + chipText.baselineOffset
     color: active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.18)
                   : chipMa.containsMouse ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08)
                                          : "transparent"
@@ -879,7 +903,10 @@ BarWidget {
     Text {
       id: chipText
       textFormat: Text.PlainText
-      anchors.centerIn: parent
+      x: chip.padX
+      width: Math.max(0, chip.width - chip.padX * 2)
+      y: typo.capY(chip.height, chipText)
+      horizontalAlignment: Text.AlignHCenter
       text: chip.label
       color: chip.active ? Color.accent : Color.popups.text
       font.family: Style.font.family
@@ -928,7 +955,8 @@ BarWidget {
     }
   }
 
-  // Segmented enum selector / sub-tab bar matching the header viewSwitch look.
+  // Segmented enum selector / sub-tab bar with a zero-shader soft-glow sliding
+  // active pill and fixed-slot geometry (zero deformation on tab switches).
   // Constant implicitWidth when fill=true prevents QML layout binding loops.
   component Seg: Rectangle {
     id: seg
@@ -937,39 +965,105 @@ BarWidget {
     property bool fill: false
     property bool tabBar: false
     signal picked(string key)
-    readonly property int itemH: tabBar ? 22 : 20
+    readonly property int itemH: tabBar ? 24 : 20
+    readonly property int optCount: Math.max(1, options ? options.length : 1)
+    readonly property int fillSlotW: Math.max(24, Math.floor((width - 4 - (optCount - 1) * 2) / optCount))
+    readonly property int activeIndex: {
+      if (!options) return -1
+      for (var i = 0; i < options.length; i++) {
+        if (options[i] && options[i].key === current) return i
+      }
+      return -1
+    }
+    readonly property Item activeItem: (!fill && activeIndex >= 0 && activeIndex < segRep.count)
+                                       ? segRep.itemAt(activeIndex) : null
+    readonly property real indX: fill
+                                 ? (2 + Math.max(0, activeIndex) * (fillSlotW + 2))
+                                 : (activeItem ? (2 + activeItem.x) : 2)
+    readonly property real indW: fill
+                                 ? fillSlotW
+                                 : (activeItem ? activeItem.width : 0)
     implicitWidth: fill ? 120 : (segRow.implicitWidth + 4)
     implicitHeight: itemH + 4
     radius: Math.max(0, Style.cornerRadius - 2)
     color: root.dimText(0.05)
     border.color: root.dimText(0.13)
     border.width: 1
+
+    // Soft-glow sliding indicator (pure Rectangles + Gradient; 0 shaders/FBOs).
+    Rectangle {
+      id: segGlow
+      visible: seg.activeIndex >= 0 && seg.indW > 0
+      x: seg.indX
+      y: 2
+      width: seg.indW
+      height: seg.itemH
+      radius: Math.max(0, Style.cornerRadius - 3)
+      border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.58)
+      border.width: 1
+      gradient: Gradient {
+        GradientStop { position: 0.0; color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22) }
+        GradientStop { position: 1.0; color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.10) }
+      }
+      Behavior on x {
+        enabled: root.smoothGraphs && seg.visible
+        NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic }
+      }
+      Behavior on width {
+        enabled: root.smoothGraphs && seg.visible && !seg.fill
+        NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic }
+      }
+      // Subtle ambient outer halo
+      Rectangle {
+        z: -1
+        anchors.fill: parent
+        anchors.margins: -2
+        radius: parent.radius > 0 ? parent.radius + 2 : 0
+        color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.10)
+      }
+      // Soft 1px bottom glow sheen
+      Rectangle {
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 1
+        width: Math.max(8, parent.width - 12)
+        height: 1
+        radius: 0.5
+        color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.68)
+      }
+    }
+
     Row {
       id: segRow
       x: 2
       y: 2
       spacing: 2
       Repeater {
+        id: segRep
         model: seg.options
         delegate: Rectangle {
           id: segItem
           required property var modelData
           readonly property bool active: modelData.key === seg.current
-          readonly property int count: Math.max(1, seg.options.length)
-          width: seg.fill
-                 ? Math.max(24, Math.floor((seg.width - 4 - (count - 1) * 2) / count))
-                 : (segLbl.implicitWidth + 16)
+          TextMetrics {
+            id: tmSeg
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+            text: segItem.modelData.label
+          }
+          width: seg.fill ? seg.fillSlotW : (Math.ceil(tmSeg.advanceWidth) + 18)
           height: seg.itemH
           radius: Math.max(0, Style.cornerRadius - 3)
-          color: active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
-                        : (segMa.containsMouse ? root.dimText(0.08) : "transparent")
-          border.color: active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.60) : "transparent"
-          border.width: 1
+          color: (!active && segMa.containsMouse) ? root.dimText(0.08) : "transparent"
+          border.color: "transparent"
+          border.width: 0
           Text {
             id: segLbl
             textFormat: Text.PlainText
-            anchors.centerIn: parent
-            width: seg.fill ? Math.max(0, parent.width - 8) : implicitWidth
+            x: seg.fill ? 4 : 9
+            width: Math.max(0, parent.width - (seg.fill ? 8 : 18))
+            y: typo.capY(parent.height, segLbl)
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
             text: segItem.modelData.label
@@ -977,6 +1071,10 @@ BarWidget {
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
             font.bold: segItem.active
+            Behavior on color {
+              enabled: root.smoothGraphs && seg.visible
+              ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+            }
           }
           MouseArea {
             id: segMa
@@ -1005,7 +1103,7 @@ BarWidget {
       anchors.verticalCenter: parent.verticalCenter
       text: stp.valueText
       color: Color.accent
-      font.family: root.iconFont
+      font.family: Style.font.family
       font.pixelSize: Style.font.caption
       font.bold: true
     }
@@ -1026,8 +1124,12 @@ BarWidget {
           radius: Math.max(0, Style.cornerRadius - 3)
           color: (stp.canDec && decMa.containsMouse) ? root.dimText(0.10) : "transparent"
           Text {
+            id: decLbl
             textFormat: Text.PlainText
-            anchors.centerIn: parent
+            x: 0
+            width: parent.width
+            y: typo.capY(parent.height, decLbl)
+            horizontalAlignment: Text.AlignHCenter
             text: "−"
             color: Color.popups.text
             opacity: stp.canDec ? 0.9 : 0.35
@@ -1050,8 +1152,12 @@ BarWidget {
           radius: Math.max(0, Style.cornerRadius - 3)
           color: (stp.canInc && incMa.containsMouse) ? root.dimText(0.10) : "transparent"
           Text {
+            id: incLbl
             textFormat: Text.PlainText
-            anchors.centerIn: parent
+            x: 0
+            width: parent.width
+            y: typo.capY(parent.height, incLbl)
+            horizontalAlignment: Text.AlignHCenter
             text: "+"
             color: Color.popups.text
             opacity: stp.canInc ? 0.9 : 0.35
@@ -1175,8 +1281,9 @@ BarWidget {
       onToggled: trRow.toggled()
     }
   }
-  // Clickable column title; fixed trailing arrow slot keeps right-aligned
-  // headers lined up over their numbers regardless of sort state.
+  // Clickable column title: right-aligned headers pin the label flush to the
+  // right edge (directly over the digits in ValueCell) with the sort arrow
+  // hanging on the left so labels never shift when sort order changes.
   component ColHead: Item {
     id: ch
     property string key: ""
@@ -1185,29 +1292,31 @@ BarWidget {
     Layout.preferredWidth: cellWidth
     Layout.minimumWidth: cellWidth
     implicitHeight: chLabel.implicitHeight
-    RowLayout {
-      anchors.fill: parent
-      spacing: 2
-      Item { visible: ch.alignEnd; Layout.fillWidth: true; height: 1 }
-      Text {
-        id: chLabel
-        textFormat: Text.PlainText
-        text: root.tr("col_" + ch.key)
-        color: root.sortBy === ch.key ? Color.accent : root.dimText(0.58)
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption - 1
-        font.bold: true
-      }
-      Text {
-        textFormat: Text.PlainText
-        Layout.preferredWidth: 10
-        text: root.sortBy === ch.key ? (root.sortFlipped !== (ch.key === "name") ? "▴" : "▾") : ""
-        color: Color.accent
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption - 1
-        font.bold: true
-      }
-      Item { visible: !ch.alignEnd; Layout.fillWidth: true; height: 1 }
+    Text {
+      id: chLabel
+      textFormat: Text.PlainText
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.right: ch.alignEnd ? parent.right : undefined
+      anchors.left: ch.alignEnd ? undefined : parent.left
+      text: root.tr("col_" + ch.key)
+      color: root.sortBy === ch.key ? Color.accent : root.dimText(0.58)
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption - 1
+      font.bold: true
+    }
+    Text {
+      textFormat: Text.PlainText
+      visible: root.sortBy === ch.key
+      anchors.verticalCenter: chLabel.verticalCenter
+      anchors.right: ch.alignEnd ? chLabel.left : undefined
+      anchors.rightMargin: ch.alignEnd ? 3 : 0
+      anchors.left: ch.alignEnd ? undefined : chLabel.right
+      anchors.leftMargin: ch.alignEnd ? 0 : 3
+      text: root.sortFlipped !== (ch.key === "name") ? "▴" : "▾"
+      color: Color.accent
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption - 1
+      font.bold: true
     }
     MouseArea {
       anchors.fill: parent
@@ -1819,6 +1928,29 @@ BarWidget {
   function applyStateObj(data, brief) {
     if (!data || typeof data !== "object") return
     try {
+      // High-frequency live RAM stream frame (500 ms while card is open):
+      // updates the RAM bar and memory readouts in real time without touching
+      // the process list or forcing a full reconciliation.
+      if (data.mem_only === true) {
+        if (data.mem) {
+          root.memAvailMb = data.mem.avail_mb || 0
+          root.memTotalMb = data.mem.total_mb || 0
+          if (data.mem.file_cache_mb !== undefined)
+            root.memFileCacheMb = data.mem.file_cache_mb || 0
+          if (data.mem.swap_total_mb !== undefined)
+            root.swapTotalMb = data.mem.swap_total_mb || 0
+          if (data.mem.swap_used_mb !== undefined)
+            root.swapUsedMb = data.mem.swap_used_mb || 0
+          if (data.mem.swap_disk_used_mb !== undefined)
+            root.swapDiskUsedMb = data.mem.swap_disk_used_mb || 0
+          if (data.mem.comp !== undefined)
+            root.compStats = (data.mem.comp && typeof data.mem.comp === "object") ? data.mem.comp : null
+          root.memUsedPct = root.memTotalMb > 0 ? Math.round((root.memTotalMb - root.memAvailMb) * 100 / root.memTotalMb) : 0
+        }
+        if (data.now && typeof data.now.mem === "number")
+          root.memNow = data.now.mem
+        return
+      }
       var isBrief = (typeof data.brief === "boolean") ? data.brief : !!brief
       var isLite = data.lite === true
       root.scanBrief = isBrief
@@ -2529,6 +2661,10 @@ BarWidget {
             streamWatchdog.restart()
             Shared.publishState(env.data, env.data.brief === true)
             root.settleEngine()
+          } else if (env.type === "mem" && env.data) {
+            root.streamAlive = true
+            streamWatchdog.restart()
+            Shared.publishState(env.data, root.scanBrief)
           } else if (env.type === "history" && env.data) {
             root.streamAlive = true
             streamWatchdog.restart()
@@ -3045,7 +3181,7 @@ BarWidget {
           z: 5  // button hints overlap the rows below
           readonly property real gap: Style.space(12)
           // Tabs lose their glyphs before anything overlaps.
-          readonly property bool veryTight: hdrDrag.width < 340
+          readonly property bool veryTight: hdrDrag.width < 356
           // Title + switcher no longer fit side by side: keep only the mascot.
           readonly property bool tight: hdrDrag.width < 20 + Style.space(8) + hdrTitle.implicitWidth
                                                          + hdr.gap + viewSwitch.width + Style.space(8)
@@ -3148,11 +3284,38 @@ BarWidget {
             }
           }
 
-          // View switcher: Processes | GPUs, each with a live badge. While
-          // preferences are open it becomes a single "back" crumb, so the
-          // panel reads as its own mode rather than as a third tab.
+          // View switcher: Processes | GPUs | FPS with fixed equal-width slots
+          // (zero width shift / deformation on tab switch or live badge change)
+          // and a lightweight pure-Rectangle soft-glow sliding indicator.
           Rectangle {
             id: viewSwitch
+            TextMetrics {
+              id: tmTab0
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              text: root.tr("tabProcesses")
+            }
+            TextMetrics {
+              id: tmTab1
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              text: root.tr("tabGpus")
+            }
+            TextMetrics {
+              id: tmTab2
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              text: "FPS"
+            }
+            readonly property int maxTabLabelW: Math.ceil(Math.max(tmTab0.advanceWidth, tmTab1.advanceWidth, tmTab2.advanceWidth))
+            readonly property int tabSlotW: hdr.veryTight
+                                            ? Math.max(66, maxTabLabelW + 18)
+                                            : Math.max(102, maxTabLabelW + 46)
+            readonly property int activeTabIdx: root.activeTab === "processes" ? 0
+                                                : (root.activeTab === "gpus" ? 1 : 2)
             readonly property real slotMin: hdrBrand.width + hdr.gap
             readonly property real slotMax: hdrDrag.width - width - Style.space(8)
             // Card-centered while it fits; once the title has collapsed it
@@ -3160,17 +3323,57 @@ BarWidget {
             x: Math.round(Math.max(slotMin, Math.min(hdr.width / 2 - width / 2,
                                                      hdr.tight ? (slotMin + slotMax) / 2 : slotMax)))
             anchors.verticalCenter: parent.verticalCenter
-            width: (root.prefsOpen ? prefsCrumb.implicitWidth : tabRow.implicitWidth) + 4
+            width: (root.prefsOpen ? prefsCrumb.implicitWidth : (viewSwitch.tabSlotW * 3 + 4)) + 4
             height: 28
             radius: Style.cornerRadius - 1
             color: root.dimText(0.05)
             border.width: 1
             border.color: root.dimText(0.13)
 
+            // Soft-glow sliding active indicator (zero shaders/FBOs, 0% GPU when settled).
+            Rectangle {
+              id: tabGlow
+              visible: !root.prefsOpen
+              x: 2 + viewSwitch.activeTabIdx * (viewSwitch.tabSlotW + 2)
+              y: 2
+              width: viewSwitch.tabSlotW
+              height: 24
+              radius: Math.max(0, Style.cornerRadius - 3)
+              border.width: 1
+              border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.62)
+              gradient: Gradient {
+                GradientStop { position: 0.0; color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.24) }
+                GradientStop { position: 1.0; color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.10) }
+              }
+              Behavior on x {
+                enabled: root.smoothGraphs && !root.prefsOpen
+                NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic }
+              }
+              // Subtle ambient halo (pure translucent rect, no blur shader)
+              Rectangle {
+                z: -1
+                anchors.fill: parent
+                anchors.margins: -2
+                radius: parent.radius > 0 ? parent.radius + 2 : 0
+                color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.11)
+              }
+              // Soft 1px bottom glow sheen
+              Rectangle {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 1
+                width: Math.max(12, parent.width - 14)
+                height: 1
+                radius: 0.5
+                color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.72)
+              }
+            }
+
             Row {
               id: tabRow
               visible: !root.prefsOpen
-              anchors.centerIn: parent
+              x: 2
+              y: 2
               spacing: 2
               Repeater {
                 model: 3
@@ -3194,48 +3397,73 @@ BarWidget {
                                                        ? (liveGpu ? root.usageColor(root.gpuPeakPct) : Color.popups.text)
                                                        : (fpsTabView.liveFps >= fpsTabView.targetHz * 0.85 ? Color.accent
                                                           : (fpsTabView.liveFps >= 55 ? Color.warning : Color.urgent))
-                  width: segRowTab.implicitWidth + (hdr.veryTight ? 14 : 20)
+                  width: viewSwitch.tabSlotW
                   height: 24
-                  radius: Style.cornerRadius - 3
-                  color: on ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
-                            : (tabMa.containsMouse ? root.dimText(0.08) : "transparent")
-                  border.width: 1
-                  border.color: on ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.60) : "transparent"
+                  radius: Math.max(0, Style.cornerRadius - 3)
+                  color: (!on && tabMa.containsMouse) ? root.dimText(0.08) : "transparent"
+                  border.width: 0
+                  border.color: "transparent"
 
                   Row {
                     id: segRowTab
-                    anchors.centerIn: parent
-                    spacing: 6
-                    Text {
-                      textFormat: Text.PlainText
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    height: parent.height
+                    spacing: 5
+                    Item {
                       visible: !hdr.veryTight
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: tabSeg.index === 0 ? "\uDB80\uDE79" : (tabSeg.index === 1 ? "\uDB82\uDCAE" : "\uDB81\uDCBF")
-                      color: tabSeg.on ? Color.accent : root.dimText(tabMa.containsMouse ? 0.85 : 0.55)
-                      font.family: root.iconFont
-                      font.pixelSize: Style.font.body
+                      width: Math.ceil(tabIco.implicitWidth)
+                      height: parent.height
+                      Text {
+                        id: tabIco
+                        textFormat: Text.PlainText
+                        x: typo.glyphX(parent.width, tabIco)
+                        y: typo.glyphY(parent.height, tabIco)
+                        text: tabSeg.index === 0 ? "\uDB80\uDE79" : (tabSeg.index === 1 ? "\uDB82\uDCAE" : "\uDB81\uDCBF")
+                        color: tabSeg.on ? Color.accent : root.dimText(tabMa.containsMouse ? 0.85 : 0.55)
+                        font.family: root.iconFont
+                        font.pixelSize: Style.font.body
+                        Behavior on color {
+                          enabled: root.smoothGraphs && !root.prefsOpen
+                          ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+                        }
+                      }
                     }
-                    Text {
-                      textFormat: Text.PlainText
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: tabSeg.index === 0 ? root.tr("tabProcesses")
-                            : (tabSeg.index === 1 ? root.tr("tabGpus") : "FPS")
-                      color: tabSeg.on ? Color.accent : root.dimText(tabMa.containsMouse ? 0.95 : 0.72)
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.caption
-                      font.bold: tabSeg.on
+                    Item {
+                      width: Math.ceil(tabLbl.implicitWidth)
+                      height: parent.height
+                      Text {
+                        id: tabLbl
+                        textFormat: Text.PlainText
+                        x: 0
+                        y: typo.capY(parent.height, tabLbl)
+                        text: tabSeg.index === 0 ? root.tr("tabProcesses")
+                              : (tabSeg.index === 1 ? root.tr("tabGpus") : "FPS")
+                        color: tabSeg.on ? Color.accent : root.dimText(tabMa.containsMouse ? 0.95 : 0.72)
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        font.bold: tabSeg.on
+                        Behavior on color {
+                          enabled: root.smoothGraphs && !root.prefsOpen
+                          ColorAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+                        }
+                      }
                     }
                     Rectangle {
+                      id: tabBadgeBox
                       visible: tabSeg.badge !== ""
                       anchors.verticalCenter: parent.verticalCenter
-                      width: Math.max(16, tabBadge.implicitWidth + 8)
+                      readonly property int padX: 4
+                      width: Math.max(16, Math.ceil(tabBadge.implicitWidth) + padX * 2)
                       height: 15
                       radius: 7.5
                       color: Qt.rgba(tabSeg.badgeTint.r, tabSeg.badgeTint.g, tabSeg.badgeTint.b, 0.18)
                       Text {
                         id: tabBadge
                         textFormat: Text.PlainText
-                        anchors.centerIn: parent
+                        x: tabBadgeBox.padX
+                        width: Math.max(0, tabBadgeBox.width - tabBadgeBox.padX * 2)
+                        y: typo.capY(tabBadgeBox.height, tabBadge)
+                        horizontalAlignment: Text.AlignHCenter
                         text: tabSeg.badge
                         color: tabSeg.badgeTint
                         font.family: Style.font.family
@@ -3259,31 +3487,44 @@ BarWidget {
               id: prefsCrumb
               visible: root.prefsOpen
               anchors.centerIn: parent
-              implicitWidth: crumbRow.implicitWidth + 22
+              implicitWidth: Math.ceil(crumbRow.implicitWidth) + 22
               width: implicitWidth
               height: 24
-              radius: Style.cornerRadius - 3
+              radius: Math.max(0, Style.cornerRadius - 3)
               color: crumbMa.containsMouse ? root.dimText(0.08) : "transparent"
               Row {
                 id: crumbRow
-                anchors.centerIn: parent
+                anchors.horizontalCenter: parent.horizontalCenter
+                height: parent.height
                 spacing: 6
-                Text {
-                  textFormat: Text.PlainText
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: "\uDB80\uDD41"
-                  color: root.dimText(crumbMa.containsMouse ? 0.95 : 0.60)
-                  font.family: root.iconFont
-                  font.pixelSize: Style.font.body
+                Item {
+                  width: Math.ceil(crumbIco.implicitWidth)
+                  height: parent.height
+                  Text {
+                    id: crumbIco
+                    textFormat: Text.PlainText
+                    x: typo.glyphX(parent.width, crumbIco)
+                    y: typo.glyphY(parent.height, crumbIco)
+                    text: "\uDB80\uDD41"
+                    color: root.dimText(crumbMa.containsMouse ? 0.95 : 0.60)
+                    font.family: root.iconFont
+                    font.pixelSize: Style.font.body
+                  }
                 }
-                Text {
-                  textFormat: Text.PlainText
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: root.tr("prefsTitle")
-                  color: Color.accent
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
+                Item {
+                  width: Math.ceil(crumbLbl.implicitWidth)
+                  height: parent.height
+                  Text {
+                    id: crumbLbl
+                    textFormat: Text.PlainText
+                    x: 0
+                    y: typo.capY(parent.height, crumbLbl)
+                    text: root.tr("prefsTitle")
+                    color: Color.accent
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
                 }
               }
               MouseArea {
@@ -3403,7 +3644,7 @@ BarWidget {
                 visible: !root.canOmarchyUpdate
                 text: root.tr("updateManualHint")
                 color: root.dimText(0.75)
-                font.family: root.iconFont
+                font.family: Style.font.family
                 font.pixelSize: Style.font.caption - 1
                 wrapMode: Text.WordWrap
               }
@@ -3422,7 +3663,8 @@ BarWidget {
             Rectangle {
               id: updateActionBtn
               visible: root.canOmarchyUpdate
-              implicitWidth: updateActionLbl.implicitWidth + Style.space(16)
+              readonly property int padX: Math.round(Style.space(8))
+              implicitWidth: Math.ceil(updateActionLbl.implicitWidth) + padX * 2
               implicitHeight: 26
               radius: 6
               opacity: root.updateRunning ? 0.65 : 1.0
@@ -3432,7 +3674,10 @@ BarWidget {
               Text {
                 id: updateActionLbl
                 textFormat: Text.PlainText
-                anchors.centerIn: parent
+                x: updateActionBtn.padX
+                width: Math.max(0, updateActionBtn.width - updateActionBtn.padX * 2)
+                y: typo.capY(updateActionBtn.height, updateActionLbl)
+                horizontalAlignment: Text.AlignHCenter
                 text: root.updateRunning ? root.tr("updateUpdating") : root.tr("updateBtn")
                 color: Color.popups.background
                 font.family: Style.font.family
@@ -3538,6 +3783,7 @@ BarWidget {
             spacing: Style.space(8)
             Text {
               textFormat: Text.PlainText
+              Layout.alignment: Qt.AlignBaseline
               text: "RAM " + root.memUsedPct + "%"
               color: root.usageColor(root.memUsedPct)
               font.family: Style.font.family
@@ -3546,6 +3792,7 @@ BarWidget {
             }
             Text {
               textFormat: Text.PlainText
+              Layout.alignment: Qt.AlignBaseline
               text: root.fmtMem(root.memTotalMb - root.memAvailMb) + " / " + root.fmtMem(root.memTotalMb)
                     + (root.compSavedMb() < 64 && root.swapUsedMb > 50 && root.swapDiskUsedMb < 64
                        ? "  ·  Swap " + root.fmtMem(root.swapUsedMb) : "")
@@ -3555,6 +3802,7 @@ BarWidget {
             }
             Text {
               textFormat: Text.PlainText
+              Layout.alignment: Qt.AlignBaseline
               visible: root.compSavedMb() >= 64
               text: "·  " + root.trFmt("memSaved", root.fmtMem(root.compSavedMb()), root.compRatio().toFixed(1))
               color: Color.accent
@@ -3564,6 +3812,7 @@ BarWidget {
             }
             Text {
               textFormat: Text.PlainText
+              Layout.alignment: Qt.AlignBaseline
               visible: root.swapDiskUsedMb >= 64
               text: "·  " + root.trFmt("memOnDisk", root.fmtMem(root.swapDiskUsedMb))
               color: Color.warning
@@ -3575,20 +3824,24 @@ BarWidget {
             }
             Item { visible: root.swapDiskUsedMb < 64; Layout.fillWidth: true; height: 1 }
             Pill {
+              Layout.alignment: Qt.AlignVCenter
               visible: root.frozenCount > 0
               label: root.frozenCount + " " + root.tr("paused")
             }
             Pill {
+              Layout.alignment: Qt.AlignVCenter
               visible: root.engineKind === "python"
               tint: root.dimText(0.7)
               label: root.tr("engineLightTag")
             }
             Pill {
+              Layout.alignment: Qt.AlignVCenter
               visible: root.freeRamToast !== ""
               tint: root.freeRamToastError ? Color.urgent : Color.accent
               label: root.freeRamToast
             }
             Chip {
+              Layout.alignment: Qt.AlignVCenter
               label: freeRamProc.running ? "…" : root.tr("freeRam")
               active: freeRamProc.running
               onClicked: root.freeRam()
@@ -3622,11 +3875,11 @@ BarWidget {
               color: root.usageColor(root.memUsedPct)
               Behavior on width {
                 enabled: root.smoothGraphs && root.popupOpen
-                NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
               }
               Behavior on color {
                 enabled: root.smoothGraphs && root.popupOpen
-                ColorAnimation { duration: 400; easing.type: Easing.OutCubic }
+                ColorAnimation { duration: 240; easing.type: Easing.OutCubic }
               }
               // Compressed RAM pool slice (zram/zswap physical footprint inside used RAM).
               Rectangle {
@@ -3638,7 +3891,7 @@ BarWidget {
                 color: Qt.rgba(Color.popups.background.r, Color.popups.background.g, Color.popups.background.b, 0.34)
                 Behavior on width {
                   enabled: root.smoothGraphs && root.popupOpen
-                  NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
+                  NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
                 }
               }
             }
@@ -3651,7 +3904,7 @@ BarWidget {
               color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.28)
               Behavior on width {
                 enabled: root.smoothGraphs && root.popupOpen
-                NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: 260; easing.type: Easing.OutCubic }
               }
             }
           }
@@ -3685,6 +3938,7 @@ BarWidget {
               spacing: Style.space(6)
 
               Rectangle {
+                Layout.alignment: Qt.AlignVCenter
                 Layout.preferredWidth: 7
                 Layout.preferredHeight: 7
                 radius: 3.5
@@ -3692,6 +3946,7 @@ BarWidget {
               }
               Text {
                 textFormat: Text.PlainText
+                Layout.alignment: Qt.AlignVCenter
                 text: (!root.govEnabled || root.governorProfile === "off")
                       ? root.tr("govLevel_off")
                       : root.tr("govLevel_" + root.governorLevel) + " · " + root.tr("gov_" + root.governorProfile)
@@ -3702,6 +3957,7 @@ BarWidget {
               }
               Text {
                 textFormat: Text.PlainText
+                Layout.alignment: Qt.AlignVCenter
                 Layout.fillWidth: true
                 text: root.govStatusSummary()
                 color: root.dimText(govHud.acting ? 0.88 : 0.65)
@@ -3711,10 +3967,12 @@ BarWidget {
               }
               Rectangle {
                 id: nudgeActionBtn
+                Layout.alignment: Qt.AlignVCenter
                 visible: root.govNudge !== null && root.govNudgeAppObj() !== null
                 readonly property var targetApp: root.govNudgeAppObj()
-                implicitWidth: nudgeLbl.implicitWidth + 10
-                implicitHeight: 17
+                readonly property int padX: 6
+                implicitWidth: Math.ceil(nudgeLbl.implicitWidth) + padX * 2
+                implicitHeight: Math.max(17, Math.round(nudgeLbl.font.pixelSize * 1.75))
                 radius: 3
                 color: nudgeMa.containsMouse
                        ? Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.28)
@@ -3725,7 +3983,10 @@ BarWidget {
                 Text {
                   id: nudgeLbl
                   textFormat: Text.PlainText
-                  anchors.centerIn: parent
+                  x: nudgeActionBtn.padX
+                  width: Math.max(0, nudgeActionBtn.width - nudgeActionBtn.padX * 2)
+                  y: typo.capY(nudgeActionBtn.height, nudgeLbl)
+                  horizontalAlignment: Text.AlignHCenter
                   text: nudgeActionBtn.targetApp ? root.trFmt("nudgePause", nudgeActionBtn.targetApp.name) : ""
                   color: Color.warning
                   font.family: Style.font.family
@@ -3805,7 +4066,7 @@ BarWidget {
               visible: root.engineError !== ""
               text: root.engineError
               color: root.dimText(0.6)
-              font.family: root.iconFont
+              font.family: Style.font.family
               font.pixelSize: Style.font.caption - 1
               wrapMode: Text.WrapAnywhere
               maximumLineCount: 8
@@ -4176,12 +4437,13 @@ BarWidget {
                   color: root.dimText(0.10)
                 }
 
-                // Compact Runtime Stack status strip showing live badges: placed at
-                // the bottom so 24↔46 height changes never shift switches above.
+                // Compact Runtime Stack status strip showing live badges: auto-sizes
+                // cleanly via Column so CPU and I/O rows never overlap at any font size.
                 Rectangle {
                   id: runtimeStackStrip
                   width: parent.width
-                  height: ioStackRow.visible ? 46 : 24
+                  implicitHeight: stackCol.implicitHeight + 8
+                  height: implicitHeight
                   radius: Math.max(0, Style.cornerRadius - 4)
                   clip: true
                   color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
@@ -4192,112 +4454,126 @@ BarWidget {
                                                       || root.govFocusBoostActive || root.govBtrfsRoot
                   readonly property real pillCap: Math.max(48, (width - Style.space(12)) * 0.42)
 
-                  RowLayout {
-                    id: cpuStackRow
+                  Column {
+                    id: stackCol
                     x: Style.space(6)
-                    y: 0
+                    y: 4
                     width: parent.width - Style.space(12)
-                    height: 24
-                    spacing: Style.space(4)
+                    spacing: 4
 
-                    Text {
-                      textFormat: Text.PlainText
-                      text: root.tr("perfLabStack")
-                      color: root.dimText(0.60)
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.caption - 1
-                      font.bold: true
-                    }
-                    Pill {
-                      visible: root.govSchedExt
-                      label: root.govSchedExtOps !== "" ? ("scx: " + root.govSchedExtOps) : "sched_ext"
-                      tint: Color.accent
-                      Layout.maximumWidth: runtimeStackStrip.pillCap
-                    }
-                    Pill {
-                      visible: root.govFrameGuardActive
-                      label: root.govFrameGuardReason !== ""
-                             ? root.trFmt("stackFrameGuardReason", root.govFrameGuardReason)
-                             : root.tr("stackFrameGuard")
-                      tint: Color.warning
-                      Layout.maximumWidth: runtimeStackStrip.pillCap
-                    }
-                    Pill {
-                      visible: root.govFocusBoostActive
-                      label: root.tr("stackBoost")
-                      tint: Color.accent
-                    }
-                    Pill {
-                      visible: root.govBtrfsRoot
-                      label: "btrfs"
-                      tint: root.dimText(0.75)
-                    }
-                    Text {
-                      visible: !runtimeStackStrip.hasAnyBadge
-                      textFormat: Text.PlainText
-                      text: root.tr("perfLabStackIdle")
-                      color: root.dimText(0.50)
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.caption - 1
-                      elide: Text.ElideRight
-                      Layout.fillWidth: true
-                    }
-                    Item {
-                      visible: runtimeStackStrip.hasAnyBadge
-                      Layout.fillWidth: true
-                      height: 1
-                    }
-                    Text {
-                      visible: root.govIoPsiSome10 >= 0.5
-                      textFormat: Text.PlainText
-                      text: "I/O PSI " + root.govIoPsiSome10.toFixed(1)
-                      color: root.govIoPsiSome10 >= 10.0 ? Color.warning : root.dimText(0.58)
-                      font.family: root.iconFont
-                      font.pixelSize: Style.font.caption - 1
-                    }
-                  }
+                    RowLayout {
+                      id: cpuStackRow
+                      width: parent.width
+                      spacing: Style.space(4)
 
-                  RowLayout {
-                    id: ioStackRow
-                    visible: runtimeStackStrip.hasIoBadge
-                    x: Style.space(6)
-                    y: 22
-                    width: parent.width - Style.space(12)
-                    height: 22
-                    spacing: Style.space(4)
+                      Text {
+                        textFormat: Text.PlainText
+                        Layout.alignment: Qt.AlignVCenter
+                        text: root.tr("perfLabStack")
+                        color: root.dimText(0.60)
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption - 1
+                        font.bold: true
+                      }
+                      Pill {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: root.govSchedExt
+                        label: root.govSchedExtOps !== "" ? ("scx: " + root.govSchedExtOps) : "sched_ext"
+                        tint: Color.accent
+                        Layout.maximumWidth: runtimeStackStrip.pillCap
+                      }
+                      Pill {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: root.govFrameGuardActive
+                        label: root.govFrameGuardReason !== ""
+                               ? root.trFmt("stackFrameGuardReason", root.govFrameGuardReason)
+                               : root.tr("stackFrameGuard")
+                        tint: Color.warning
+                        Layout.maximumWidth: runtimeStackStrip.pillCap
+                      }
+                      Pill {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: root.govFocusBoostActive
+                        label: root.tr("stackBoost")
+                        tint: Color.accent
+                      }
+                      Pill {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: root.govBtrfsRoot
+                        label: "btrfs"
+                        tint: root.dimText(0.75)
+                      }
+                      Text {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: !runtimeStackStrip.hasAnyBadge
+                        textFormat: Text.PlainText
+                        text: root.tr("perfLabStackIdle")
+                        color: root.dimText(0.50)
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption - 1
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                      }
+                      Item {
+                        visible: runtimeStackStrip.hasAnyBadge
+                        Layout.fillWidth: true
+                        height: 1
+                      }
+                      Text {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: root.govIoPsiSome10 >= 0.5
+                        textFormat: Text.PlainText
+                        text: "I/O PSI " + root.govIoPsiSome10.toFixed(1)
+                        color: root.govIoPsiSome10 >= 10.0 ? Color.warning : root.dimText(0.58)
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption - 1
+                      }
+                    }
 
-                    Text {
-                      textFormat: Text.PlainText
-                      text: root.tr("perfLabStackIo")
-                      color: root.dimText(0.60)
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.caption - 1
-                      font.bold: true
-                    }
-                    Pill {
-                      visible: root.govRootIoSched !== ""
-                      label: "io: " + root.govRootIoSched
-                      tint: root.dimText(0.75)
-                      Layout.maximumWidth: runtimeStackStrip.pillCap
-                    }
-                    Pill {
-                      visible: root.govIoDelegated
-                      label: "+io"
-                      tint: Color.accent
-                    }
-                    Pill {
-                      visible: root.govIoQosCount > 0
-                      label: root.trFmt("stackIoQos", root.govIoQosCount)
-                      tint: root.govIoPsiSome10 >= 10.0 ? Color.warning : Color.accent
-                    }
-                    Pill {
-                      visible: root.govIoMaxCount > 0
-                      label: root.trFmt("stackIoMax", root.govIoMaxCount)
-                      tint: Color.warning
-                    }
-                    Item {
-                      Layout.fillWidth: true
-                      height: 1
+                    RowLayout {
+                      id: ioStackRow
+                      visible: runtimeStackStrip.hasIoBadge
+                      width: parent.width
+                      spacing: Style.space(4)
+
+                      Text {
+                        textFormat: Text.PlainText
+                        Layout.alignment: Qt.AlignVCenter
+                        text: root.tr("perfLabStackIo")
+                        color: root.dimText(0.60)
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption - 1
+                        font.bold: true
+                      }
+                      Pill {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: root.govRootIoSched !== ""
+                        label: "io: " + root.govRootIoSched
+                        tint: root.dimText(0.75)
+                        Layout.maximumWidth: runtimeStackStrip.pillCap
+                      }
+                      Pill {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: root.govIoDelegated
+                        label: "+io"
+                        tint: Color.accent
+                      }
+                      Pill {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: root.govIoQosCount > 0
+                        label: root.trFmt("stackIoQos", root.govIoQosCount)
+                        tint: root.govIoPsiSome10 >= 10.0 ? Color.warning : Color.accent
+                      }
+                      Pill {
+                        Layout.alignment: Qt.AlignVCenter
+                        visible: root.govIoMaxCount > 0
+                        label: root.trFmt("stackIoMax", root.govIoMaxCount)
+                        tint: Color.warning
+                      }
+                      Item {
+                        Layout.fillWidth: true
+                        height: 1
+                      }
                     }
                   }
                 }
@@ -4544,7 +4820,9 @@ BarWidget {
           critColor: Color.urgent
           animate: root.smoothGraphs
           uiFont: Style.font.family
-          monoFont: root.iconFont
+          monoFont: Style.font.family
+          captionSize: Style.font.caption
+          bodySize: Style.font.body
           trFn: function(k) { return root.tr(k) }
         }
 
@@ -4601,36 +4879,82 @@ BarWidget {
             Keys.onEscapePressed: { text = ""; card.forceActiveFocus() }
             Keys.onReturnPressed: card.forceActiveFocus()
           }
-          // Segmented filter bar: reads as a view selector, not status pills.
+          // Segmented filter bar: reads as a view selector, with smooth soft-glow slider.
           Rectangle {
+            id: filterBar
+            readonly property var filterOpts: [["all", root.tr("fAll")], ["paused", root.tr("fPaused")],
+                                               ["cpu", "CPU ≥5%"], ["ram", "RAM ≥500M"]]
+            readonly property int activeIdx: {
+              for (var i = 0; i < filterOpts.length; i++)
+                if (filterOpts[i][0] === root.quickFilter) return i
+              return 0
+            }
+            readonly property Item activeItem: (activeIdx >= 0 && activeIdx < filterRep.count)
+                                               ? filterRep.itemAt(activeIdx) : null
             implicitWidth: segRow.implicitWidth + 4
             implicitHeight: 26
             radius: 6
             color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
             border.color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.14)
             border.width: 1
+
+            Rectangle {
+              visible: filterBar.activeItem !== null
+              x: filterBar.activeItem ? (2 + filterBar.activeItem.x) : 2
+              y: 2
+              width: filterBar.activeItem ? filterBar.activeItem.width : 0
+              height: 22
+              radius: 4
+              border.width: 1
+              border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.50)
+              gradient: Gradient {
+                GradientStop { position: 0.0; color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22) }
+                GradientStop { position: 1.0; color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.10) }
+              }
+              Behavior on x {
+                enabled: root.smoothGraphs && filterBar.visible
+                NumberAnimation { duration: Style.duration(170); easing.type: Easing.OutCubic }
+              }
+              Behavior on width {
+                enabled: root.smoothGraphs && filterBar.visible
+                NumberAnimation { duration: Style.duration(170); easing.type: Easing.OutCubic }
+              }
+              Rectangle {
+                z: -1
+                anchors.fill: parent
+                anchors.margins: -1.5
+                radius: 5.5
+                color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.09)
+              }
+            }
+
             Row {
               id: segRow
-              anchors.centerIn: parent
+              x: 2
+              y: 2
               spacing: 2
               Repeater {
-                model: [["all", root.tr("fAll")], ["paused", root.tr("fPaused")],
-                        ["cpu", "CPU ≥5%"], ["ram", "RAM ≥500M"]]
+                id: filterRep
+                model: filterBar.filterOpts
                 Rectangle {
                   required property var modelData
                   readonly property bool on: root.quickFilter === modelData[0]
-                  implicitWidth: segLbl.implicitWidth + 12
+                  readonly property int padX: 7
+                  implicitWidth: Math.ceil(segLbl.implicitWidth) + padX * 2
                   implicitHeight: 22
                   radius: 4
-                  color: on ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.20)
-                            : segMa.containsMouse ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08)
-                                                  : "transparent"
+                  color: (!on && segMa.containsMouse)
+                         ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08)
+                         : "transparent"
                   Text {
                     id: segLbl
                     textFormat: Text.PlainText
-                    anchors.centerIn: parent
+                    x: parent.padX
+                    width: Math.max(0, parent.width - parent.padX * 2)
+                    y: typo.capY(parent.height, segLbl)
+                    horizontalAlignment: Text.AlignHCenter
                     text: parent.modelData[1]
-                    color: parent.on ? Color.accent : root.dimText(0.75)
+                    color: parent.on ? Color.accent : root.dimText(segMa.containsMouse ? 0.95 : 0.75)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption - 1
                     font.bold: parent.on
@@ -4954,7 +5278,7 @@ BarWidget {
                         text: "└ " + (proc.role && proc.role !== "" ? proc.role : proc.comm)
                               + ((proc.gpu_mb || 0) >= 16 ? "  ·  GPU " + root.fmtMem(proc.gpu_mb) : "")
                         color: root.dimText(0.72)
-                        font.family: root.iconFont
+                        font.family: Style.font.family
                         font.pixelSize: Style.font.caption
                         elide: Text.ElideRight
                       }
@@ -4965,7 +5289,7 @@ BarWidget {
                                : (proc.state === "Z" ? Color.urgent
                                : (proc.state === "R" ? Color.warning
                                : root.dimText(0.45)))
-                        font.family: root.iconFont
+                        font.family: Style.font.family
                         font.pixelSize: Style.font.caption
                         font.bold: proc.state === "T" || proc.state === "Z" || proc.state === "R"
                       }
@@ -5369,10 +5693,13 @@ BarWidget {
         anchors.bottom: parent.bottom
         anchors.margins: 2
         Text {
+          id: resizeGripTxt
           textFormat: Text.PlainText
-          anchors.centerIn: parent
+          x: typo.glyphX(parent.width, resizeGripTxt)
+          y: typo.glyphY(parent.height, resizeGripTxt)
           text: "◢"
           color: resizeMa.containsMouse ? Color.popups.text : Qt.darker(Color.popups.text, 1.8)
+          font.family: Style.font.family
           font.pixelSize: 11
         }
         MouseArea {
@@ -5498,8 +5825,12 @@ BarWidget {
       width: 14; height: 14; radius: 7
       color: "#ff3b30"
       Text {
+        id: barBadgeTxt
         textFormat: Text.PlainText
-        anchors.centerIn: parent
+        x: 0
+        width: parent.width
+        y: typo.capY(parent.height, barBadgeTxt)
+        horizontalAlignment: Text.AlignHCenter
         text: root.frozenCount > 9 ? "9+" : String(root.frozenCount)
         color: "#ffffff"
         font.family: Style.font.family

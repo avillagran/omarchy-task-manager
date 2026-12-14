@@ -39,8 +39,15 @@ function register(inst) {
 }
 
 function publishState(data, brief) {
-  lastState = data
-  lastStateBrief = !!brief
+  if (data && data.mem_only === true) {
+    if (lastState && typeof lastState === "object") {
+      if (data.mem) lastState.mem = Object.assign({}, lastState.mem || {}, data.mem)
+      if (data.now) lastState.now = Object.assign({}, lastState.now || {}, data.now)
+    }
+  } else {
+    lastState = data
+    lastStateBrief = !!brief
+  }
   for (var i = instances.length - 1; i >= 0; i--) {
     if (!alive(instances[i])) {
       instances.splice(i, 1)
