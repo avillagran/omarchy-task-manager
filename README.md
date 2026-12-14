@@ -1,14 +1,14 @@
 # Omarchy Task Manager v0.9 — Direct Install & OS Preview Scripts
 
-## 1. Stable `main` One-Liner (v0.9.0, 100% Rootless)
+## 1. Stable `main` One-Liner (v0.9.2, 100% Rootless)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/run.sh | sh
 ```
 
-Script: [`run.sh`](run.sh). Installs or updates **Task Manager v0.9.0** from `main`, builds the Rust release engine (`~3.9 MiB` flat RSS, or falls back cleanly to the built-in Python engine with 100% parity), places it on the right section of the Omarchy bar, installs the persistent user-space `+cpu` App Nap drop-in (`~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf`), and reloads the shell. Zero `sudo`.
+Script: [`run.sh`](run.sh). Installs or updates **Task Manager v0.9.2** from `main`, builds the Rust release engine (`~3.9 MiB` flat RSS, or falls back cleanly to the built-in Python engine with 100% parity), places it on the right section of the Omarchy bar, installs the persistent user-space `+cpu` App Nap drop-in (`~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf`), and reloads the shell. Zero `sudo`.
 
-Includes the v0.9.0 zero-fork NDJSON streaming architecture (**0 forks/min** from Quickshell, **2.5×–9.9×** lower daemon CPU), multi-browser `Calm+cpu_busy` governor containment (**2.1×–3.7×** faster heavy SPA open, **2.5×–8.9×** faster click-to-JS, **0.0%** jank across 7 Apple Silicon Lab Macs), FUSE/AppImage `SIGBUS` freeze protection, ZRAM-gated deep thaw (**21.6–39.7 ms**, `0` file refaults), and a 1-click **Lab** badge for optional OS patches.
+Includes the v0.9.2 zero-fork NDJSON streaming architecture (**0 forks/min** from Quickshell, **2.5×–9.9×** lower daemon CPU), multi-browser `Calm+cpu_busy` governor containment (**2.1×–3.7×** faster heavy SPA open, **2.5×–8.9×** faster click-to-JS, **0.0%** jank across 7 Apple Silicon Lab Macs), FUSE/AppImage `SIGBUS` freeze protection, ZRAM-gated deep thaw (**21.6–39.7 ms**, `0` file refaults), and a 1-click **Lab** badge for optional OS patches.
 
 ---
 
