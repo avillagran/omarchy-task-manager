@@ -72,10 +72,28 @@ FloatingWindow {
   title: "Omarchy Monitor · " + modeTitle
   color: "transparent"
   minimumSize: Qt.size(160, 120)
-  implicitWidth: (viewMode === "pulse" || viewMode === "matrix") ? 380
-                 : (viewMode === "cores" ? 320 : (viewMode === "horizon" ? 250 : 270))
-  implicitHeight: (viewMode === "pulse" || viewMode === "matrix") ? 195
-                  : (viewMode === "cores" ? 210 : (viewMode === "horizon" ? 270 : 270))
+  readonly property int baseW: (viewMode === "pulse" || viewMode === "matrix") ? 380
+                               : (viewMode === "cores" ? 320 : (viewMode === "horizon" ? 250 : 270))
+  readonly property int baseH: (viewMode === "pulse" || viewMode === "matrix") ? 195
+                               : (viewMode === "cores" ? 210 : (viewMode === "horizon" ? 270 : 270))
+  // 3 one-click size presets on the drag bar: 0 = S (compact), 1 = M (default), 2 = L (large).
+  property int sizePreset: 1
+  readonly property string sizeLabel: sizePreset === 0 ? "S" : (sizePreset === 2 ? "L" : "M")
+  readonly property real sizeScale: sizePreset === 0 ? 0.78 : (sizePreset === 2 ? 1.38 : 1.0)
+  function applySizePreset() {
+    var nw = Math.max(160, Math.round(baseW * sizeScale))
+    var nh = Math.max(120, Math.round(baseH * sizeScale))
+    win.implicitWidth = nw
+    win.implicitHeight = nh
+    win.width = nw
+    win.height = nh
+  }
+  function cycleSizePreset() {
+    sizePreset = (sizePreset + 1) % 3
+    applySizePreset()
+  }
+  implicitWidth: Math.max(160, Math.round(baseW * sizeScale))
+  implicitHeight: Math.max(120, Math.round(baseH * sizeScale))
 
   onClosed: win.closeRequested()
 
@@ -136,7 +154,10 @@ FloatingWindow {
   onSMemChanged: if (visible) stageCanvas.requestPaint()
   onSPsiChanged: if (visible) stageCanvas.requestPaint()
   onSSwapPctChanged: if (visible) stageCanvas.requestPaint()
-  onViewModeChanged: if (visible) stageCanvas.requestPaint()
+  onViewModeChanged: {
+    applySizePreset()
+    if (visible) stageCanvas.requestPaint()
+  }
   onSurfaceModeChanged: if (visible) stageCanvas.requestPaint()
   onShowLabelsChanged: if (visible) stageCanvas.requestPaint()
   onBgColorChanged: if (visible) stageCanvas.requestPaint()
@@ -1122,6 +1143,34 @@ FloatingWindow {
           id: monTypo
           family: win.monoFont
           dpr: Screen.devicePixelRatio || 1
+        }
+        // 3 predefined widget sizes: click cycles S -> M -> L -> S
+        Rectangle {
+          width: 19; height: 18; radius: 6
+          color: sizeMa.containsMouse
+                 ? Qt.rgba(win.accentColor.r, win.accentColor.g, win.accentColor.b, 0.22)
+                 : (win.sizePreset !== 1 ? Qt.rgba(win.accentColor.r, win.accentColor.g, win.accentColor.b, 0.12) : "transparent")
+          border.width: win.sizePreset !== 1 ? 1 : 0
+          border.color: Qt.rgba(win.accentColor.r, win.accentColor.g, win.accentColor.b, 0.45)
+          Text {
+            id: sizeTxt
+            textFormat: Text.PlainText
+            width: parent.width
+            y: monTypo.capY(parent.height, sizeTxt)
+            horizontalAlignment: Text.AlignHCenter
+            text: win.sizeLabel
+            color: (sizeMa.containsMouse || win.sizePreset !== 1) ? win.accentColor : win.textColor
+            font.family: win.monoFont
+            font.pixelSize: 10
+            font.bold: true
+          }
+          MouseArea {
+            id: sizeMa
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: win.cycleSizePreset()
+          }
         }
         Rectangle {
           width: 19; height: 18; radius: 6

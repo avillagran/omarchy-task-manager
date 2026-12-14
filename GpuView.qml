@@ -189,6 +189,44 @@ Item {
     return list
   }
 
+  // Keyboard navigation state for GPU process table + series toggles.
+  property int selIdx: -1
+  onFilteredProcsChanged: {
+    if (gv.filteredProcs.length === 0) gv.selIdx = -1
+    else if (gv.selIdx >= gv.filteredProcs.length) gv.selIdx = gv.filteredProcs.length - 1
+  }
+  function handleKey(ev) {
+    let n = gv.filteredProcs.length
+    if (ev.key === Qt.Key_Down) {
+      if (n > 0) {
+        gv.selIdx = (gv.selIdx < 0) ? 0 : Math.min(n - 1, gv.selIdx + 1)
+        procList.positionViewAtIndex(gv.selIdx, ListView.Contain)
+      }
+      ev.accepted = true; return true
+    }
+    if (ev.key === Qt.Key_Up) {
+      if (n > 0) {
+        gv.selIdx = (gv.selIdx <= 0) ? 0 : gv.selIdx - 1
+        procList.positionViewAtIndex(gv.selIdx, ListView.Contain)
+      }
+      ev.accepted = true; return true
+    }
+    if ((ev.key === Qt.Key_X || ev.key === Qt.Key_Delete) && gv.selIdx >= 0 && gv.selIdx < n) {
+      let p = gv.filteredProcs[gv.selIdx]
+      if (p && p.pid > 0) gv.killPidRequested(p.pid)
+      ev.accepted = true; return true
+    }
+    if (ev.key === Qt.Key_S) {
+      gv.procSort = (gv.procSort === "gpu") ? "mem" : "gpu"
+      ev.accepted = true; return true
+    }
+    if (ev.key === Qt.Key_U) { gv.showUtil = !gv.showUtil; ev.accepted = true; return true }
+    if (ev.key === Qt.Key_M) { gv.showMem = !gv.showMem; ev.accepted = true; return true }
+    if (ev.key === Qt.Key_P) { gv.showPower = !gv.showPower; ev.accepted = true; return true }
+    if (ev.key === Qt.Key_T) { gv.showTemp = !gv.showTemp; ev.accepted = true; return true }
+    return false
+  }
+
   readonly property real utilPct: gv.activeGpu ? gv.clampPct(gv.activeGpu.util_pct) : 0
 
   readonly property real memPct: {
@@ -1491,14 +1529,54 @@ Item {
 
                 if (gv.showTemp) line(hst.temp, null, gv.tint(gv.urgentColor, 0.85), 1.25, [4, 3])
                 if (gv.showPower) line(hst.power, plot.powerPctOf, gv.tint(gv.warningColor, 0.90), 1.25, [4, 3])
-                if (gv.showMem) line(hst.mem, null, gv.tint(fg, 0.58), 1.5, null)
+                let makeLoadGrad = function(baseCol, alpha) {
+                  let a = (alpha === undefined) ? 1.0 : alpha
+                  let g = ctx.createLinearGradient(0, plot.y0, 0, plot.y1)
+                  g.addColorStop(0.00, gv.tint(gv.urgentColor, a))
+                  g.addColorStop(0.16, gv.tint(gv.urgentColor, a))   // >= 84% (high)
+                  g.addColorStop(0.24, gv.tint(gv.warningColor, a))  // 76% (mid)
+                  g.addColorStop(0.38, gv.tint(gv.warningColor, a))  // 62% (mid)
+                  g.addColorStop(0.46, gv.tint(baseCol, a))          // <= 54% (normal)
+                  g.addColorStop(1.00, gv.tint(baseCol, a))
+                  return g
+                }
+                let pointCol = function(v, baseCol, alpha) {
+                  let a = (alpha === undefined) ? 1.0 : alpha
+                  if (v >= 82) return gv.tint(gv.urgentColor, a)
+                  if (v >= 58) return gv.tint(gv.warningColor, a)
+                  return gv.tint(baseCol, a)
+                }
+                if (gv.showMem && hst.mem && hst.mem.length >= n) {
+                  let ysM = buildYs(hst.mem, null)
+                  let mM = gv.smoothTangents(ysM)
+                  ctx.save()
+                  ctx.beginPath()
+                  ctx.rect(0, 0, plot.xr + 0.5, h)
+                  ctx.clip()
+                  ctx.strokeStyle = makeLoadGrad(fg, 0.62)
+                  ctx.lineWidth = 1.5
+                  ctx.lineJoin = "round"
+                  ctx.beginPath()
+                  gv.traceHermite(ctx, xAt, ysM, mM)
+                  ctx.stroke()
+                  ctx.restore()
+                  let tipYM = gv.hermiteTailY(ysM, mM, gv.slideT)
+                  let lastM = hst.mem[n - 1] || 0
+                  ctx.fillStyle = pointCol(lastM, fg, lastM >= 58 ? 0.90 : 0.62)
+                  ctx.beginPath()
+                  ctx.arc(plot.xr, tipYM, 2.1, 0, Math.PI * 2, false)
+                  ctx.fill()
+                }
 
                 if (gv.showUtil && hst.util) {
                   let ys = buildYs(hst.util, null)
                   let m = gv.smoothTangents(ys)
                   let grad = ctx.createLinearGradient(0, plot.y0, 0, plot.y1)
-                  grad.addColorStop(0.0, gv.tint(ac, 0.34))
-                  grad.addColorStop(1.0, gv.tint(ac, 0.02))
+                  grad.addColorStop(0.00, gv.tint(gv.urgentColor, 0.36))
+                  grad.addColorStop(0.16, gv.tint(gv.urgentColor, 0.30))
+                  grad.addColorStop(0.28, gv.tint(gv.warningColor, 0.28))
+                  grad.addColorStop(0.44, gv.tint(ac, 0.24))
+                  grad.addColorStop(1.00, gv.tint(ac, 0.02))
                   ctx.save()
                   ctx.beginPath()
                   ctx.rect(0, 0, plot.xr + 0.5, h)
@@ -1511,7 +1589,7 @@ Item {
                   ctx.fillStyle = grad
                   ctx.fill()
 
-                  ctx.strokeStyle = ac
+                  ctx.strokeStyle = makeLoadGrad(ac, 1.0)
                   ctx.lineWidth = 2
                   ctx.lineJoin = "round"
                   ctx.beginPath()
@@ -1520,8 +1598,10 @@ Item {
                   ctx.restore()
 
                   // Latest-sample marker glides along x = xr on the exact curve tip.
+                  let lastU = hst.util[n - 1] || 0
+                  let tipCol = (lastU >= 82) ? gv.urgentColor : (lastU >= 58 ? gv.warningColor : ac)
                   let lx = plot.xr, ly = gv.hermiteTailY(ys, m, gv.slideT)
-                  ctx.fillStyle = gv.tint(ac, 0.20)
+                  ctx.fillStyle = gv.tint(tipCol, 0.22)
                   ctx.beginPath()
                   ctx.arc(lx, ly, 6.5, 0, Math.PI * 2, false)
                   ctx.fill()
@@ -1529,7 +1609,7 @@ Item {
                   ctx.beginPath()
                   ctx.arc(lx, ly, 4.2, 0, Math.PI * 2, false)
                   ctx.fill()
-                  ctx.fillStyle = ac
+                  ctx.fillStyle = tipCol
                   ctx.beginPath()
                   ctx.arc(lx, ly, 2.9, 0, Math.PI * 2, false)
                   ctx.fill()
@@ -1813,20 +1893,23 @@ Item {
                                          ? gv.clampPct(((p.mem_mb || 0) / gv.activeGpu.mem_total_mb) * 100) : 0
         readonly property string engTxt: gv.engineSummary(p)
         readonly property bool hot: rowMa.containsMouse || killMa.containsMouse
+        readonly property bool selected: index === gv.selIdx
         readonly property color kindColor: kind === "C" ? gv.accentColor
                                            : (kind === "C+G" ? gv.warningColor : gv.textColor)
         width: procList.width - procList.gutter
         height: 38
         radius: gv.cornerRadius - 2
-        color: hot ? gv.dim(0.065) : "transparent"
+        color: selected ? gv.tint(gv.accentColor, 0.16)
+                        : (hot ? gv.dim(0.065) : "transparent")
         border.width: 1
-        border.color: hot ? gv.dim(0.13) : "transparent"
+        border.color: selected ? gv.tint(gv.accentColor, 0.62)
+                               : (hot ? gv.dim(0.13) : "transparent")
 
         MouseArea {
           id: rowMa
           anchors.fill: parent
           hoverEnabled: true
-          acceptedButtons: Qt.NoButton
+          onClicked: gv.selIdx = prow.index
         }
 
         RowLayout {

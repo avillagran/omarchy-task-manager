@@ -18,6 +18,11 @@ Column {
   property bool showCores: false
   property color textColor: "#c0caf5"
   property color accentColor: "#9ece6a"
+  property color warnColor: "#e0af68"
+  property color critColor: "#f7768e"
+  // Optional subtle border & background surface around the plot boxes.
+  property bool showFrame: false
+  property bool showFill: false
   // Card background: draws the ring around the latest-sample dot. Leave it
   // transparent to skip the ring.
   property color bgColor: "transparent"
@@ -168,10 +173,47 @@ Column {
   }
   onTextColorChanged: { graphCanvas.requestPaint(); coresCanvas.requestPaint() }
   onAccentColorChanged: { graphCanvas.requestPaint(); coresCanvas.requestPaint() }
+  onWarnColorChanged: { graphCanvas.requestPaint(); coresCanvas.requestPaint() }
+  onCritColorChanged: { graphCanvas.requestPaint(); coresCanvas.requestPaint() }
+  onShowFrameChanged: { graphCanvas.requestPaint(); coresCanvas.requestPaint() }
+  onShowFillChanged: { graphCanvas.requestPaint(); coresCanvas.requestPaint() }
   onBgColorChanged: graphCanvas.requestPaint()
 
   function tint(c, a) {
     return Qt.rgba(c.r, c.g, c.b, a)
+  }
+  function loadColor(v, baseCol, alpha) {
+    let a = (alpha === undefined) ? 1.0 : alpha
+    if (v >= 82) return graph.tint(graph.critColor, a)
+    if (v >= 58) return graph.tint(graph.warnColor, a)
+    return graph.tint(baseCol, a)
+  }
+  // Vertical threshold stroke gradient (yTop = 100%, yBot = 0%): keeps low
+  // sections in baseCol and colors ONLY mid (62-76%) and high (84-100%) peaks.
+  function heightStrokeGrad(ctx, yTop, yBot, baseCol, alpha) {
+    let a = (alpha === undefined) ? 1.0 : alpha
+    let g = ctx.createLinearGradient(0, yTop, 0, yBot)
+    g.addColorStop(0.00, graph.tint(graph.critColor, a))
+    g.addColorStop(0.16, graph.tint(graph.critColor, a))   // >= 84% (high)
+    g.addColorStop(0.24, graph.tint(graph.warnColor, a))   // 76% (mid)
+    g.addColorStop(0.38, graph.tint(graph.warnColor, a))   // 62% (mid)
+    g.addColorStop(0.46, graph.tint(baseCol, a))           // <= 54% (normal)
+    g.addColorStop(1.00, graph.tint(baseCol, a))
+    return g
+  }
+  function drawRoundRect(ctx, x, y, rw, rh, r) {
+    let rr = Math.min(r, rw / 2, rh / 2)
+    ctx.beginPath()
+    ctx.moveTo(x + rr, y)
+    ctx.lineTo(x + rw - rr, y)
+    ctx.quadraticCurveTo(x + rw, y, x + rw, y + rr)
+    ctx.lineTo(x + rw, y + rh - rr)
+    ctx.quadraticCurveTo(x + rw, y + rh, x + rw - rr, y + rh)
+    ctx.lineTo(x + rr, y + rh)
+    ctx.quadraticCurveTo(x, y + rh, x, y + rh - rr)
+    ctx.lineTo(x, y + rr)
+    ctx.quadraticCurveTo(x, y, x + rr, y)
+    ctx.closePath()
   }
   // Fritsch-Carlson monotone cubic Hermite tangents: passes through every
   // sample exactly and never overshoots the 0-100% band.
@@ -250,10 +292,27 @@ Column {
         let hst = (graph._renderHist && graph._renderHist.cpu) ? graph._renderHist : graph.hist
         let fg = graph.textColor, ac = graph.accentColor, bg = graph.bgColor
 
+        // Optional subtle background fill and/or frame around the 0-100% plot box.
+        if (graph.showFill || graph.showFrame) {
+          let fx = 0.5, fy = Math.round(plot.y0) + 0.5
+          let fw = Math.max(1, w - 1), fh = Math.max(1, Math.round(plot.y1) - Math.round(plot.y0))
+          graph.drawRoundRect(ctx, fx, fy, fw, fh, 5)
+          if (graph.showFill) {
+            ctx.fillStyle = graph.tint(fg, 0.045)
+            ctx.fill()
+          }
+          if (graph.showFrame) {
+            ctx.lineWidth = 1
+            ctx.strokeStyle = graph.tint(fg, 0.17)
+            ctx.stroke()
+          }
+        }
+
         // Crisp horizontal rules: 0% baseline strongest, quarters faint.
         ctx.lineWidth = 1
         for (let q = 0; q <= 4; q++) {
           let gy = Math.round(plot.yOf(q * 25)) + 0.5
+          if (graph.showFrame && (q === 0 || q === 4)) continue
           ctx.strokeStyle = graph.tint(fg, q === 0 ? 0.26 : ((q === 2 || q === 4) ? 0.11 : 0.055))
           ctx.beginPath()
           ctx.moveTo(0, gy)
@@ -281,7 +340,7 @@ Column {
         let shift = (1.0 - graph.slideT) * xstep * graph._shiftSteps
         let xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
 
-        // RAM: muted line with a small end dot.
+        // RAM: muted below 75%, warning/urgent ONLY on overloaded segments.
         let mems = hst.mem || []
         let nm = Math.min(mems.length, n)
         if (nm >= 2) {
@@ -292,26 +351,30 @@ Column {
           ctx.beginPath()
           ctx.rect(0, 0, xr + 0.5, h)
           ctx.clip()
-          ctx.strokeStyle = graph.tint(fg, 0.55)
+          ctx.strokeStyle = graph.heightStrokeGrad(ctx, plot.y0, plot.y1, fg, 0.62)
           ctx.lineWidth = 1.5
           ctx.lineJoin = "round"
           ctx.beginPath()
           graph.traceHermite(ctx, xAt, yM, mM)
           ctx.stroke()
           ctx.restore()
-          ctx.fillStyle = graph.tint(fg, 0.55)
+          let lastMem = mems[nm - 1] || 0
+          ctx.fillStyle = graph.loadColor(lastMem, fg, lastMem >= 58 ? 0.92 : 0.62)
           ctx.beginPath()
-          ctx.arc(xr, graph.hermiteAt(yM, mM, graph.tipIndex(nm)), 2.1, 0, Math.PI * 2, false)
+          ctx.arc(xr, graph.hermiteAt(yM, mM, graph.tipIndex(nm)), 2.2, 0, Math.PI * 2, false)
           ctx.fill()
         }
 
-        // CPU: gradient area, accent stroke, latest-sample marker.
+        // CPU: threshold-colored gradient area & stroke (only mid/high peaks shift color).
         let yC = new Array(n)
         for (let i = 0; i < n; i++) yC[i] = plot.yOf(series[i])
         let mC = graph.smoothTangents(yC)
         let grad = ctx.createLinearGradient(0, plot.y0, 0, plot.y1)
-        grad.addColorStop(0.0, graph.tint(ac, 0.34))
-        grad.addColorStop(1.0, graph.tint(ac, 0.02))
+        grad.addColorStop(0.00, graph.tint(graph.critColor, 0.36))
+        grad.addColorStop(0.16, graph.tint(graph.critColor, 0.30))
+        grad.addColorStop(0.28, graph.tint(graph.warnColor, 0.28))
+        grad.addColorStop(0.44, graph.tint(ac, 0.24))
+        grad.addColorStop(1.00, graph.tint(ac, 0.02))
         ctx.save()
         ctx.beginPath()
         ctx.rect(0, 0, xr + 0.5, h)
@@ -324,7 +387,7 @@ Column {
         ctx.fillStyle = grad
         ctx.fill()
 
-        ctx.strokeStyle = ac
+        ctx.strokeStyle = graph.heightStrokeGrad(ctx, plot.y0, plot.y1, ac, 1.0)
         ctx.lineWidth = 2
         ctx.lineJoin = "round"
         ctx.beginPath()
@@ -332,8 +395,10 @@ Column {
         ctx.stroke()
         ctx.restore()
 
+        let lastCpu = series[n - 1] || 0
+        let tipCol = (lastCpu >= 82) ? graph.critColor : (lastCpu >= 58 ? graph.warnColor : ac)
         let lx = xr, ly = graph.hermiteAt(yC, mC, graph.tipIndex(n))
-        ctx.fillStyle = graph.tint(ac, 0.20)
+        ctx.fillStyle = graph.tint(tipCol, 0.22)
         ctx.beginPath()
         ctx.arc(lx, ly, 6.5, 0, Math.PI * 2, false)
         ctx.fill()
@@ -343,7 +408,7 @@ Column {
           ctx.arc(lx, ly, 4.2, 0, Math.PI * 2, false)
           ctx.fill()
         }
-        ctx.fillStyle = ac
+        ctx.fillStyle = tipCol
         ctx.beginPath()
         ctx.arc(lx, ly, 2.9, 0, Math.PI * 2, false)
         ctx.fill()
@@ -387,12 +452,26 @@ Column {
       if (w <= 8 || h <= 8) return
       let base = h - 1.5
       let top = 2
+      if (graph.showFill || graph.showFrame) {
+        graph.drawRoundRect(ctx, 0.5, 1.5, Math.max(1, w - 1), Math.max(1, h - 3), 4)
+        if (graph.showFill) {
+          ctx.fillStyle = graph.tint(fg, 0.045)
+          ctx.fill()
+        }
+        if (graph.showFrame) {
+          ctx.lineWidth = 1
+          ctx.strokeStyle = graph.tint(fg, 0.16)
+          ctx.stroke()
+        }
+      }
       ctx.lineWidth = 1
-      ctx.strokeStyle = graph.tint(fg, 0.26)
-      ctx.beginPath()
-      ctx.moveTo(0, Math.round(base) + 0.5)
-      ctx.lineTo(w, Math.round(base) + 0.5)
-      ctx.stroke()
+      if (!graph.showFrame) {
+        ctx.strokeStyle = graph.tint(fg, 0.26)
+        ctx.beginPath()
+        ctx.moveTo(0, Math.round(base) + 0.5)
+        ctx.lineTo(w, Math.round(base) + 0.5)
+        ctx.stroke()
+      }
       ctx.strokeStyle = graph.tint(fg, 0.08)
       ctx.beginPath()
       ctx.moveTo(0, Math.round((base + top) / 2) + 0.5)
@@ -408,15 +487,15 @@ Column {
       let xstep = xr / Math.max(1, graph.historySlots - 1)
       let shift = (1.0 - graph.slideT) * xstep * graph._shiftSteps
       let xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
+      let evenGrad = graph.heightStrokeGrad(ctx, top, base, ac, 0.62)
+      let oddGrad = graph.heightStrokeGrad(ctx, top, base, fg, 0.40)
       ctx.save()
       ctx.beginPath()
       ctx.rect(0, 0, xr + 0.5, h)
       ctx.clip()
       ctx.lineJoin = "round"
       for (let c = 0; c < ncores; c++) {
-        ctx.strokeStyle = (c % 2 === 0)
-          ? graph.tint(ac, 0.55)
-          : graph.tint(fg, 0.35)
+        ctx.strokeStyle = (c % 2 === 0) ? evenGrad : oddGrad
         ctx.beginPath()
         for (let i = 0; i < n; i++) {
           let v = Math.min(100, (hst.cores[i] && hst.cores[i][c]) || 0)

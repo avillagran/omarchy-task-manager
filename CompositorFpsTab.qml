@@ -25,6 +25,44 @@ Item {
   property int captionSize: 10
   property int bodySize: 12
   property var trFn: function(k) { return k }
+  // Keyboard navigation index for Hyprland live toggle chips (-1 = none focused).
+  property int selOptIdx: -1
+  function handleKey(ev) {
+    var n = tab.controlDefs ? tab.controlDefs.length : 0
+    if (ev.key === Qt.Key_P) {
+      tab.paused = !tab.paused
+      ev.accepted = true; return true
+    }
+    if (ev.key === Qt.Key_C || ev.key === Qt.Key_Backspace) {
+      tab.resetTelemetry()
+      ev.accepted = true; return true
+    }
+    if (ev.key === Qt.Key_R && (ev.modifiers & Qt.ShiftModifier)) {
+      tab.reloadHyprConfig()
+      ev.accepted = true; return true
+    }
+    if (n > 0 && (ev.key === Qt.Key_Right || ev.key === Qt.Key_Down)) {
+      tab.selOptIdx = (tab.selOptIdx < 0) ? 0 : (tab.selOptIdx + 1) % n
+      if (scroll.contentHeight > scroll.height)
+        scroll.contentY = Math.min(scroll.contentHeight - scroll.height, Math.max(0, ctrlCard.y - 24))
+      ev.accepted = true; return true
+    }
+    if (n > 0 && (ev.key === Qt.Key_Left || ev.key === Qt.Key_Up)) {
+      tab.selOptIdx = (tab.selOptIdx <= 0) ? (n - 1) : (tab.selOptIdx - 1)
+      if (scroll.contentHeight > scroll.height)
+        scroll.contentY = Math.min(scroll.contentHeight - scroll.height, Math.max(0, ctrlCard.y - 24))
+      ev.accepted = true; return true
+    }
+    if (ev.key === Qt.Key_Return || ev.key === Qt.Key_Enter || ev.key === Qt.Key_Space) {
+      if (tab.selOptIdx >= 0 && tab.selOptIdx < n) {
+        tab.toggleOpt(tab.controlDefs[tab.selOptIdx])
+      } else if (ev.key === Qt.Key_Space) {
+        tab.paused = !tab.paused
+      }
+      ev.accepted = true; return true
+    }
+    return false
+  }
 
   Typo {
     id: typo
@@ -712,9 +750,29 @@ Item {
               for (var i = 0; i < n; i++) ys[i] = yOf(arr[i].fps)
               var m = tab.smoothTangents(ys)
 
+              // Inverted threshold gradient for FPS: high (>=85% targetHz) is accent,
+              // mid dips (55-80% targetHz) turn warning, severe dips (<50%) turn urgent.
+              var stopOf = function(fpsVal) {
+                return Math.max(0.0, Math.min(1.0, (yOf(fpsVal) - y0) / Math.max(1, y1 - y0)))
+              }
+              var sHigh = stopOf(tab.targetHz * 0.85)
+              var sMidTop = Math.max(sHigh + 0.02, stopOf(tab.targetHz * 0.76))
+              var sMidBot = Math.max(sMidTop + 0.02, stopOf(tab.targetHz * 0.56))
+              var sLow = Math.max(sMidBot + 0.02, stopOf(tab.targetHz * 0.46))
+
               var grad = ctx.createLinearGradient(0, y0, 0, y1)
               grad.addColorStop(0.0, tab.tint(ac, 0.34))
-              grad.addColorStop(1.0, tab.tint(ac, 0.02))
+              grad.addColorStop(Math.min(0.95, sHigh), tab.tint(ac, 0.24))
+              grad.addColorStop(Math.min(0.97, sMidBot), tab.tint(wn, 0.16))
+              grad.addColorStop(1.0, tab.tint(cr, 0.04))
+
+              var fpsStroke = ctx.createLinearGradient(0, y0, 0, y1)
+              fpsStroke.addColorStop(0.0, ac)
+              fpsStroke.addColorStop(Math.min(0.92, sHigh), ac)
+              fpsStroke.addColorStop(Math.min(0.95, sMidTop), wn)
+              fpsStroke.addColorStop(Math.min(0.97, sMidBot), wn)
+              fpsStroke.addColorStop(Math.min(0.99, sLow), cr)
+              fpsStroke.addColorStop(1.0, cr)
 
               ctx.save()
               ctx.beginPath()
@@ -730,8 +788,8 @@ Item {
               ctx.fillStyle = grad
               ctx.fill()
 
-              // Main smooth FPS stroke
-              ctx.strokeStyle = ac
+              // Main smooth FPS stroke (only dips turn yellow/red)
+              ctx.strokeStyle = fpsStroke
               ctx.lineWidth = 2
               ctx.lineJoin = "round"
               ctx.beginPath()
@@ -912,6 +970,7 @@ Item {
 
       // 3) Live Hyprland Runtime Toggles (A/B debug & render options)
       Rectangle {
+        id: ctrlCard
         width: parent.width
         implicitHeight: ctrlCol.implicitHeight + 16
         radius: 8
@@ -987,7 +1046,9 @@ Item {
               delegate: Rectangle {
                 id: optChip
                 required property var modelData
+                required property int index
                 readonly property bool isOn: !!tab.optState[modelData.key]
+                readonly property bool isFocused: index === tab.selOptIdx
                 readonly property bool isDebug: modelData.key.indexOf("debug:") === 0
                 readonly property color tint: isDebug ? tab.warnColor : tab.accentColor
                 readonly property int padX: 9
@@ -995,11 +1056,13 @@ Item {
                 implicitWidth: chipDot.width + 6 + Math.ceil(optLbl.implicitWidth) + 2 * padX
                 radius: 6
                 color: optChip.isOn
-                       ? Qt.rgba(optChip.tint.r, optChip.tint.g, optChip.tint.b, chipMa.containsMouse ? 0.24 : 0.16)
-                       : Qt.rgba(tab.textColor.r, tab.textColor.g, tab.textColor.b, chipMa.containsMouse ? 0.10 : 0.05)
-                border.width: 1
-                border.color: optChip.isOn ? Qt.rgba(optChip.tint.r, optChip.tint.g, optChip.tint.b, 0.7)
-                                           : Qt.rgba(tab.borderColor.r, tab.borderColor.g, tab.borderColor.b, 0.5)
+                       ? Qt.rgba(optChip.tint.r, optChip.tint.g, optChip.tint.b, (chipMa.containsMouse || optChip.isFocused) ? 0.26 : 0.16)
+                       : Qt.rgba(tab.textColor.r, tab.textColor.g, tab.textColor.b, (chipMa.containsMouse || optChip.isFocused) ? 0.13 : 0.05)
+                border.width: optChip.isFocused ? 2 : 1
+                border.color: optChip.isFocused
+                              ? tab.accentColor
+                              : (optChip.isOn ? Qt.rgba(optChip.tint.r, optChip.tint.g, optChip.tint.b, 0.7)
+                                              : Qt.rgba(tab.borderColor.r, tab.borderColor.g, tab.borderColor.b, 0.5))
                 Rectangle {
                   id: chipDot
                   x: optChip.padX
