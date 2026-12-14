@@ -536,6 +536,12 @@ BarWidget {
   readonly property bool govFrameGuard: root.pref("govFrameGuard", false) === true
   readonly property bool govFocusBoost: root.pref("govFocusBoost", false) === true
   readonly property bool smoothGraphs: root.pref("smoothGraphs", true) === true
+  readonly property string graphStyle: {
+    var s = root.prefs["graphStyle"]
+    return (s === "clean" || s === "border" || s === "fill" || s === "both") ? s : "border"
+  }
+  readonly property bool graphHasBorder: root.graphStyle === "border" || root.graphStyle === "both"
+  readonly property bool graphHasFill: root.graphStyle === "fill" || root.graphStyle === "both"
 
   // ANR dialog guard mode: auto (RAM-adaptive) / freeze (only while frozen/pressured) / off.
   readonly property string anrMode: {
@@ -661,7 +667,7 @@ BarWidget {
 
   // Width per mode, FIXED within each mode (digits are fixed-width, so 9→10
   // never jitters). "off" shrinks to the icon so the bar packs it naturally.
-  implicitWidth: barMode === "off" ? 30 : (barMode === "graph" ? 178 : 108)
+  implicitWidth: barMode === "off" ? 30 : (barMode === "graph" ? 184 : 108)
   implicitHeight: barSize
 
   // --- i18n (same self-contained pattern as omarchy-x-panel) ---------------
@@ -889,17 +895,18 @@ BarWidget {
     id: chip
     property string label: ""
     property bool active: false
+    property bool focused: false
     signal clicked()
     readonly property int padX: 9
     implicitWidth: Math.ceil(chipText.implicitWidth) + padX * 2
     implicitHeight: Math.max(22, Math.round(chipText.font.pixelSize * 2.0))
     radius: height / 2
     baselineOffset: chipText.y + chipText.baselineOffset
-    color: active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.18)
-                  : chipMa.containsMouse ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08)
-                                         : "transparent"
-    border.color: active ? Color.accent : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.25)
-    border.width: 1
+    color: active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, focused ? 0.28 : 0.18)
+                  : (chipMa.containsMouse || focused) ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.12)
+                                                      : "transparent"
+    border.color: (active || focused) ? Color.accent : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.25)
+    border.width: focused ? 2 : 1
     Text {
       id: chipText
       textFormat: Text.PlainText
@@ -1422,6 +1429,10 @@ BarWidget {
         }
       }
 
+      var ac = Color.accent, wn = Color.warning, cr = Color.urgent
+      var strokeAlpha = peak > 0.005 ? (rs.muted ? 0.55 : 0.94) : (rs.muted ? 0.25 : 0.38)
+      var areaTop = rs.muted ? 0.18 : 0.34
+
       ctx.save()
       ctx.beginPath()
       ctx.rect(0, 0, xr + 0.5, h)
@@ -1429,8 +1440,11 @@ BarWidget {
 
       if (peak > 0.005) {
         var grad = ctx.createLinearGradient(0, y0, 0, y1)
-        grad.addColorStop(0.0, Qt.rgba(col.r, col.g, col.b, rs.muted ? 0.18 : 0.34))
-        grad.addColorStop(1.0, Qt.rgba(col.r, col.g, col.b, 0.01))
+        grad.addColorStop(0.00, Qt.rgba(cr.r, cr.g, cr.b, areaTop))
+        grad.addColorStop(0.18, Qt.rgba(cr.r, cr.g, cr.b, areaTop * 0.85))
+        grad.addColorStop(0.32, Qt.rgba(wn.r, wn.g, wn.b, areaTop * 0.78))
+        grad.addColorStop(0.48, Qt.rgba(ac.r, ac.g, ac.b, areaTop * 0.65))
+        grad.addColorStop(1.00, Qt.rgba(ac.r, ac.g, ac.b, 0.01))
         ctx.beginPath()
         trace()
         ctx.lineTo(xAt(n - 1), y1)
@@ -1440,7 +1454,14 @@ BarWidget {
         ctx.fill()
       }
 
-      ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, peak > 0.005 ? (rs.muted ? 0.55 : 0.92) : (rs.muted ? 0.25 : 0.38))
+      var sGrad = ctx.createLinearGradient(0, y0, 0, y1)
+      sGrad.addColorStop(0.00, Qt.rgba(cr.r, cr.g, cr.b, strokeAlpha))
+      sGrad.addColorStop(0.16, Qt.rgba(cr.r, cr.g, cr.b, strokeAlpha))
+      sGrad.addColorStop(0.24, Qt.rgba(wn.r, wn.g, wn.b, strokeAlpha))
+      sGrad.addColorStop(0.38, Qt.rgba(wn.r, wn.g, wn.b, strokeAlpha))
+      sGrad.addColorStop(0.46, Qt.rgba(ac.r, ac.g, ac.b, strokeAlpha))
+      sGrad.addColorStop(1.00, Qt.rgba(ac.r, ac.g, ac.b, strokeAlpha))
+      ctx.strokeStyle = sGrad
       ctx.lineWidth = peak > 0.005 ? 1.5 : 1.0
       ctx.lineJoin = "round"
       ctx.beginPath()
@@ -1449,6 +1470,8 @@ BarWidget {
       ctx.restore()
 
       // Live glowing tip dot pinned at x = xr on the Hermite curve
+      var lastV = arr[n - 1] || 0
+      var tipC = lastV >= 0.82 ? cr : (lastV >= 0.58 ? wn : ac)
       var tipIdx = Math.max(0, Math.min(n - 1, (n - 1) - (1.0 - root.sparkSlideT) * steps))
       var seg = Math.min(n - 2, Math.floor(tipIdx))
       var u = tipIdx - seg
@@ -1457,10 +1480,10 @@ BarWidget {
       var c1 = yA + m[seg] / 3, c2 = yB - m[seg + 1] / 3
       var ly = mt * mt * mt * yA + 3 * mt * mt * u * c1 + 3 * mt * u * u * c2 + u * u * u * yB
       if (peak > 0.005) {
-        ctx.fillStyle = Qt.rgba(col.r, col.g, col.b, rs.muted ? 0.14 : 0.24)
+        ctx.fillStyle = Qt.rgba(tipC.r, tipC.g, tipC.b, rs.muted ? 0.14 : 0.24)
         ctx.beginPath(); ctx.arc(xr, ly, 3.2, 0, Math.PI * 2, false); ctx.fill()
       }
-      ctx.fillStyle = Qt.rgba(col.r, col.g, col.b, peak > 0.005 ? (rs.muted ? 0.65 : 1.0) : 0.45)
+      ctx.fillStyle = Qt.rgba(tipC.r, tipC.g, tipC.b, peak > 0.005 ? (rs.muted ? 0.65 : 1.0) : 0.45)
       ctx.beginPath(); ctx.arc(xr, ly, 1.5, 0, Math.PI * 2, false); ctx.fill()
     }
   }
@@ -1879,7 +1902,7 @@ BarWidget {
     return mb >= 2048 ? Color.urgent : mb >= 1024 ? Color.warning : Color.popups.text
   }
   function usageColor(pct) {
-    return pct >= 90 ? Color.urgent : pct >= 75 ? Color.warning : Color.accent
+    return pct >= 82 ? Color.urgent : pct >= 58 ? Color.warning : Color.accent
   }
   function fmtMem(mb) {
     return mb >= 1024 ? (mb / 1024).toFixed(mb >= 10240 ? 0 : 1) + " GB" : Math.round(mb) + " MB"
@@ -2317,6 +2340,8 @@ BarWidget {
 
   // --- keyboard navigation (Omarchy style: arrows + single-key actions) ----
   property int selIdx: -1
+  // Focused widget index when the Widgets drawer is open (-1 = inactive).
+  property int selMonIdx: -1
   // Gear panel: shortcut, watchdog thresholds, display toggles.
   property bool prefsOpen: false
   property string prefsTab: "general"
@@ -2351,12 +2376,16 @@ BarWidget {
     if (ev.key === Qt.Key_K) { root.killByClick(); ev.accepted = true; return }
     if (ev.key === Qt.Key_Slash && !root.prefsOpen && root.activeTab === "processes") { searchField.forceActiveFocus(); ev.accepted = true; return }
     if (ev.key === Qt.Key_Escape) {
-      if (root.prefsOpen) { root.prefsOpen = false } else { root.closePopup() }
+      if (root.prefsOpen) { root.prefsOpen = false }
+      else if (root.monitorsDrawerOpen) { root.monitorsDrawerOpen = false; root.selMonIdx = -1 }
+      else { root.closePopup() }
       ev.accepted = true; return
     }
     if (ev.key === Qt.Key_R) {
-      if (root.activeTab === "fps") fpsTabView.refreshHypr()
-      else {
+      if (root.activeTab === "fps") {
+        if (ev.modifiers & Qt.ShiftModifier) fpsTabView.reloadHyprConfig()
+        else fpsTabView.refreshHypr()
+      } else {
         root.refresh()
         if (root.activeTab === "gpus") root.refreshGpus()
       }
@@ -2379,9 +2408,17 @@ BarWidget {
     if (ev.key === Qt.Key_1 && !root.prefsOpen) { root.activeTab = "processes"; ev.accepted = true; return }
     if (ev.key === Qt.Key_2 && !root.prefsOpen) { root.activeTab = "gpus"; ev.accepted = true; return }
     if (ev.key === Qt.Key_3 && !root.prefsOpen) { root.activeTab = "fps"; ev.accepted = true; return }
-    if (ev.key === Qt.Key_Tab && !root.prefsOpen) {
-      root.activeTab = (root.activeTab === "processes") ? "gpus"
-                       : (root.activeTab === "gpus" ? "fps" : "processes")
+    if ((ev.key === Qt.Key_Tab || ev.key === Qt.Key_Backtab) && !root.prefsOpen) {
+      var mTabs = ["processes", "gpus", "fps"]
+      var mi = mTabs.indexOf(root.activeTab)
+      if (mi < 0) mi = 0
+      var mStep = (ev.key === Qt.Key_Backtab || (ev.modifiers & Qt.ShiftModifier)) ? -1 : 1
+      root.activeTab = mTabs[(mi + mStep + mTabs.length) % mTabs.length]
+      ev.accepted = true; return
+    }
+    if (ev.key === Qt.Key_W && !root.prefsOpen) {
+      root.monitorsDrawerOpen = !root.monitorsDrawerOpen
+      root.selMonIdx = root.monitorsDrawerOpen ? 0 : -1
       ev.accepted = true; return
     }
     if (ev.key === Qt.Key_O) {
@@ -2390,10 +2427,36 @@ BarWidget {
       ev.accepted = true; return
     }
     if (root.prefsOpen) return
-    if (root.activeTab === "gpus" && !root.prefsOpen
-        && (ev.key === Qt.Key_Left || ev.key === Qt.Key_Right)) {
-      root.cycleGpu(ev.key === Qt.Key_Right ? 1 : -1)
-      ev.accepted = true; return
+    // Keyboard control for the Widgets drawer while open: ←/→ pick, Enter/Space toggle, S surface, L labels.
+    if (root.monitorsDrawerOpen) {
+      var mn = root.monitorModes.length
+      if (mn > 0 && (ev.key === Qt.Key_Right || ev.key === Qt.Key_Down)) {
+        root.selMonIdx = (root.selMonIdx < 0) ? 0 : (root.selMonIdx + 1) % mn
+        ev.accepted = true; return
+      }
+      if (mn > 0 && (ev.key === Qt.Key_Left || ev.key === Qt.Key_Up)) {
+        root.selMonIdx = (root.selMonIdx <= 0) ? (mn - 1) : (root.selMonIdx - 1)
+        ev.accepted = true; return
+      }
+      if ((ev.key === Qt.Key_Return || ev.key === Qt.Key_Enter || ev.key === Qt.Key_Space)
+          && root.selMonIdx >= 0 && root.selMonIdx < mn) {
+        root.toggleMonitor(root.monitorModes[root.selMonIdx])
+        ev.accepted = true; return
+      }
+      if (ev.key === Qt.Key_S) { root.cycleMonitorSurface(); ev.accepted = true; return }
+      if (ev.key === Qt.Key_L) { root.setPref("monitorLabels", !root.monitorLabels); ev.accepted = true; return }
+    }
+    if (root.activeTab === "gpus") {
+      if (ev.key === Qt.Key_Left || ev.key === Qt.Key_Right) {
+        root.cycleGpu(ev.key === Qt.Key_Right ? 1 : -1)
+        ev.accepted = true; return
+      }
+      if (gpuView.handleKey(ev)) return
+      return
+    }
+    if (root.activeTab === "fps") {
+      fpsTabView.handleKey(ev)
+      return
     }
     if (root.activeTab !== "processes") return
     if (ev.key === Qt.Key_G) { root.setPref("showGraphs", !root.pref("showGraphs", true)); ev.accepted = true; return }
@@ -3227,12 +3290,92 @@ BarWidget {
                 }
               }
             }
-            // Group 1: desktop actions (monitors, click-kill, shell reset).
-            IconBtn {
-              glyph: "\uF108"
-              active: root.monitorsDrawerOpen || root.monitorsOpen
-              hint: root.tr("monitorsHint")
-              onClicked: root.monitorsDrawerOpen = !root.monitorsDrawerOpen
+            // Group 1: Widgets launcher pill (W), click-kill (K), shell reset.
+            Rectangle {
+              id: widgetsBtn
+              readonly property bool active: root.monitorsDrawerOpen || root.monitorsOpen
+              readonly property bool showText: popupWin.width >= 740
+              readonly property int openCnt: root.openMonitors ? root.openMonitors.length : 0
+              implicitWidth: showText ? (Math.ceil(wBtnRow.implicitWidth) + 14) : 26
+              implicitHeight: 26
+              radius: 6
+              z: wBtnMa.containsMouse ? 10 : 0
+              color: active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
+                            : wBtnMa.containsMouse ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08)
+                                                   : (showText ? root.dimText(0.05) : "transparent")
+              border.color: active ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.75)
+                                   : wBtnMa.containsMouse ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.24)
+                                                          : (showText ? root.dimText(0.14) : "transparent")
+              border.width: 1
+              Row {
+                id: wBtnRow
+                anchors.horizontalCenter: parent.horizontalCenter
+                height: parent.height
+                spacing: 5
+                Item {
+                  width: Math.ceil(wBtnIco.implicitWidth)
+                  height: parent.height
+                  Text {
+                    id: wBtnIco
+                    textFormat: Text.PlainText
+                    x: typo.glyphX(parent.width, wBtnIco)
+                    y: typo.glyphY(parent.height, wBtnIco)
+                    text: "\uF108"
+                    color: widgetsBtn.active ? Color.accent : root.dimText(wBtnMa.containsMouse ? 1.0 : 0.78)
+                    font.family: root.iconFont
+                    font.pixelSize: Style.font.body
+                  }
+                }
+                Item {
+                  visible: widgetsBtn.showText
+                  width: visible ? Math.ceil(wBtnLbl.implicitWidth) : 0
+                  height: parent.height
+                  Text {
+                    id: wBtnLbl
+                    textFormat: Text.PlainText
+                    x: 0
+                    y: typo.capY(parent.height, wBtnLbl)
+                    text: widgetsBtn.openCnt > 0 ? (root.tr("widgetsBtn") + " " + widgetsBtn.openCnt) : root.tr("widgetsBtn")
+                    color: widgetsBtn.active ? Color.accent : root.dimText(wBtnMa.containsMouse ? 0.98 : 0.78)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: widgetsBtn.active
+                  }
+                }
+              }
+              MouseArea {
+                id: wBtnMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  root.monitorsDrawerOpen = !root.monitorsDrawerOpen
+                  root.selMonIdx = root.monitorsDrawerOpen ? 0 : -1
+                }
+              }
+              Rectangle {
+                visible: wBtnMa.containsMouse
+                anchors.right: parent.right
+                anchors.top: parent.bottom
+                anchors.topMargin: 4
+                width: Math.min(wHintTxt.implicitWidth, 280) + 12
+                height: wHintTxt.implicitHeight + 8
+                radius: 4
+                color: Color.popups.background
+                border.color: Color.popups.border
+                border.width: 1
+                Text {
+                  id: wHintTxt
+                  textFormat: Text.PlainText
+                  anchors.centerIn: parent
+                  width: Math.min(implicitWidth, 280)
+                  text: root.tr("monitorsHint")
+                  color: Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+              }
             }
             IconBtn {
               glyph: "\uF05B"
@@ -3587,9 +3730,11 @@ BarWidget {
                 model: root.monitorModes
                 delegate: Chip {
                   required property string modelData
+                  required property int index
                   label: root.tr("mon_" + modelData)
                   active: root.openMonitors.indexOf(modelData) >= 0
-                  onClicked: root.toggleMonitor(modelData)
+                  focused: root.monitorsDrawerOpen && index === root.selMonIdx
+                  onClicked: { root.selMonIdx = index; root.toggleMonitor(modelData) }
                 }
               }
             }
@@ -4245,6 +4390,19 @@ BarWidget {
                       { key: "graph",   label: root.tr("bar_graph") }
                     ]
                     onPicked: function(k) { root.setPref("barMode", k) }
+                  }
+                }
+                PrefRow {
+                  title: root.tr("prefsGraphStyle")
+                  Seg {
+                    current: root.graphStyle
+                    options: [
+                      { key: "clean",  label: root.tr("gstyle_clean") },
+                      { key: "border", label: root.tr("gstyle_border") },
+                      { key: "fill",   label: root.tr("gstyle_fill") },
+                      { key: "both",   label: root.tr("gstyle_both") }
+                    ]
+                    onPicked: function(k) { root.setPref("graphStyle", k) }
                   }
                 }
                 PrefRow {
@@ -5632,6 +5790,10 @@ BarWidget {
             showCores: root.pref("graphDetail", false)
             textColor: Color.popups.text
             accentColor: Color.accent
+            warnColor: Color.warning
+            critColor: Color.urgent
+            showFrame: root.graphHasBorder
+            showFill: root.graphHasFill
             bgColor: Color.popups.background
             showAxis: true
             fontFamily: Style.font.family
@@ -5746,37 +5908,82 @@ BarWidget {
         font.pixelSize: Style.font.caption
         anchors.verticalCenter: parent.verticalCenter
       }
-      Canvas {
+      Rectangle {
         visible: root.barMode === "graph"
-        width: 30
-        height: 12
+        width: 32
+        height: 14
+        radius: Math.min(3, Style.cornerRadius)
+        clip: true
         anchors.verticalCenter: parent.verticalCenter
-        property var series: (root.hist && root.hist.cpu) ? root.hist.cpu : []
-        onSeriesChanged: requestPaint()
-        onPaint: {
-          var ctx = getContext("2d")
-          ctx.reset()
-          var n = series.length
-          if (n < 2) return
-          var start = Math.max(0, n - 12)
-          var count = n - start
-          var max = 20
-          for (var s = start; s < n; s++) if (series[s] > max) max = series[s]
-          max *= 1.15
-          var step = width / 11
-          ctx.strokeStyle = root.usageColor(root.cpuNow)
-          ctx.lineWidth = 1.5
-          ctx.beginPath()
-          for (var i = 0; i < count; i++) {
-            var v = Math.min(max, series[start + i]) / max
-            var y = height - 1 - v * (height - 2)
-            if (i === 0) ctx.moveTo(1, y)
-            else ctx.lineTo(1 + i * step, y)
+        color: root.graphHasFill ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08) : "transparent"
+        border.width: root.graphHasBorder ? 1 : 0
+        border.color: root.graphHasBorder ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.24) : "transparent"
+        Canvas {
+          id: barCpuSpark
+          anchors.fill: parent
+          property var series: (root.hist && root.hist.cpu) ? root.hist.cpu : []
+          property string gStyle: root.graphStyle
+          property color acCol: Color.accent
+          property color warnCol: Color.warning
+          property color critCol: Color.urgent
+          onSeriesChanged: requestPaint()
+          onGStyleChanged: requestPaint()
+          onAcColChanged: requestPaint()
+          onPaint: {
+            var ctx = getContext("2d")
+            ctx.reset()
+            var pad = root.graphHasBorder ? 1.5 : 1.0
+            var yTop = pad, yBot = height - pad
+            if (root.graphHasBorder || root.graphHasFill) {
+              ctx.strokeStyle = Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.12)
+              ctx.lineWidth = 1
+              var mid = Math.round((yTop + yBot) / 2) + 0.5
+              ctx.beginPath(); ctx.moveTo(pad, mid); ctx.lineTo(width - pad, mid); ctx.stroke()
+            }
+            var n = series.length
+            if (n < 2) return
+            var start = Math.max(0, n - 12)
+            var count = n - start
+            var step = (width - pad * 2) / 11
+            var xs = new Array(count), ys = new Array(count)
+            for (var i = 0; i < count; i++) {
+              var v = Math.max(0, Math.min(100, series[start + i] || 0)) / 100
+              xs[i] = pad + (12 - count + i) * step
+              ys[i] = yBot - v * (yBot - yTop)
+            }
+            var fillG = ctx.createLinearGradient(0, yTop, 0, yBot)
+            fillG.addColorStop(0.00, Qt.rgba(critCol.r, critCol.g, critCol.b, 0.32))
+            fillG.addColorStop(0.18, Qt.rgba(critCol.r, critCol.g, critCol.b, 0.26))
+            fillG.addColorStop(0.32, Qt.rgba(warnCol.r, warnCol.g, warnCol.b, 0.24))
+            fillG.addColorStop(0.48, Qt.rgba(acCol.r, acCol.g, acCol.b, 0.20))
+            fillG.addColorStop(1.00, Qt.rgba(acCol.r, acCol.g, acCol.b, 0.03))
+            ctx.beginPath()
+            ctx.moveTo(xs[0], ys[0])
+            for (var j = 1; j < count; j++) ctx.lineTo(xs[j], ys[j])
+            ctx.lineTo(xs[count - 1], yBot)
+            ctx.lineTo(xs[0], yBot)
+            ctx.closePath()
+            ctx.fillStyle = fillG
+            ctx.fill()
+
+            var strokeG = ctx.createLinearGradient(0, yTop, 0, yBot)
+            strokeG.addColorStop(0.00, critCol)
+            strokeG.addColorStop(0.16, critCol)
+            strokeG.addColorStop(0.24, warnCol)
+            strokeG.addColorStop(0.38, warnCol)
+            strokeG.addColorStop(0.46, acCol)
+            strokeG.addColorStop(1.00, acCol)
+            ctx.strokeStyle = strokeG
+            ctx.lineWidth = 1.4
+            ctx.lineJoin = "round"
+            ctx.beginPath()
+            ctx.moveTo(xs[0], ys[0])
+            for (var k = 1; k < count; k++) ctx.lineTo(xs[k], ys[k])
+            ctx.stroke()
           }
-          ctx.stroke()
         }
       }
-      // RAM: cubes (blocks) + fixed-width % + its OWN sparkline (graph mode).
+      // RAM: cubes (blocks) + fixed-width % + its OWN real 0-100% sparkline (graph mode).
       Text {
         textFormat: Text.PlainText
         visible: root.barMode !== "off"
@@ -5786,34 +5993,79 @@ BarWidget {
         font.pixelSize: Style.font.caption
         anchors.verticalCenter: parent.verticalCenter
       }
-      Canvas {
+      Rectangle {
         visible: root.barMode === "graph"
-        width: 30
-        height: 12
+        width: 32
+        height: 14
+        radius: Math.min(3, Style.cornerRadius)
+        clip: true
         anchors.verticalCenter: parent.verticalCenter
-        property var series: (root.hist && root.hist.mem) ? root.hist.mem : []
-        onSeriesChanged: requestPaint()
-        onPaint: {
-          var ctx = getContext("2d")
-          ctx.reset()
-          var n = series.length
-          if (n < 2) return
-          var start = Math.max(0, n - 12)
-          var count = n - start
-          var max = 20
-          for (var s = start; s < n; s++) if (series[s] > max) max = series[s]
-          max *= 1.15
-          var step = width / 11
-          ctx.strokeStyle = root.usageColor(root.memNow)
-          ctx.lineWidth = 1.5
-          ctx.beginPath()
-          for (var i = 0; i < count; i++) {
-            var v = Math.min(max, series[start + i]) / max
-            var y = height - 1 - v * (height - 2)
-            if (i === 0) ctx.moveTo(1, y)
-            else ctx.lineTo(1 + i * step, y)
+        color: root.graphHasFill ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08) : "transparent"
+        border.width: root.graphHasBorder ? 1 : 0
+        border.color: root.graphHasBorder ? Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.24) : "transparent"
+        Canvas {
+          id: barMemSpark
+          anchors.fill: parent
+          property var series: (root.hist && root.hist.mem) ? root.hist.mem : []
+          property string gStyle: root.graphStyle
+          property color acCol: Color.accent
+          property color warnCol: Color.warning
+          property color critCol: Color.urgent
+          onSeriesChanged: requestPaint()
+          onGStyleChanged: requestPaint()
+          onAcColChanged: requestPaint()
+          onPaint: {
+            var ctx = getContext("2d")
+            ctx.reset()
+            var pad = root.graphHasBorder ? 1.5 : 1.0
+            var yTop = pad, yBot = height - pad
+            if (root.graphHasBorder || root.graphHasFill) {
+              ctx.strokeStyle = Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.12)
+              ctx.lineWidth = 1
+              var mid = Math.round((yTop + yBot) / 2) + 0.5
+              ctx.beginPath(); ctx.moveTo(pad, mid); ctx.lineTo(width - pad, mid); ctx.stroke()
+            }
+            var n = series.length
+            if (n < 2) return
+            var start = Math.max(0, n - 12)
+            var count = n - start
+            var step = (width - pad * 2) / 11
+            var xs = new Array(count), ys = new Array(count)
+            for (var i = 0; i < count; i++) {
+              var v = Math.max(0, Math.min(100, series[start + i] || 0)) / 100
+              xs[i] = pad + (12 - count + i) * step
+              ys[i] = yBot - v * (yBot - yTop)
+            }
+            var fillG = ctx.createLinearGradient(0, yTop, 0, yBot)
+            fillG.addColorStop(0.00, Qt.rgba(critCol.r, critCol.g, critCol.b, 0.32))
+            fillG.addColorStop(0.18, Qt.rgba(critCol.r, critCol.g, critCol.b, 0.26))
+            fillG.addColorStop(0.32, Qt.rgba(warnCol.r, warnCol.g, warnCol.b, 0.24))
+            fillG.addColorStop(0.48, Qt.rgba(acCol.r, acCol.g, acCol.b, 0.20))
+            fillG.addColorStop(1.00, Qt.rgba(acCol.r, acCol.g, acCol.b, 0.03))
+            ctx.beginPath()
+            ctx.moveTo(xs[0], ys[0])
+            for (var j = 1; j < count; j++) ctx.lineTo(xs[j], ys[j])
+            ctx.lineTo(xs[count - 1], yBot)
+            ctx.lineTo(xs[0], yBot)
+            ctx.closePath()
+            ctx.fillStyle = fillG
+            ctx.fill()
+
+            var strokeG = ctx.createLinearGradient(0, yTop, 0, yBot)
+            strokeG.addColorStop(0.00, critCol)
+            strokeG.addColorStop(0.16, critCol)
+            strokeG.addColorStop(0.24, warnCol)
+            strokeG.addColorStop(0.38, warnCol)
+            strokeG.addColorStop(0.46, acCol)
+            strokeG.addColorStop(1.00, acCol)
+            ctx.strokeStyle = strokeG
+            ctx.lineWidth = 1.4
+            ctx.lineJoin = "round"
+            ctx.beginPath()
+            ctx.moveTo(xs[0], ys[0])
+            for (var k = 1; k < count; k++) ctx.lineTo(xs[k], ys[k])
+            ctx.stroke()
           }
-          ctx.stroke()
         }
       }
     }

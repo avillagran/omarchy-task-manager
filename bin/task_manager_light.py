@@ -81,7 +81,7 @@ PREF_KEYS = {
     "govAppNap": "bool", "govSessionBoost": "session_boost",
     "govIoQos": "bool", "govTimerslack": "bool",
     "govFrameGuard": "bool", "govFocusBoost": "bool",
-    "smoothGraphs": "bool", "anrMode": "anr_mode",
+    "smoothGraphs": "bool", "graphStyle": "graph_style", "anrMode": "anr_mode",
     "monitorSurface": "surface", "monitorLabels": "bool",
     "checkUpdates": "bool",
     "memRules": "rules_map",
@@ -2404,7 +2404,7 @@ def read_prefs():
             if cleaned:
                 outp[k] = cleaned
             continue
-        elif kind in ("mode", "sort", "px", "engine", "gov_profile", "session_boost", "anr_mode", "surface"):
+        elif kind in ("mode", "sort", "px", "engine", "gov_profile", "session_boost", "anr_mode", "surface", "graph_style"):
             ok = isinstance(x, str) and pref_value(kind, x) is not None
         else:
             ok = (isinstance(x, int) and not isinstance(x, bool)
@@ -2419,6 +2419,8 @@ def pref_value(kind, value):
         return {"1": True, "true": True, "0": False, "false": False}.get(value)
     if kind == "mode":
         return value if value in ("off", "numbers", "graph") else None
+    if kind == "graph_style":
+        return value if value in ("clean", "border", "fill", "both") else None
     if kind == "sort":
         return value if value in ("ram", "cpu", "name") else None
     if kind == "engine":

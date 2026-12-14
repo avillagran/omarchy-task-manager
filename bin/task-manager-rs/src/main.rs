@@ -3772,6 +3772,7 @@ const PREF_KEYS: &[(&str, &str)] = &[
     ("govFocusBoost", "bool"),
     ("govSessionBoost", "session_boost"),
     ("smoothGraphs", "bool"),
+    ("graphStyle", "graph_style"),
     ("anrMode", "anr_mode"),
     ("monitorSurface", "surface"),
     ("monitorLabels", "bool"),
@@ -3829,6 +3830,8 @@ fn pref_value(kind: &str, value: &str) -> Option<Value> {
         "anr_mode" => ["auto", "freeze", "off"].contains(&value).then(|| json!(value)),
         // Visual monitor window surface: glass / solid / clear.
         "surface" => ["glass", "solid", "clear"].contains(&value).then(|| json!(value)),
+        // Graph frame/background style: clean / border / fill / both.
+        "graph_style" => ["clean", "border", "fill", "both"].contains(&value).then(|| json!(value)),
         // Persisted card geometry (px, sanity-clamped), kept as a string.
         "px" => value
             .parse::<u32>()
@@ -3909,7 +3912,7 @@ fn read_prefs_impl(force: bool) -> Value {
         let ok = match (*kind, x) {
             ("bool", Value::Bool(_)) => true,
             (
-                "mode" | "sort" | "px" | "engine" | "gov_profile" | "session_boost" | "anr_mode" | "surface",
+                "mode" | "sort" | "px" | "engine" | "gov_profile" | "session_boost" | "anr_mode" | "surface" | "graph_style",
                 Value::String(s),
             ) => pref_value(kind, s).is_some(),
             ("ram" | "cpu", n) => n.as_u64().is_some_and(|n| pref_value(kind, &n.to_string()).is_some()),
