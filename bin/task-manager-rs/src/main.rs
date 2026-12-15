@@ -6741,9 +6741,10 @@ mod tests {
             assert!(pref_value(kind, "2").is_none());
             assert!(pref_value(kind, "").is_none());
         }
-        // Defaults: I/O QoS and timer coalescing on, frame guard and focus boost off.
+        // Defaults: timer coalescing on; I/O QoS off (rootless ioprio_set only
+        // acts on bfq/mq-deadline, not stock kyber), frame guard and focus boost off.
         let d = crate::governor::LabPrefs::DEFAULT;
-        assert!(d.io_qos && d.timerslack && !d.frame_guard && !d.focus_boost);
+        assert!(!d.io_qos && d.timerslack && !d.frame_guard && !d.focus_boost);
     }
 
     /// `state` -> `governor` contract shared with the Python engine and the

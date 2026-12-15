@@ -120,11 +120,9 @@ BarWidget {
   property real govIoPsiSome10: 0.0
   property bool govFrameGuardActive: false
   property bool govFocusBoostActive: false
-  property bool govIoDelegated: false
   property bool govBtrfsRoot: false
   // v0.7 runtime stack detail (all optional in older state payloads).
   property string govRootIoSched: ""
-  property int govIoMaxCount: 0
   property string govSchedExtOps: ""
   property string govFrameGuardReason: ""
   property var govLimitedByUnit: ({})
@@ -182,10 +180,6 @@ BarWidget {
     else if (ev.kind === "io_idle") body = root.tr("govEvIoIdle")
     else if (ev.kind === "frame_guard") body = root.tr("govEvFrameGuard")
     else if (ev.kind === "focus_boost") body = root.tr("govEvFocusBoost")
-    else if (ev.kind === "io_max") {
-      var mbs = (typeof ev.mb === "number" && isFinite(ev.mb) && ev.mb > 0) ? Math.round(ev.mb) : 0
-      body = mbs > 0 ? root.trFmt("govEvIoMax", mbs) : root.tr("govEvIoMaxBare")
-    }
     else body = String(ev.kind)
     var r = ev.reason ? (" (" + ev.reason + ")") : ""
     return (app ? (app + " · ") : "") + body + r
@@ -259,9 +253,6 @@ BarWidget {
     if (root.govIoQosCount > 0) {
       parts.push(root.trFmt("stackIoQos", root.govIoQosCount))
     }
-    if (root.govIoMaxCount > 0) {
-      parts.push(root.trFmt("stackIoMax", root.govIoMaxCount))
-    }
     if (parts.length > 0) {
       var savedMb = root.compSavedMb()
       if (savedMb >= 64) parts.push(root.trFmt("memSaved", root.fmtMem(savedMb), root.compRatio().toFixed(1)))
@@ -308,13 +299,11 @@ BarWidget {
     if (root.govCpuIdleCount > 0) aux.push("SCHED_IDLE: " + root.govCpuIdleCount)
     if (root.govIoQosCount > 0) aux.push("I/O QoS: " + root.govIoQosCount)
     if (root.govIoPsiSome10 >= 0.5) aux.push("I/O PSI " + root.govIoPsiSome10.toFixed(1))
-    if (root.govIoMaxCount > 0) aux.push(root.trFmt("stackIoMax", root.govIoMaxCount))
     if (root.govRootIoSched !== "") aux.push("io: " + root.govRootIoSched)
     if (root.govFrameGuardActive) aux.push(root.govFrameGuardReason !== ""
                                            ? root.trFmt("stackFrameGuardReason", root.govFrameGuardReason)
                                            : "Frame-Guard")
     if (root.govFocusBoostActive) aux.push("Focus Boost")
-    if (root.govIoDelegated) aux.push("+io")
     if (root.govBtrfsRoot) aux.push("btrfs")
     if (root.govSchedExt) aux.push(root.govSchedExtOps !== "" ? ("sched_ext: " + root.govSchedExtOps) : "sched_ext active")
     lines.push(aux.join("  ·  "))
@@ -534,7 +523,7 @@ BarWidget {
     var order = ["auto", "on", "off"]
     setPref("govSessionBoost", order[(order.indexOf(root.govSessionBoost) + 1) % order.length])
   }
-  readonly property bool govIoQos: root.pref("govIoQos", true) === true
+  readonly property bool govIoQos: root.pref("govIoQos", false) === true
   readonly property bool govTimerslack: root.pref("govTimerslack", true) === true
   readonly property bool govFrameGuard: root.pref("govFrameGuard", false) === true
   readonly property bool govFocusBoost: root.pref("govFocusBoost", false) === true
@@ -2170,11 +2159,8 @@ BarWidget {
                             ? g.io_psi_some10 : 0.0
       root.govFrameGuardActive = g.frame_guard_active === true
       root.govFocusBoostActive = g.focus_boost_active === true
-      root.govIoDelegated = g.io_delegated === true
       root.govBtrfsRoot = g.btrfs_root === true
       root.govRootIoSched = root.govShortStr(g.root_io_sched || "", 16)
-      root.govIoMaxCount = (typeof g.io_max_count === "number" && isFinite(g.io_max_count) && g.io_max_count > 0)
-                           ? Math.round(g.io_max_count) : 0
       root.govSchedExtOps = root.govShortStr(g.sched_ext_ops || "", 16)
       root.govFrameGuardReason = root.govShortStr(g.frame_guard_reason || "", 20)
       var limArr = Array.isArray(g.limited) ? g.limited : []
@@ -2562,35 +2548,17 @@ BarWidget {
     }
   }
 
-  // --- optional system patches (+cpu, +io, zram, mTHP, MGLRU) --------------
-  // Read-only status runs without sudo when Settings opens; apply/revert open
-  // an interactive terminal via bin/task-manager-os-setup.sh (zero curl|sh).
+  // --- optional upstream-merged drop-ins (+cpu #22607, +nice #23096) -------
+  // Read-only status runs without sudo when Settings opens; apply/cleanup/revert
+  // open an interactive terminal via bin/task-manager-os-setup.sh (zero curl|sh).
   readonly property string osSetupPath: root.binDir + "/task-manager-os-setup.sh"
   property string sysCpuState: ""
-  property string sysIoState: ""
   property string sysNiceState: ""
-  property string sysZramState: ""
-  property string sysThpState: ""
-  property string sysMglruState: ""
   property int sysMissingCount: 0
   property int sysInstalledCount: 0
+  property int sysLegacyCount: 0
   property bool sysNeedsReboot: false
   property bool sysPatchesLoaded: false
-  property bool labBannerDismissed: false
-  function sysMissingNames() {
-    var names = []
-    if (root.sysCpuState === "missing") names.push("+cpu")
-    if (root.sysIoState === "missing") names.push("+io")
-    if (root.sysNiceState === "missing") names.push("+nice")
-    if (root.sysZramState === "missing") names.push("zram")
-    if (root.sysThpState === "missing") names.push("mTHP")
-    if (root.sysMglruState === "missing") names.push("MGLRU")
-    return names.join(", ")
-  }
-  function openLabSettings() {
-    root.prefsTab = "lab"
-    Shared.setPrefsOpen(true)
-  }
   function sysPatchPrefix(st) {
     return st === "active" ? "✓ " : (st === "installed" ? "↻ " : "○ ")
   }
@@ -2604,7 +2572,7 @@ BarWidget {
   }
   function runOsSetup(action) {
     if (!/^\/[A-Za-z0-9._\/+@-]+$/.test(root.osSetupPath)) return
-    if (action !== "apply" && action !== "revert") return
+    if (action !== "apply" && action !== "cleanup" && action !== "revert") return
     root.closePopup()
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
                              root.osSetupPath + " " + action])
@@ -2621,13 +2589,10 @@ BarWidget {
         try {
           var s = JSON.parse(root.clip(text, 4096) || "{}")
           root.sysCpuState = typeof s.cpu === "string" ? s.cpu : ""
-          root.sysIoState = typeof s.io === "string" ? s.io : ""
           root.sysNiceState = typeof s.nice === "string" ? s.nice : ""
-          root.sysZramState = typeof s.zram === "string" ? s.zram : ""
-          root.sysThpState = typeof s.thp === "string" ? s.thp : ""
-          root.sysMglruState = typeof s.mglru === "string" ? s.mglru : ""
           root.sysMissingCount = s.missing_count > 0 ? Math.floor(s.missing_count) : 0
           root.sysInstalledCount = s.tm_installed_count > 0 ? Math.floor(s.tm_installed_count) : 0
+          root.sysLegacyCount = s.legacy_count > 0 ? Math.floor(s.legacy_count) : 0
           root.sysNeedsReboot = s.needs_reboot === true
           root.sysPatchesLoaded = true
         } catch (e) {}
@@ -3931,78 +3896,6 @@ BarWidget {
           }
         }
 
-        // Home-screen Lab badge/banner: surfaces missing optional Lab / OS
-        // patches (+cpu, +io, +nice, zram, mTHP, MGLRU) and jumps straight to
-        // Settings -> Lab in one click. Vanishes automatically once active.
-        Rectangle {
-          id: labBanner
-          visible: !root.prefsOpen
-                   && !root.labBannerDismissed
-                   && root.launcherPathSafe
-                   && root.sysPatchesLoaded
-                   && (root.sysMissingCount > 0 || root.sysNeedsReboot)
-          Layout.fillWidth: true
-          implicitHeight: labBannerRow.implicitHeight + Style.space(12)
-          readonly property color tint: root.sysMissingCount > 0 ? Color.accent : Color.warning
-          color: Qt.rgba(tint.r, tint.g, tint.b, 0.12)
-          border.color: Qt.rgba(tint.r, tint.g, tint.b, 0.45)
-          border.width: 1
-          radius: Style.cornerRadius - 2
-
-          RowLayout {
-            id: labBannerRow
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.leftMargin: Style.space(10)
-            anchors.rightMargin: Style.space(8)
-            spacing: Style.space(8)
-
-            Text {
-              textFormat: Text.PlainText
-              text: "\uF0C3"
-              color: labBanner.tint
-              font.family: root.iconFont
-              font.pixelSize: Style.font.body
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              Layout.fillWidth: true
-              text: root.sysMissingCount > 0
-                    ? root.trFmt("labBannerMissing", root.sysMissingNames())
-                    : root.tr("labBannerReboot")
-              color: Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              font.bold: true
-              elide: Text.ElideRight
-            }
-
-            Chip {
-              label: root.sysMissingCount > 0 ? root.tr("labBannerBtn") : root.tr("prefsTabLab")
-              active: root.sysMissingCount > 0
-              onClicked: root.openLabSettings()
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: "×"
-              color: root.dimText(labDismissMa.containsMouse ? 0.95 : 0.5)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.body
-              MouseArea {
-                id: labDismissMa
-                anchors.fill: parent
-                anchors.margins: -4
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.labBannerDismissed = true
-              }
-            }
-          }
-        }
-
         // Unified Memory + Live Governor HUD: fixed height (no layout jumps
         // under the cursor on 2s polls), stacked apps | cache | free bar,
         // and one scannable status line with full telemetry on hover.
@@ -4155,7 +4048,7 @@ BarWidget {
             readonly property bool acting: root.govLimited.length > 0 || root.govNapped.length > 0
                                            || root.govFilecacheGuard || root.govCpuBusy
                                            || root.govFrameGuardActive || root.govFocusBoostActive
-                                           || root.govIoQosCount > 0 || root.govIoMaxCount > 0
+                                           || root.govIoQosCount > 0
                                            || root.governorLevel !== "calm" || root.govNudge !== null
             radius: Style.cornerRadius - 2
             color: acting
@@ -4653,7 +4546,9 @@ BarWidget {
 
                 ToggleRow {
                   title: root.tr("prefsGovIoQos")
-                  desc: root.tr("prefsGovIoQosDesc")
+                  desc: (root.govRootIoSched !== "" && root.govRootIoSched !== "bfq" && root.govRootIoSched !== "mq-deadline")
+                        ? root.trFmt("prefsGovIoQosInactive", root.govRootIoSched)
+                        : root.tr("prefsGovIoQosDesc")
                   checked: root.govIoQos
                   onToggled: root.setPref("govIoQos", !root.govIoQos)
                 }
@@ -4695,8 +4590,7 @@ BarWidget {
                   radius: Math.max(0, Style.cornerRadius - 4)
                   clip: true
                   color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.05)
-                  readonly property bool hasIoBadge: root.govIoDelegated || root.govIoQosCount > 0
-                                                     || root.govIoMaxCount > 0 || root.govRootIoSched !== ""
+                  readonly property bool hasIoBadge: root.govIoQosCount > 0 || root.govRootIoSched !== ""
                   readonly property bool hasAnyBadge: root.govSchedExt || hasIoBadge
                                                       || root.govFrameGuardActive
                                                       || root.govFocusBoostActive || root.govBtrfsRoot
@@ -4802,21 +4696,9 @@ BarWidget {
                       }
                       Pill {
                         Layout.alignment: Qt.AlignVCenter
-                        visible: root.govIoDelegated
-                        label: "+io"
-                        tint: Color.accent
-                      }
-                      Pill {
-                        Layout.alignment: Qt.AlignVCenter
                         visible: root.govIoQosCount > 0
                         label: root.trFmt("stackIoQos", root.govIoQosCount)
                         tint: root.govIoPsiSome10 >= 10.0 ? Color.warning : Color.accent
-                      }
-                      Pill {
-                        Layout.alignment: Qt.AlignVCenter
-                        visible: root.govIoMaxCount > 0
-                        label: root.trFmt("stackIoMax", root.govIoMaxCount)
-                        tint: Color.warning
                       }
                       Item {
                         Layout.fillWidth: true
@@ -4827,7 +4709,7 @@ BarWidget {
                 }
               }
 
-              // Optional OS/user patches (+cpu, +io, two-tier zram, mTHP, MGLRU)
+              // Optional upstream-merged drop-ins (+cpu #22607, +nice #23096)
               // installable and reversible directly from the plugin (no curl|sh).
               PrefCard {
                 visible: root.sysPatchesLoaded && root.launcherPathSafe
@@ -4843,29 +4725,19 @@ BarWidget {
                     tint: root.sysPatchTint(root.sysCpuState)
                   }
                   Pill {
-                    visible: root.sysIoState !== "" && root.sysIoState !== "na"
-                    label: root.sysPatchPrefix(root.sysIoState) + "+io"
-                    tint: root.sysPatchTint(root.sysIoState)
-                  }
-                  Pill {
                     visible: root.sysNiceState !== "" && root.sysNiceState !== "na"
                     label: root.sysPatchPrefix(root.sysNiceState) + "+nice"
                     tint: root.sysPatchTint(root.sysNiceState)
                   }
-                  Pill {
-                    visible: root.sysZramState !== "" && root.sysZramState !== "na"
-                    label: root.sysPatchPrefix(root.sysZramState) + "zram"
-                    tint: root.sysPatchTint(root.sysZramState)
-                  }
-                  Pill {
-                    visible: root.sysThpState !== "" && root.sysThpState !== "na"
-                    label: root.sysPatchPrefix(root.sysThpState) + "mTHP"
-                    tint: root.sysPatchTint(root.sysThpState)
-                  }
-                  Pill {
-                    visible: root.sysMglruState !== "" && root.sysMglruState !== "na"
-                    label: root.sysPatchPrefix(root.sysMglruState) + "MGLRU"
-                    tint: root.sysPatchTint(root.sysMglruState)
+                }
+
+                PrefRow {
+                  visible: root.sysLegacyCount > 0
+                  title: root.trFmt("sysPatchesLegacy", root.sysLegacyCount)
+                  Chip {
+                    label: root.tr("sysPatchesCleanup")
+                    active: true
+                    onClicked: root.runOsSetup("cleanup")
                   }
                 }
 
