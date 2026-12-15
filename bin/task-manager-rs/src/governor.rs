@@ -1974,10 +1974,13 @@ const FOCUS_EEVDF_MIN_DEFAULT_NS: u64 = 2_500_000;
 pub fn focus_slice_target(
     focus_boost: bool,
     cpu_busy: bool,
-    _topo: Option<(u32, usize)>,
+    topo: Option<(u32, usize)>,
     default_slice_ns: Option<u64>,
 ) -> Option<u64> {
     if !focus_boost || !cpu_busy {
+        return None;
+    }
+    if topo.is_some_and(|(_, pcores)| pcores < 4) {
         return None;
     }
     if default_slice_ns.is_some_and(|d| d >= FOCUS_EEVDF_MIN_DEFAULT_NS) {
@@ -2411,12 +2414,14 @@ pub fn timerslack_want(on: bool, napped: bool, browser_electron: bool, level: Le
 /// Chromium/Electron renderers): `"pid:tid:start"` -> `(orig_ns, wrote_ns)`.
 type OwnedSlack = BTreeMap<String, (u64, u64)>;
 
-fn read_timerslack_ns(pid: u32, tid: u32) -> Option<u64> {
-    read_trim(&format!("/proc/{pid}/task/{tid}/timerslack_ns")).and_then(|s| s.parse().ok())
+fn read_timerslack_ns(_pid: u32, tid: u32) -> Option<u64> {
+    // Linux procfs exposes timerslack_ns on `/proc/<tid>/timerslack_ns`
+    // (tgid_base_stuff), not under `/proc/<pid>/task/<tid>/timerslack_ns`.
+    read_trim(&format!("/proc/{tid}/timerslack_ns")).and_then(|s| s.parse().ok())
 }
 
-fn write_timerslack_ns(pid: u32, tid: u32, ns: u64) -> bool {
-    crate::safefs::write_kernel_io(&format!("/proc/{pid}/task/{tid}/timerslack_ns"), &ns.to_string()).is_ok()
+fn write_timerslack_ns(_pid: u32, tid: u32, ns: u64) -> bool {
+    crate::safefs::write_kernel_io(&format!("/proc/{tid}/timerslack_ns"), &ns.to_string()).is_ok()
 }
 
 fn load_saved_timerslack_tids(v: &Value) -> OwnedSlack {
@@ -3443,11 +3448,16 @@ pub fn root_fstype(mounts: &str) -> Option<String> {
         .last()
 }
 
-fn btrfs_root() -> bool {
+pub fn btrfs_root() -> bool {
     // /proc/mounts is a symlink (the safe reader never follows one).
     crate::read_capped("/proc/self/mounts", 256 * 1024)
         .and_then(|m| root_fstype(&m))
         .is_some_and(|f| f == "btrfs")
+}
+
+/// True when `cpu` is present in the user session cgroup subtree_control or controllers.
+pub fn user_has_cpu_controller() -> bool {
+    has_controller(&user_root(), "cgroup.controllers", "cpu")
 }
 
 /// One `/sys/class/power_supply` entry: (type, scope, online).
@@ -7801,10 +7811,11 @@ mod tests {
             assert_eq!(focus_uclamp_target(true, Some((46, 8))), session_uclamp_min_units(Some(46)));
         }
 
-        // 2.0 ms calibrated EEVDF slice: works on both hybrid AND homogeneous CPUs
-        // whenever focus_boost + cpu_busy + default slice >= 2.5 ms.
+        // 2.0 ms calibrated EEVDF slice: requires >= 4 P-cores on hybrid CPUs
+        // (guards fanless 2P chips like MacBook Neo), works on homogeneous CPUs,
+        // and requires focus_boost + cpu_busy + default slice >= 2.5 ms.
         assert_eq!(focus_slice_target(true, true, Some((46, 8)), Some(2_800_000)), Some(2_000_000));
-        assert_eq!(focus_slice_target(true, true, Some((46, 2)), Some(2_800_000)), Some(2_000_000));
+        assert_eq!(focus_slice_target(true, true, Some((46, 2)), Some(2_800_000)), None);
         assert_eq!(focus_slice_target(true, true, None, Some(2_800_000)), Some(2_000_000));
         assert_eq!(focus_slice_target(true, true, Some((46, 8)), Some(2_000_000)), None); // BORE 2.0 ms
         assert_eq!(focus_slice_target(true, false, Some((46, 8)), Some(2_800_000)), None);

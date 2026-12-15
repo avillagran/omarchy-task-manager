@@ -1866,6 +1866,52 @@ class LightEngine(unittest.TestCase):
                 if old_st is not None:
                     tm._dirs["st"] = old_st
 
+    def test_v095_probe_prefs_batch_and_i18n_reason_codes(self):
+        # 1. Atomic prefs-batch write + __unset__ exact Undo in an isolated XDG_STATE_HOME.
+        with tempfile.TemporaryDirectory() as tmp:
+            old_st = tm._dirs.pop("st", None)
+            try:
+                with patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+                    tm.cmd_prefs_batch([
+                        "govFocusBoost=1",
+                        "watchMaxRam=85",
+                        "governorProfile=proactive",
+                        "ignoredUnknownKey=1",
+                    ])
+                    prefs = tm.read_prefs()
+                    self.assertEqual(prefs.get("govFocusBoost"), True)
+                    self.assertEqual(prefs.get("watchMaxRam"), 85)
+                    self.assertEqual(prefs.get("governorProfile"), "proactive")
+                    self.assertNotIn("ignoredUnknownKey", prefs)
+                    # Undo via __unset__ restores absent keys cleanly.
+                    tm.cmd_prefs_batch(["govFocusBoost=__unset__", "watchMaxRam=__unset__"])
+                    prefs2 = tm.read_prefs()
+                    self.assertNotIn("govFocusBoost", prefs2)
+                    self.assertNotIn("watchMaxRam", prefs2)
+                    self.assertEqual(prefs2.get("governorProfile"), "proactive")
+            finally:
+                st_dir = tm._dirs.pop("st", None)
+                if st_dir is not None:
+                    os.close(st_dir.fd)
+                if old_st is not None:
+                    tm._dirs["st"] = old_st
+
+        # 2. Live cmd_probe emits 10 well-formed recommendations whose reason_codes
+        #    all exist in every language of i18n.json.
+        captured = []
+        with patch.object(tm, "out", side_effect=captured.append):
+            tm.cmd_probe()
+        self.assertEqual(len(captured), 1)
+        payload = captured[0]
+        self.assertGreater(payload["hardware"]["mem_total_mb"], 0)
+        self.assertEqual(len(payload["recommendations"]), 10)
+        import json as _json
+        from pathlib import Path as _Path
+        i18n = _json.loads((_Path(__file__).resolve().parent.parent / "i18n.json").read_text(encoding="utf-8"))
+        for lang, table in i18n.items():
+            for rec in payload["recommendations"]:
+                self.assertIn(rec["reason_code"], table, f"missing {rec['reason_code']} in {lang}")
+
 
 if __name__ == "__main__":
     unittest.main()
