@@ -1,41 +1,42 @@
-# Omarchy Task Manager v0.9 — Direct Install & OS Preview Scripts
+# Omarchy Task Manager v0.9.4 — Direct Install One-Liners
 
-## 1. Stable `main` One-Liner (v0.9.2, 100% Rootless)
+## 1. Stable `main` One-Liner (v0.9.4, 100% Rootless)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/run.sh | sh
 ```
 
-Script: [`run.sh`](run.sh). Installs or updates **Task Manager v0.9.2** from `main`, builds the Rust release engine (`~3.9 MiB` flat RSS, or falls back cleanly to the built-in Python engine with 100% parity), places it on the right section of the Omarchy bar, installs the persistent user-space `+cpu` App Nap drop-in (`~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf`), and reloads the shell. Zero `sudo`.
+Script: [`run.sh`](run.sh). Installs or updates **Task Manager v0.9.4** from `main`, builds the Rust release engine (`~4.3–5.2 MB` flat RSS, or falls back cleanly to the built-in Python engine), places it on the right section of the Omarchy bar, ensures the rootless `+cpu` App Nap drop-in when not already shipped upstream (`omacom/omarchy#22607`), and reloads the shell. Zero `sudo`.
 
-Includes the v0.9.2 zero-fork NDJSON streaming architecture (**0 forks/min** from Quickshell, **2.5×–9.9×** lower daemon CPU), multi-browser `Calm+cpu_busy` governor containment (**2.1×–3.7×** faster heavy SPA open, **2.5×–8.9×** faster click-to-JS, **0.0%** jank across 7 Apple Silicon Lab Macs), FUSE/AppImage `SIGBUS` freeze protection, ZRAM-gated deep thaw (**21.6–39.7 ms**, `0` file refaults), and a 1-click **Lab** badge for optional OS patches.
+### What's New in v0.9.4 (Qualified Across 9 Bare-Metal Machines)
+
+- **Isolated On-Demand NVIDIA NVML `gpu-stream` Helper:** Replaces `600/min` `nvidia-smi` forks with **`0 forks/min`** steady-state, **14.2×** faster GPU polling (`174.6 → 12.3 ms` p50), and **100%** reclaim of the `31 MB` NVML mmap on close (`watch` stays **`~5.1 MB` RSS**).
+- **Zero-Fork Hyprland `[[BATCH]]` FPS Streaming:** Replaces 16-fork `hyprctl` polling with a single JSON-only socket round-trip (**`0 forks/min`**, **`0.13–1.54 ms`** p95 across 7 live-Hyprland hosts, **263×** faster on NODE).
+- **`≤16 GB` ANR Tolerance Cache:** Cuts calm Hyprland ANR IPCs from **`60 → 0.0 /min`** on 8–16 GB Macs and Intel Mac mini (converging to `21 IPC/min`).
+- **Background Browser Tab Calm-Skip & Fast Promotion Restore:** Keeps `can_skip_calm` active with background browser tabs (**`1,058 → 131 ms/min`** = **8.05×** less CPU on NODE, `109 ms/min` 0-tab, `0.0` idle tmpfs writes/min) and restores promoted tabs in **`255 ms`** (M2 Pro) / **`502 ms`** (NODE).
+- **Apple M4 `aurora-g16` Attribution Fix + Cross-Arch DRM:** Restores M4 GPU process attribution (`0 → 16` procs) alongside **`0.43–3.99 ms`** in-process `aurora` and **`3.58 ms`** Intel `i915` DRM streaming (`0` children, `fd_delta = 0`).
+- **Unified `4.00 s` Harmonic Cadence, Multi-Monitor QML Sync & Localized D3cold UI:** Exact `5` closed-card frames / `20 s`, `Shared.js` multi-monitor tab/prefs/GPU history sync, and localized D3cold GPU status across EN/ES/PT/FR/DE.
 
 ---
 
-## 2. Full Stack Preview + Reversible OS Performance Patches (`dev.sh`)
+## 2. `dev` Branch + Merged Upstream Drop-ins Backport (`dev.sh`)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh
 ```
 
-Script: [`dev.sh`](dev.sh). Installs **Task Manager v0.9** (`dev`) plus reversible previews of all companion upstream Omarchy OS patches:
+Script: [`dev.sh`](dev.sh). Tracks `dev` (`v0.9.4`) and backports **only** the two **merged** upstream Omarchy drop-ins if missing on older Omarchy installs (auto-skipped when upstream files are present):
 
-1. **Persistent `+cpu` cgroup v2 controller** ([`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607)) — `~/.config/systemd/user/app-.scope.d/10-omarchy-cpu.conf` (`CPUWeight=100`).
-2. **cgroup v2 `io` delegation** ([`omacom/omarchy#22833`](https://github.com/omacom/omarchy/pull/22833)) — `Delegate=io` on `user@.service` + `IOAccounting=yes` on app scopes (unlocks adaptive `io.max` write throttling: **−50% to −72%** foreground NVMe `fdatasync` latency on Apple Silicon).
-3. **Global `LimitNICE=20` on `user@.service`** ([`omacom/omarchy#23096`](https://github.com/omacom/omarchy/pull/23096)) — unblocks Chromium/Chrome/Brave/Electron background-tab deprioritization (`NI=+5 → NI=0`, **2.1×–30.2×** faster foreground wakeup p50 across 10 Lab Macs; `NI=-1` stays strictly `EPERM`).
-4. **Two-tier `zram` recompression (`lzo-rle` + `zstd`)** ([`omacom/omarchy#22832`](https://github.com/omacom/omarchy/pull/22832)) — on `> 8 GiB` machines with `CONFIG_ZRAM_MULTI_COMP`, adds `compression-algorithm = lzo-rle zstd` and a 15-minute idle-priority recompress timer (auto-skipped on `<= 8 GiB` hosts already on pure `zstd`).
-5. **RAM + PMD-size-aware THP/mTHP boot policy** ([`omacom/omarchy#22929`](https://github.com/omacom/omarchy/pull/22929)) — keeps 4 KiB kernels (`x86_64`) on `madvise`, keeps `< 20 GiB` 16 KiB Macs (`8 / 16 / 18 GB`) strictly `never`, and enables `2048kB + 64kB` mTHP (`madvise`, with 32 MiB PMD `never`) on `>= 20 GiB` 16 KiB Macs (**2.57×–5.99×** faster fault-in, **0** compaction stalls).
-6. **MGLRU runtime guard** — ensures `/sys/kernel/mm/lru_gen/enabled=y` when supported by the running kernel (pairs with [`omacom/omarchy-pkgs#5281`](https://github.com/omacom/omarchy-pkgs/pull/5281)).
+1. **Persistent `+cpu` cgroup v2 controller** ([`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607) — **MERGED**) — user-space `10-omarchy-tm-cpu.conf` (`CPUWeight=100`).
+2. **Global `LimitNICE=20` on `user@.service`** ([`omacom/omarchy#23096`](https://github.com/omacom/omarchy/pull/23096) — **MERGED**) — unblocks Chromium/Electron background-tab deprioritization (`28-omarchy-tm-nice.conf`).
 
-### Safety, Rootless Mode & 1-Line Revert
+*(Closed/rejected upstream PRs `#22833`, `#22832`, and `#22929` have been removed from `dev.sh`. Optional reversible Lab patches remain strictly opt-in inside **Settings → Lab**.)*
 
-- All system preview files use `*-omarchy-tm-*` names (and `/usr/local/bin/`) and auto-skip if the upstream Omarchy unit is already installed — **zero `pacman` conflicts**.
-- **Reboot once** after running so `zram0` picks up `lzo-rle zstd` and `user@.service` activates `Delegate=io` + `LimitNICE=20`.
 - **Rootless mode (no `sudo`):**
   ```sh
   curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh -s -- --rootless
   ```
-- **Revert all OS preview patches cleanly:**
+- **Revert current & legacy OS drop-ins cleanly:**
   ```sh
   curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh -s -- --revert
   ```

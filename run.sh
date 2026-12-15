@@ -1,8 +1,9 @@
 #!/bin/sh
-# Omarchy Task Manager v0.9 — direct rootless one-liner installer/updater.
-# Installs (or updates) Task Manager from main, compiles the Rust engine when
-# cargo is available, places it on the Omarchy bar, adds the user-space +cpu
-# App Nap drop-in, and reloads the Omarchy shell.
+# Omarchy Task Manager v0.9.4 — direct rootless one-liner installer/updater.
+# Installs (or updates) Task Manager v0.9.4 from main, compiles the Rust release
+# engine when cargo is available, places it on the Omarchy bar, ensures the
+# rootless +cpu App Nap drop-in (when not already shipped upstream), and reloads
+# the Omarchy shell.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/run.sh | sh
@@ -13,12 +14,14 @@ REPO="https://github.com/avillagran/omarchy-task-manager"
 PLUGINS_DIR="${HOME}/.config/omarchy/plugins"
 PLUGIN_PATH="${PLUGINS_DIR}/${ID}"
 DROPIN_DIR="${HOME}/.config/systemd/user/app-.scope.d"
-DROPIN_FILE="${DROPIN_DIR}/10-omarchy-cpu.conf"
+DROPIN_FILE="${DROPIN_DIR}/10-omarchy-tm-cpu.conf"
+LEGACY_DROPIN="${DROPIN_DIR}/10-omarchy-cpu.conf"
+UPSTREAM_CPU_CONF="/etc/systemd/user/app-.scope.d/10-omarchy.conf"
 
 for arg in "$@"; do
   case "$arg" in
     -h|--help)
-      sed -n '2,8p' "$0" 2>/dev/null || printf 'Usage: run.sh\n'
+      sed -n '2,9p' "$0" 2>/dev/null || printf 'Usage: run.sh\n'
       exit 0
       ;;
     *)
@@ -42,9 +45,8 @@ if ! command -v omarchy >/dev/null 2>&1; then
   exit 1
 fi
 
-printf '==> 1/3 Installing / updating Task Manager v0.9 (main)...\n'
+printf '==> 1/3 Installing / updating Task Manager v0.9.4 (main)...\n'
 if [ -L "${PLUGIN_PATH}" ]; then
-  # Developer symlink checkout: fast-forward if clean without breaking the link.
   if [ -d "${PLUGIN_PATH}/.git" ]; then
     if git -C "${PLUGIN_PATH}" diff --quiet && git -C "${PLUGIN_PATH}" diff --cached --quiet; then
       git -C "${PLUGIN_PATH}" pull --ff-only || true
@@ -68,23 +70,30 @@ omarchy bar put "${ID}" --section right
 
 ENGINE="python-light"
 if command -v cargo >/dev/null 2>&1 && [ -x "${PLUGIN_PATH}/bin/task-manager-build.sh" ]; then
-  printf '==> 2/3 Building Rust v0.9 engine (release)...\n'
+  printf '==> 2/3 Building Rust v0.9.4 engine (release)...\n'
   if "${PLUGIN_PATH}/bin/task-manager-build.sh"; then
     ENGINE="rust"
   else
     printf 'Warning: Rust build failed; falling back to Python light engine.\n' >&2
   fi
 else
-  printf '==> 2/3 cargo not found — using built-in Python v0.9 engine (100%% parity).\n'
+  printf '==> 2/3 cargo not found — using built-in Python v0.9.4 engine (100%% parity).\n'
 fi
 
-printf '==> 3/3 Enabling persistent +cpu App Nap drop-in and reloading shell...\n'
-mkdir -p "${DROPIN_DIR}"
-TMP_DROPIN="${DROPIN_FILE}.tmp.$$"
-trap 'rm -f "${TMP_DROPIN}"' EXIT
-printf '[Scope]\nCPUWeight=100\n' > "${TMP_DROPIN}"
-mv -f "${TMP_DROPIN}" "${DROPIN_FILE}"
-trap - EXIT
+printf '==> 3/3 Checking +cpu App Nap drop-in and reloading shell...\n'
+if [ -f "${UPSTREAM_CPU_CONF}" ] && grep -Eq '^[[:space:]]*CPUWeight=' "${UPSTREAM_CPU_CONF}" 2>/dev/null; then
+  rm -f "${LEGACY_DROPIN}" "${DROPIN_FILE}"
+  CPU_STATUS="upstream active (${UPSTREAM_CPU_CONF})"
+else
+  mkdir -p "${DROPIN_DIR}"
+  TMP_DROPIN="${DROPIN_FILE}.tmp.$$"
+  trap 'rm -f "${TMP_DROPIN}"' EXIT
+  printf '[Scope]\nCPUWeight=100\n' > "${TMP_DROPIN}"
+  mv -f "${TMP_DROPIN}" "${DROPIN_FILE}"
+  trap - EXIT
+  rm -f "${LEGACY_DROPIN}"
+  CPU_STATUS="active (${DROPIN_FILE})"
+fi
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload 2>/dev/null || true
@@ -96,9 +105,9 @@ elif command -v omarchy-shell >/dev/null 2>&1; then
   omarchy-shell shell reloadPlugins >/dev/null 2>&1 || true
 fi
 
-printf '\n=== Omarchy Task Manager v0.9 ready (rootless) ===\n'
+printf '\n=== Omarchy Task Manager v0.9.4 ready (rootless) ===\n'
 printf '  Plugin : %s (main @ %s)\n' "${ID}" "${SHA}"
 printf '  Engine : %s\n' "${ENGINE}"
-printf '  +cpu   : active (%s)\n' "${DROPIN_FILE}"
-printf '\nWant the reversible OS preview patches too (Delegate=io, LimitNICE=20, two-tier zram, RAM-gated THP/mTHP)?\n'
+printf '  +cpu   : %s\n' "${CPU_STATUS}"
+printf '\nOn older Omarchy installs missing upstream LimitNICE=20 (#23096), run:\n'
 printf '  curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh\n'
