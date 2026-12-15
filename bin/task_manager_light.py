@@ -3727,18 +3727,46 @@ def _same_place(v, rw):
     return (rw["pinned"] and v["pinned"]) or (not rw["pinned"] and not v["pinned"] and v["ws"] == rw["ws"])
 
 
+def _veil_z_in_place(clients_, pos, v, rw, shell):
+    """True when `v` sits in its proper compositor Z-order slot relative to
+    `rw` and sibling real windows (`clients_` is in Hyprland's bottom-to-top
+    `m_windows` order)."""
+    vp = pos.get(v["address"])
+    rp = pos.get(rw["address"])
+    if vp is None or rp is None:
+        return False
+    if rw["fullscreen"]:
+        return vp > rp
+    if not rw["floating"]:
+        return not any(
+            _veil_for(c, shell) is None and _vvisible(c) and c["ws"] == rw["ws"]
+            and c["floating"] and not c["fullscreen"] and not c["pinned"] and i < vp
+            for i, c in enumerate(clients_)
+        )
+    if vp <= rp:
+        return False
+    return not any(
+        c["address"] != rw["address"] and _veil_for(c, shell) is None and _vvisible(c)
+        and c["ws"] == rw["ws"] and c["floating"] and not c["fullscreen"]
+        and c["pinned"] == rw["pinned"] and rp < i < vp
+        for i, c in enumerate(clients_)
+    )
+
+
 def placed_veils(clients_, shell, frozen):
     """target -> veil for real veils (our shell's) over a window we froze and
-    that is still frozen (`frozen`), covering it: rect within 4 px AND same
-    workspace / pin state. Unauthenticated veils or unfrozen targets never
-    appear."""
+    that is still frozen (`frozen`), covering it: rect within 4 px, same
+    workspace / pin state, and proper Z-order. Unauthenticated veils or
+    unfrozen targets never appear."""
+    pos = {c["address"]: i for i, c in enumerate(clients_)}
     out = {}
     for v in clients_:
         t = _veil_for(v, shell) if _vvisible(v) else None
         if t is None or t in out or t not in frozen:
             continue
         rw = next((c for c in clients_ if c["address"] == t and _veil_for(c, shell) is None), None)
-        if rw is not None and not _differs(_rect(v), _rect(rw), 4) and _same_place(v, rw):
+        if (rw is not None and not _differs(_rect(v), _rect(rw), 4)
+                and _same_place(v, rw) and _veil_z_in_place(clients_, pos, v, rw, shell)):
             out[t] = v["address"]
     return out
 
@@ -3800,35 +3828,80 @@ def plan_veil_sync_full(clients_, visible_ws, prev, force_z, shell, frozen):
                          veil_cmd_move(vw["address"], rr[0], rr[1])]
             glued = rr
         nxt["geo"][rw["address"]] = {"veil": vw["address"], "ws": rw["ws"], "rect": glued}
+    pos = {c["address"]: i for i, c in enumerate(clients_)}
     veil_of = {r["address"]: v["address"] for v, r in pairs}
+    moved_or_pinned = {
+        vw["address"] for vw, rw in pairs
+        if (not rw["pinned"] and rw["ws"] != vw["ws"]) or rw["pinned"] != vw["pinned"]
+    }
     ws_end = []
     for ws in sorted({r["ws"] for _, r in pairs if r["ws"] in visible_ws}):
-        on_ws = [c for c in real.values() if _vvisible(c) and c["ws"] == ws]
+        # Keep `on_ws` in exact `clients` (`m_windows`) bottom-to-top Z-order.
+        # Never sort by `focusHistoryID`: under `follow_mouse` or `hl.dsp.focus`,
+        # a buried window can hold fhid=0 while remaining behind another floating
+        # window, which would otherwise raise its veil above the front window.
+        on_ws = [c for c in clients_ if _veil_for(c, shell) is None and _vvisible(c) and c["ws"] == ws]
         # A non-frozen fullscreen window covers the workspace: nothing to stack.
         if any(c["fullscreen"] and c["address"] not in veil_of for c in on_ws):
             continue
         fs_frozen = sorted(v["address"] for v, r in pairs if r["ws"] == ws and r["fullscreen"])
         tiled = sorted(v["address"] for v, r in pairs if r["ws"] == ws and not r["floating"] and not r["fullscreen"])
-        stack = sorted((c for c in on_ws if c["floating"] and not c["fullscreen"]),
-                       key=lambda c: (-c["fhid"], c["address"]))
-        sig = "fs:%s|t:%s|f:" % (",".join(fs_frozen), ",".join(tiled))
-        for c in stack:
-            sig += "%s:%d" % (c["address"], c["fhid"])
+        unpinned_stack = [c for c in on_ws if c["floating"] and not c["fullscreen"] and not c["pinned"]]
+        pinned_stack = [c for c in on_ws if c["floating"] and not c["fullscreen"] and c["pinned"]]
+
+        min_unpinned = pos.get(unpinned_stack[0]["address"]) if unpinned_stack else None
+        tiled_ok = all(
+            v not in moved_or_pinned and v in pos and (min_unpinned is None or pos[v] < min_unpinned)
+            for v in tiled
+        )
+
+        def _stack_ok(stk):
+            for i, c in enumerate(stk):
+                v = veil_of.get(c["address"])
+                if v is None:
+                    continue
+                if v in moved_or_pinned or c["address"] not in pos or v not in pos:
+                    return False
+                cp, vp = pos[c["address"]], pos[v]
+                if vp <= cp:
+                    return False
+                if i + 1 < len(stk):
+                    np = pos.get(stk[i + 1]["address"])
+                    if np is None or vp >= np:
+                        return False
+            return True
+
+        max_real = pos.get(on_ws[-1]["address"]) if on_ws else None
+        fs_ok = all(
+            v not in moved_or_pinned and v in pos and (max_real is None or pos[v] > max_real)
+            for v in fs_frozen
+        )
+        z_ok = tiled_ok and _stack_ok(unpinned_stack) and _stack_ok(pinned_stack) and fs_ok
+
+        sig = "fs:%s|t:%s|u:" % (",".join(fs_frozen), ",".join(tiled))
+        for c in unpinned_stack:
+            sig += c["address"]
             if c["address"] in veil_of:
                 sig += "=" + veil_of[c["address"]]
             sig += ","
-        changed = prev["zsig"].get(ws) != sig
+        sig += "|p:"
+        for c in pinned_stack:
+            sig += c["address"]
+            if c["address"] in veil_of:
+                sig += "=" + veil_of[c["address"]]
+            sig += ","
         nxt["zsig"][ws] = sig
-        if not force_z and not changed:
+        if z_ok and not force_z:
             continue
         cmds += [veil_cmd_z(v, "bottom") for v in tiled]
-        i0 = next((i for i, c in enumerate(stack) if c["address"] in veil_of), None)
-        if i0 is not None:
-            for k, c in enumerate(stack[i0:]):
-                if k > 0:
-                    cmds.append(veil_cmd_z(c["address"], "top"))
-                if c["address"] in veil_of:
-                    cmds.append(veil_cmd_z(veil_of[c["address"]], "top"))
+        for stk in (unpinned_stack, pinned_stack):
+            i0 = next((i for i, c in enumerate(stk) if c["address"] in veil_of), None)
+            if i0 is not None:
+                for k, c in enumerate(stk[i0:]):
+                    if k > 0:
+                        cmds.append(veil_cmd_z(c["address"], "top"))
+                    if c["address"] in veil_of:
+                        cmds.append(veil_cmd_z(veil_of[c["address"]], "top"))
         cmds += [veil_cmd_z(v, "top") for v in fs_frozen]
         ws_end.append((ws, len(cmds)))
     if len(cmds) > VEIL_MAX_COMMANDS:

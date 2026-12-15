@@ -1417,19 +1417,44 @@ def empty():
 
 class VeilSync(unittest.TestCase):
     def test_buried_floating_window_restacks_without_focus_change(self):
-        cs = [win("0xc", 1, True, 2, R), win("0xt", 1, True, 1, [50, 50, 300, 300]),
-              win("0xg", 1, True, 0, [60, 60, 300, 300]), veil("0xv", "0xc", 1, R)]
-        cmds, nxt, placed = plan(cs, [1], empty(), False)
+        misplaced = [win("0xc", 1, True, 2, R), win("0xt", 1, True, 1, [50, 50, 300, 300]),
+                     win("0xg", 1, True, 0, [60, 60, 300, 300]), veil("0xv", "0xc", 1, R)]
+        cmds, nxt, placed = plan(misplaced, [1], empty(), False)
         self.assertEqual(cmds, [z("0xv", "top"), z("0xt", "top"), z("0xg", "top")])
-        self.assertEqual(placed, ["0xc"])
-        self.assertEqual(plan(cs, [1], nxt, False)[0], [])
-        forced = plan(cs, [1], nxt, True)[0]
+        self.assertEqual(placed, [])
+        # Still misplaced -> self-heals even without --force-z.
+        self.assertEqual(plan(misplaced, [1], nxt, False)[0],
+                         [z("0xv", "top"), z("0xt", "top"), z("0xg", "top")])
+        stacked = [win("0xc", 1, True, 2, R), veil("0xv", "0xc", 1, R),
+                   win("0xt", 1, True, 1, [50, 50, 300, 300]), win("0xg", 1, True, 0, [60, 60, 300, 300])]
+        again, nxt2, placed2 = plan(stacked, [1], nxt, False)
+        self.assertEqual(again, [])
+        self.assertEqual(placed2, ["0xc"])
+        forced = plan(stacked, [1], nxt2, True)[0]
         self.assertEqual(len(forced), 3)
         self.assertTrue(all("focus" not in c for c in forced))
 
+    def test_buried_window_focused_via_follow_mouse_never_raises_veil_over_front_window(self):
+        # Chrome (0xc) is behind T3Code (0xt) in m_windows, yet holds fhid=0.
+        misplaced = [win("0xc", 1, True, 0, R), win("0xt", 1, True, 1, [50, 50, 300, 300]),
+                     veil("0xv", "0xc", 1, R)]
+        cmds, _, placed = plan(misplaced, [1], empty(), False)
+        self.assertEqual(cmds, [z("0xv", "top"), z("0xt", "top")])
+        self.assertEqual(placed, [])
+        stacked = [win("0xc", 1, True, 0, R), veil("0xv", "0xc", 1, R),
+                   win("0xt", 1, True, 1, [50, 50, 300, 300])]
+        steady, _, placed_ok = plan(stacked, [1], empty(), False)
+        self.assertEqual(steady, [])
+        self.assertEqual(placed_ok, ["0xc"])
+
     def test_tiled_veils_go_under_every_floating_window(self):
         cs = [win("0xa", 2, False, 3, R), win("0xf", 2, True, 0, [10, 10, 200, 200]), veil("0xva", "0xa", 2, R)]
-        self.assertEqual(plan(cs, [2], empty(), False)[0], [z("0xva", "bottom")])
+        cmds, _, placed = plan(cs, [2], empty(), False)
+        self.assertEqual(cmds, [z("0xva", "bottom")])
+        self.assertEqual(placed, [])
+        settled = [veil("0xva", "0xa", 2, R), win("0xa", 2, False, 3, R), win("0xf", 2, True, 0, [10, 10, 200, 200])]
+        cmds2, _, placed2 = plan(settled, [2], empty(), False)
+        self.assertEqual((cmds2, placed2), ([], ["0xa"]))
 
     def test_interleaved_frozen_windows(self):
         cs = [win("0xa", 1, True, 3, R), win("0xb", 1, True, 2, R), win("0xc", 1, True, 1, R),
@@ -1437,7 +1462,9 @@ class VeilSync(unittest.TestCase):
         self.assertEqual(plan(cs, [1], empty(), False)[0],
                          [z("0x1a", "top"), z("0xb", "top"), z("0xc", "top"), z("0x1c", "top"), z("0xd", "top")])
         cs = [win("0xb", 1, True, 1, R), win("0xa", 1, True, 0, R), veil("0x1a", "0xa", 1, R)]
-        self.assertEqual(plan(cs, [1], empty(), False)[0], [z("0x1a", "top")])
+        self.assertEqual(plan(cs, [1], empty(), False)[0], [])
+        raised = [win("0xb", 1, True, 1, R), veil("0x1a", "0xa", 1, R), win("0xa", 1, True, 0, R)]
+        self.assertEqual(plan(raised, [1], empty(), False)[0], [z("0x1a", "top")])
 
     def test_hidden_workspaces_and_fullscreen_are_not_stacked(self):
         cs = [win("0xa", 3, True, 0, R), veil("0x1a", "0xa", 3, R)]
@@ -1459,7 +1486,7 @@ class VeilSync(unittest.TestCase):
         self.assertEqual([c["fullscreen"] for c in cs], [False, True, True, False])
         # A MAXIMIZED unfrozen window does not hide the floating veil's stack.
         mx = win("0xe1", 1, False, 0, [0, 0, 1920, 1080], fullscreen=cs[0]["fullscreen"])
-        cs = [mx, win("0xb", 1, True, 1, R), win("0xa", 1, True, 2, R), veil("0x1a", "0xa", 1, R)]
+        cs = [mx, win("0xa", 1, True, 2, R), win("0xb", 1, True, 1, R), veil("0x1a", "0xa", 1, R)]
         self.assertEqual(plan(cs, [1], empty(), True)[0], [z("0x1a", "top"), z("0xb", "top")])
 
     def test_veil_follows_window_workspace_and_pin(self):
@@ -1525,7 +1552,8 @@ class VeilSync(unittest.TestCase):
         self.assertNotIn(1, kept["zsig"])
         self.assertEqual(kept["geo"], enforced["geo"])
         self.assertTrue(tm.plan_veil_sync_full(cs, [1], kept, False, {SHELL}, frozen)["cmds"])
-        self.assertFalse(tm.plan_veil_sync_full(cs, [1], enforced, False, {SHELL}, frozen)["cmds"])
+        stacked = [win("0xc", 1, True, 2, R), veil("0xv", "0xc", 1, R), win("0xt", 1, True, 1, [50, 50, 300, 300])]
+        self.assertFalse(tm.plan_veil_sync_full(stacked, [1], enforced, False, {SHELL}, frozen)["cmds"])
         # cmd_veil_sync: the failed forced batch saves the invalidated state.
         raw = [{"address": "0xc", "pid": 100, "at": R[:2], "size": R[2:], "workspace": {"id": 1},
                 "floating": True, "focusHistoryID": 2},
@@ -1622,11 +1650,12 @@ class VeilSync(unittest.TestCase):
         self.assertEqual(set(outs[0]), {"placed", "placed_veils", "commands"})
         self.assertEqual(outs[0]["commands"], 2)
 
-    def test_signature_changes_with_focus_and_new_veils(self):
-        base = [win("0xc", 1, True, 1, R), win("0xt", 1, True, 0, R), veil("0xv", "0xc", 1, R)]
-        s1 = plan(base, [1], empty(), False)[1]
-        flipped = [win("0xc", 1, True, 0, R), win("0xt", 1, True, 1, R), veil("0xv", "0xc", 1, R)]
-        self.assertEqual(plan(flipped, [1], s1, False)[0], [z("0xv", "top")])
+    def test_signature_changes_with_zorder_and_new_veils(self):
+        base = [win("0xc", 1, True, 1, R), veil("0xv", "0xc", 1, R), win("0xt", 1, True, 0, R)]
+        cmds0, s1, _ = plan(base, [1], empty(), False)
+        self.assertEqual(cmds0, [])
+        raised = [veil("0xv", "0xc", 1, R), win("0xt", 1, True, 1, R), win("0xc", 1, True, 0, R)]
+        self.assertEqual(plan(raised, [1], s1, False)[0], [z("0xv", "top")])
         renewed = [win("0xc", 1, True, 1, R), win("0xt", 1, True, 0, R), veil("0xw", "0xc", 1, R)]
         self.assertEqual(plan(renewed, [1], s1, False)[0], [z("0xw", "top"), z("0xt", "top")])
 
