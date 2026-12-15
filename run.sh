@@ -1,6 +1,6 @@
 #!/bin/sh
-# Omarchy Task Manager v0.9.4 — direct rootless one-liner installer/updater.
-# Installs (or updates) Task Manager v0.9.4 from main, compiles the Rust release
+# Omarchy Task Manager v0.9.5 — direct rootless one-liner installer/updater.
+# Installs (or updates) Task Manager v0.9.5 from main, compiles the Rust release
 # engine when cargo is available, places it on the Omarchy bar, ensures the
 # rootless +cpu App Nap drop-in (when not already shipped upstream), and reloads
 # the Omarchy shell.
@@ -45,7 +45,7 @@ if ! command -v omarchy >/dev/null 2>&1; then
   exit 1
 fi
 
-printf '==> 1/3 Installing / updating Task Manager v0.9.4 (main)...\n'
+printf '==> 1/3 Installing / updating Task Manager v0.9.5 (main)...\n'
 if [ -L "${PLUGIN_PATH}" ]; then
   if [ -d "${PLUGIN_PATH}/.git" ]; then
     if git -C "${PLUGIN_PATH}" diff --quiet && git -C "${PLUGIN_PATH}" diff --cached --quiet; then
@@ -70,14 +70,14 @@ omarchy bar put "${ID}" --section right
 
 ENGINE="python-light"
 if command -v cargo >/dev/null 2>&1 && [ -x "${PLUGIN_PATH}/bin/task-manager-build.sh" ]; then
-  printf '==> 2/3 Building Rust v0.9.4 engine (release)...\n'
+  printf '==> 2/3 Building Rust v0.9.5 engine (release)...\n'
   if "${PLUGIN_PATH}/bin/task-manager-build.sh"; then
     ENGINE="rust"
   else
     printf 'Warning: Rust build failed; falling back to Python light engine.\n' >&2
   fi
 else
-  printf '==> 2/3 cargo not found — using built-in Python v0.9.4 engine (100%% parity).\n'
+  printf '==> 2/3 cargo not found — using built-in Python v0.9.5 engine (100%% parity).\n'
 fi
 
 printf '==> 3/3 Checking +cpu App Nap drop-in and reloading shell...\n'
@@ -105,7 +105,7 @@ elif command -v omarchy-shell >/dev/null 2>&1; then
   omarchy-shell shell reloadPlugins >/dev/null 2>&1 || true
 fi
 
-printf '\n=== Omarchy Task Manager v0.9.4 ready (rootless) ===\n'
+printf '\n=== Omarchy Task Manager v0.9.5 ready (rootless) ===\n'
 printf '  Plugin : %s (main @ %s)\n' "${ID}" "${SHA}"
 printf '  Engine : %s\n' "${ENGINE}"
 printf '  +cpu   : %s\n' "${CPU_STATUS}"

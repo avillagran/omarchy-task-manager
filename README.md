@@ -1,15 +1,17 @@
-# Omarchy Task Manager v0.9.4 — Direct Install One-Liners
+# Omarchy Task Manager v0.9.5 — Direct Install One-Liners
 
-## 1. Stable `main` One-Liner (v0.9.4, 100% Rootless)
+## 1. Stable `main` One-Liner (v0.9.5, 100% Rootless)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/run.sh | sh
 ```
 
-Script: [`run.sh`](run.sh). Installs or updates **Task Manager v0.9.4** from `main`, builds the Rust release engine (`~4.3–5.2 MB` flat RSS, or falls back cleanly to the built-in Python engine), places it on the right section of the Omarchy bar, ensures the rootless `+cpu` App Nap drop-in when not already shipped upstream (`omacom/omarchy#22607`), and reloads the shell. Zero `sudo`.
+Script: [`run.sh`](run.sh). Installs or updates **Task Manager v0.9.5** from `main`, builds the Rust release engine (`~4.3–5.2 MB` flat RSS, or falls back cleanly to the built-in Python engine), places it on the right section of the Omarchy bar, ensures the rootless `+cpu` App Nap drop-in when not already shipped upstream (`omacom/omarchy#22607`), and reloads the shell. Zero `sudo`.
 
-### What's New in v0.9.4 (Qualified Across 9 Bare-Metal Machines)
+### What's New in v0.9.5 (Qualified Across 9 Bare-Metal Machines)
 
+- **Deterministic Hardware Check & Auto-Configure (`task-manager probe`):** Instant (`~3 ms` Rust / `~28 ms` Python) 100% rootless hardware & kernel syscall verifier inside **Settings → Lab** with transparent **Current → Recommended** preview, manual-override protection, atomic **Apply**, and exact **Undo** (`prefs-batch`).
+- **Linux `timerslack_ns` Procfs Fix & `>=4P` Slice Guard:** Fixes `/proc/<tid>/timerslack_ns` coalescing on Chromium/Electron UserNS renderers and guards `2.0 ms` EEVDF slices on `<=2P` fanless chips.
 - **Isolated On-Demand NVIDIA NVML `gpu-stream` Helper:** Replaces `600/min` `nvidia-smi` forks with **`0 forks/min`** steady-state, **14.2×** faster GPU polling (`174.6 → 12.3 ms` p50), and **100%** reclaim of the `31 MB` NVML mmap on close (`watch` stays **`~5.1 MB` RSS**).
 - **Zero-Fork Hyprland `[[BATCH]]` FPS Streaming:** Replaces 16-fork `hyprctl` polling with a single JSON-only socket round-trip (**`0 forks/min`**, **`0.13–1.54 ms`** p95 across 7 live-Hyprland hosts, **263×** faster on NODE).
 - **`≤16 GB` ANR Tolerance Cache:** Cuts calm Hyprland ANR IPCs from **`60 → 0.0 /min`** on 8–16 GB Macs and Intel Mac mini (converging to `21 IPC/min`).
@@ -25,7 +27,7 @@ Script: [`run.sh`](run.sh). Installs or updates **Task Manager v0.9.4** from `ma
 curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-task-manager/install/dev.sh | sh
 ```
 
-Script: [`dev.sh`](dev.sh). Tracks `dev` (`v0.9.4`) and backports **only** the two **merged** upstream Omarchy drop-ins if missing on older Omarchy installs (auto-skipped when upstream files are present):
+Script: [`dev.sh`](dev.sh). Tracks `dev` (`v0.9.5`) and backports **only** the two **merged** upstream Omarchy drop-ins if missing on older Omarchy installs (auto-skipped when upstream files are present):
 
 1. **Persistent `+cpu` cgroup v2 controller** ([`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607) — **MERGED**) — user-space `10-omarchy-tm-cpu.conf` (`CPUWeight=100`).
 2. **Global `LimitNICE=20` on `user@.service`** ([`omacom/omarchy#23096`](https://github.com/omacom/omarchy/pull/23096) — **MERGED**) — unblocks Chromium/Electron background-tab deprioritization (`28-omarchy-tm-nice.conf`).
