@@ -121,8 +121,8 @@ You can move or adjust the widget later from Omarchy shell bar settings.
 Everything runs rootless out of the box — the memory governor scales to your
 machine's RAM and CPU topology (including 8 GB / ≤ 2 P-core fanless chips) and
 enables `+cpu` weights in `app-graphical.slice` at runtime. *(Upstream Omarchy
-defaults are tracked in [`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607)
-and [`omacom/omarchy-pkgs#5281`](https://github.com/omacom/omarchy-pkgs/pull/5281).)*
+defaults shipped in [`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607)
+and [`omacom/omarchy#23096`](https://github.com/omacom/omarchy/pull/23096).)*
 
 The plugin ships **source only**, no prebuilt binary, and two engines that
 speak the same commands and JSON:
@@ -147,10 +147,10 @@ light engine and the gear panel says why. Nothing is downloaded.
 ### Optional System Patches & Built-in Updates (all inside the widget)
 
 - **100% rootless out of the box:** the closed-loop memory governor, App Nap CPU QoS, rootless Disk I/O QoS (`ioprio_set`), per-TID timerslack coalescing, Auto Frame-Guard, opt-in Focus Boost (EEVDF `2.0 ms` + hybrid UI `uclamp_min`), multi-GPU telemetry, and Compositor FPS lab all run with **zero `sudo`**.
-- **In-app System Patches (`Settings → Lab → System patches`):** shows live status badges (`✓` active, `↻` installed pending reboot, `○` missing) for the persistent `+cpu` user drop-in (no `sudo`, [`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607)) and optional reversible OS drop-ins (transparent interactive `sudo` via local auditable `bin/task-manager-os-setup.sh`, zero `curl | sh`):
-  - **`+io` (`Delegate=io` + `IOAccounting=yes`)** — unlocks rootless adaptive `io.max` write caps ([`omacom/omarchy#22833`](https://github.com/omacom/omarchy/pull/22833)).
-  - **Two-tier `zram` (`lzo-rle + zstd` 15-min recompress timer)** on `> 8 GiB` hosts with `CONFIG_ZRAM_MULTI_COMP` ([`omacom/omarchy#22832`](https://github.com/omacom/omarchy/pull/22832)).
-  - **RAM & PMD-size-aware THP/mTHP policy** ([`omacom/omarchy#22929`](https://github.com/omacom/omarchy/pull/22929)) and **MGLRU runtime guard** — automatically hidden (`na`) if the running kernel does not expose those sysfs knobs yet (kernel-side flags are tracked in [`omacom/omarchy-pkgs#5281`](https://github.com/omacom/omarchy-pkgs/pull/5281) and [`omacom/omarchy-pkgs#1396`](https://github.com/omacom/omarchy-pkgs/pull/1396)).
+- **In-app System Patches (`Settings → Lab → System patches`):** shows live status badges (`✓` active, `↻` installed pending reboot, `○` missing) for the persistent `+cpu` user drop-in (no `sudo`; auto-detected when shipped upstream in `/etc/systemd/user/app-.scope.d/10-omarchy.conf`), `+nice` (`LimitNICE=20`, upstreamed in [`omacom/omarchy#23096`](https://github.com/omacom/omarchy/pull/23096)), and optional reversible OS drop-ins (transparent interactive `sudo` via local auditable `bin/task-manager-os-setup.sh`, zero `curl | sh`):
+  - **`+io` (`Delegate=io` + `IOAccounting=yes`)** — unlocks rootless adaptive `io.max` write caps.
+  - **Two-tier `zram` (`lzo-rle + zstd` 15-min recompress timer)** on `> 8 GiB` hosts with `CONFIG_ZRAM_MULTI_COMP`.
+  - **RAM & PMD-size-aware THP/mTHP policy** (auto-skips on 2 MiB PMD hosts already using upstream `/etc/tmpfiles.d/omarchy-thp.conf`) and **MGLRU runtime guard** — automatically hidden (`na`) if the running kernel does not expose those sysfs knobs yet.
   - Every system file uses `*-omarchy-tm-*` names (auto-skips when the upstream Omarchy unit is present, zero `pacman` conflicts) and can be removed cleanly anytime via **Revert**.
 - **Automatic release notifications & 1-click updates:** `bin/task-manager-update-check.py` checks `main/manifest.json` once every 4 hours with `ETag`/`304` (configurable in `Settings → General`), sends **at most one** desktop notification per new release, and shows a persistent **Update** button inside the card that runs `omarchy-plugin-update io.github.avillagran.omarchy-task-manager --yes` directly in-app without opening a diff pager.
 

@@ -39,15 +39,20 @@ MGLRU_FILE="${TM_OS_MGLRU_FILE:-/sys/kernel/mm/lru_gen/enabled}"
 PROC_LIMITS="${TM_OS_PROC_LIMITS:-/proc/self/limits}"
 
 USER_SCOPE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/app-.scope.d"
-USER_CPU_CONF="${USER_SCOPE_DIR}/10-omarchy-cpu.conf"
-USER_IO_CONF="${USER_SCOPE_DIR}/20-omarchy-io.conf"
+USER_CPU_CONF="${USER_SCOPE_DIR}/10-omarchy-tm-cpu.conf"
+USER_IO_CONF="${USER_SCOPE_DIR}/20-omarchy-tm-io.conf"
+LEGACY_USER_CPU_CONF="${USER_SCOPE_DIR}/10-omarchy-cpu.conf"
+LEGACY_USER_IO_CONF="${USER_SCOPE_DIR}/20-omarchy-io.conf"
 
-UPSTREAM_USER_CPU="${SYS_ROOT}/usr/lib/systemd/user/app-.scope.d/10-omarchy-cpu.conf"
+UPSTREAM_USER_CPU_ETC="${SYS_ROOT}/etc/systemd/user/app-.scope.d/10-omarchy.conf"
+UPSTREAM_USER_CPU_LIB="${SYS_ROOT}/usr/lib/systemd/user/app-.scope.d/10-omarchy.conf"
+UPSTREAM_USER_CPU_LEGACY="${SYS_ROOT}/usr/lib/systemd/user/app-.scope.d/10-omarchy-cpu.conf"
 UPSTREAM_SYS_IO="${SYS_ROOT}/etc/systemd/system/user@.service.d/25-omarchy-io.conf"
 UPSTREAM_SYS_NICE="${SYS_ROOT}/etc/systemd/system/user@.service.d/28-omarchy-nice.conf"
 UPSTREAM_ZRAM_TMR="${SYS_ROOT}/etc/systemd/system/omarchy-zram-recompress.timer"
 UPSTREAM_ZRAM_LOW="${SYS_ROOT}/etc/systemd/zram-generator.conf.d/95-omarchy-low-memory.conf"
 UPSTREAM_THP_SVC="${SYS_ROOT}/etc/systemd/system/omarchy-thp.service"
+UPSTREAM_THP_TMPFILES="${SYS_ROOT}/etc/tmpfiles.d/omarchy-thp.conf"
 
 SYS_IO_CONF="${SYS_ROOT}/etc/systemd/system/user@.service.d/26-omarchy-tm-io.conf"
 SYS_NICE_CONF="${SYS_ROOT}/etc/systemd/system/user@.service.d/28-omarchy-tm-nice.conf"
@@ -67,8 +72,15 @@ detect_status() {
   fi
   [[ $MEM_KIB =~ ^[0-9]+$ ]] || MEM_KIB=0
 
-  # 1. +cpu user drop-in (rootless)
-  if [[ -f $USER_CPU_CONF || -f $UPSTREAM_USER_CPU ]]; then
+  # 1. +cpu user drop-in (rootless; shipped upstream in /etc/systemd/user/app-.scope.d/10-omarchy.conf via #22607)
+  local upstream_cpu=0
+  for cf in "$UPSTREAM_USER_CPU_ETC" "$UPSTREAM_USER_CPU_LIB" "$UPSTREAM_USER_CPU_LEGACY"; do
+    if [[ -f $cf ]] && grep -Eq '^[[:space:]]*CPUWeight=' "$cf" 2>/dev/null; then
+      upstream_cpu=1
+      break
+    fi
+  done
+  if (( upstream_cpu )) || [[ -f $USER_CPU_CONF || -f $LEGACY_USER_CPU_CONF ]]; then
     ST_CPU="active"
   else
     ST_CPU="missing"
@@ -79,7 +91,7 @@ detect_status() {
   if [[ -r $CGROUP_CTRL ]] && grep -qw io "$CGROUP_CTRL" 2>/dev/null; then
     io_live=1
   fi
-  if (( io_live )) && [[ -f $UPSTREAM_SYS_IO || ( -f $SYS_IO_CONF && -f $USER_IO_CONF ) ]]; then
+  if (( io_live )) && [[ -f $UPSTREAM_SYS_IO || ( -f $SYS_IO_CONF && ( -f $USER_IO_CONF || -f $LEGACY_USER_IO_CONF ) ) ]]; then
     ST_IO="active"
   elif [[ -f $UPSTREAM_SYS_IO ]]; then
     ST_IO="active"
@@ -107,10 +119,25 @@ detect_status() {
   fi
 
   # 4. RAM + PMD-size-aware THP/mTHP policy
+  # Upstream Omarchy ships /etc/tmpfiles.d/omarchy-thp.conf (enabled=madvise,
+  # defrag=defer, khugepaged/defrag=0). On standard 2 MiB PMD kernels that
+  # matches our policy, so only offer the override on >2 MiB PMD (16K page) kernels
+  # or hosts missing upstream THP config.
   if [[ ! -e $THP_SYSFS/enabled ]]; then
     ST_THP="na"
   elif [[ -f $UPSTREAM_THP_SVC || -f $SYS_THP_SVC ]]; then
     ST_THP="active"
+  elif [[ -f $UPSTREAM_THP_TMPFILES ]]; then
+    local pmd_b=0
+    if [[ -r $THP_SYSFS/hpage_pmd_size ]]; then
+      read -r pmd_b <"$THP_SYSFS/hpage_pmd_size" 2>/dev/null || true
+    fi
+    [[ $pmd_b =~ ^[0-9]+$ ]] || pmd_b=0
+    if (( pmd_b > 0 && pmd_b <= 2097152 )) && grep -q '\[madvise\]' "$THP_SYSFS/enabled" 2>/dev/null; then
+      ST_THP="active"
+    else
+      ST_THP="missing"
+    fi
   else
     ST_THP="missing"
   fi
@@ -151,7 +178,7 @@ detect_status() {
   done
 
   TM_INSTALLED_COUNT=0
-  for f in "$USER_CPU_CONF" "$USER_IO_CONF" "$SYS_IO_CONF" "$SYS_NICE_CONF" "$SYS_ZRAM_CONF" "$SYS_THP_SVC" "$SYS_MGLRU_CONF"; do
+  for f in "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "$USER_IO_CONF" "$LEGACY_USER_IO_CONF" "$SYS_IO_CONF" "$SYS_NICE_CONF" "$SYS_ZRAM_CONF" "$SYS_ZRAM_BIN" "$SYS_ZRAM_SVC" "$SYS_ZRAM_TMR" "$SYS_THP_BIN" "$SYS_THP_SVC" "$SYS_THP_DROPIN" "$SYS_MGLRU_CONF"; do
     [[ -f $f ]] && TM_INSTALLED_COUNT=$((TM_INSTALLED_COUNT + 1))
   done
 
@@ -222,7 +249,7 @@ if [[ $action == "revert" ]]; then
       "Task Manager — Annuler les correctifs système optionnels" \
       "Task Manager — Optionale System-Patches rückgängig machen"
   echo
-  for f in "$USER_CPU_CONF" "$USER_IO_CONF" "$SYS_IO_CONF" "$SYS_NICE_CONF" "$SYS_ZRAM_CONF" "$SYS_ZRAM_BIN" "$SYS_ZRAM_SVC" "$SYS_ZRAM_TMR" "$SYS_THP_BIN" "$SYS_THP_SVC" "$SYS_THP_DROPIN" "$SYS_MGLRU_CONF"; do
+  for f in "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "$USER_IO_CONF" "$LEGACY_USER_IO_CONF" "$SYS_IO_CONF" "$SYS_NICE_CONF" "$SYS_ZRAM_CONF" "$SYS_ZRAM_BIN" "$SYS_ZRAM_SVC" "$SYS_ZRAM_TMR" "$SYS_THP_BIN" "$SYS_THP_SVC" "$SYS_THP_DROPIN" "$SYS_MGLRU_CONF"; do
     [[ -f $f ]] && printf '  - %s\n' "$f"
   done
 
@@ -234,7 +261,7 @@ if [[ $action == "revert" ]]; then
     exit 0
   fi
 
-  rm -f "$USER_CPU_CONF" "$USER_IO_CONF"
+  rm -f "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "$USER_IO_CONF" "$LEGACY_USER_IO_CONF"
   local_has_sys=0
   for f in "$SYS_IO_CONF" "$SYS_NICE_CONF" "$SYS_ZRAM_CONF" "$SYS_ZRAM_BIN" "$SYS_ZRAM_SVC" "$SYS_ZRAM_TMR" "$SYS_THP_BIN" "$SYS_THP_SVC" "$SYS_THP_DROPIN" "$SYS_MGLRU_CONF"; do
     [[ -f $f ]] && local_has_sys=1
@@ -335,7 +362,7 @@ if (( NEED_SUDO )); then
 
   if [[ $ST_IO == "missing" ]]; then
     write_root_file "$SYS_IO_CONF" 0644 <<'EOF'
-# Preview drop-in for omacom/omarchy#22833 (reversible from Task Manager Settings).
+# Optional Task Manager drop-in: delegate +io to user session (reversible from Settings).
 [Service]
 Delegate=io
 EOF
@@ -345,8 +372,8 @@ EOF
 
   if [[ $ST_NICE == "missing" ]]; then
     write_root_file "$SYS_NICE_CONF" 0644 <<'EOF'
-# Preview drop-in: allow user session apps (Chromium/Electron) to drop
-# background tabs to nice +5 and restore back to nice 0 (reversible from Settings).
+# Optional drop-in (upstreamed in omacom/omarchy#23096): allow user session apps
+# (Chromium/Electron) to lower background tabs to nice +5 and restore to nice 0.
 [Service]
 LimitNICE=20
 EOF
@@ -356,7 +383,7 @@ EOF
 
   if [[ $ST_ZRAM == "missing" ]]; then
     write_root_file "$SYS_ZRAM_CONF" 0644 <<'EOF'
-# Preview drop-in for omacom/omarchy#22832 (reversible from Task Manager Settings).
+# Optional Task Manager drop-in: two-tier zram (lzo-rle primary + zstd recompress).
 [zram0]
 compression-algorithm = lzo-rle zstd
 EOF
@@ -516,11 +543,11 @@ fi
 
 echo
 if (( REBOOT_NOTE )); then
-  say "Done! Reboot once so +io delegation and two-tier zram activate." \
-      "¡Listo! Reinicia una vez para activar la delegación +io y zram en dos niveles." \
-      "Pronto! Reinicie uma vez para ativar a delegação +io e o zram em dois níveis." \
-      "Terminé ! Redémarrez une fois pour activer la délégation +io et zram à deux niveaux." \
-      "Fertig! Einmal neu starten, damit +io-Delegation und zweistufiges zram aktiv werden."
+  say "Done! Reboot once so +io delegation, +nice LimitNICE=20, and two-tier zram activate." \
+      "¡Listo! Reinicia una vez para activar la delegación +io, +nice LimitNICE=20 y zram en dos niveles." \
+      "Pronto! Reinicie uma vez para ativar a delegação +io, +nice LimitNICE=20 e o zram em dois níveis." \
+      "Terminé ! Redémarrez une fois pour activer la délégation +io, +nice LimitNICE=20 et zram à deux niveaux." \
+      "Fertig! Einmal neu starten, damit +io-Delegation, +nice LimitNICE=20 und zweistufiges zram aktiv werden."
 else
   say "Done! All selected system patches are active." \
       "¡Listo! Todos los parches seleccionados ya están activos." \

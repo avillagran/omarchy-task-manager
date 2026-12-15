@@ -619,20 +619,82 @@ fn drm_family_kb(pids: &[u64]) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
+/// Cross-namespace check (2 s TTL) for whether any active FUSE connection exists
+/// on the host (`/sys/fs/fuse/connections` reflects all mount namespaces).
+fn host_has_fuse_connection() -> bool {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+    if let Ok(g) = CACHE.lock() {
+        if let Some((at, val)) = *g {
+            if at.elapsed() < std::time::Duration::from_secs(2) {
+                return val;
+            }
+        }
+    }
+    let has = {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata("/sys/fs/fuse/connections"), fs::metadata("/sys/fs/fuse")) {
+            (Ok(cm), Ok(pm)) if cm.dev() != pm.dev() => match fs::read_dir("/sys/fs/fuse/connections") {
+                Ok(mut rd) => rd.next().is_some(),
+                Err(_) => true,
+            },
+            // fusectl not mounted (same st_dev as parent sysfs dir) or unreadable: stay conservative.
+            _ => true,
+        }
+    };
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((std::time::Instant::now(), has));
+    }
+    has
+}
+
 /// True when any process in `pids` holds `/dev/fuse` open (e.g. an AppImage
 /// FUSE runtime daemon, `rclone`, `squashfuse`) — freezing or throttling such
 /// a cgroup can stall or abort FUSE reads and cause `SIGBUS` (`BUS_ADRERR`).
+/// Memoized per `(pid, starttime)` for 30 s so repeated governor/state ticks
+/// skip redundant `/proc/<pid>/fd/*` `readlink` storms even when portals or
+/// AppImages keep FUSE connections active.
 pub(crate) fn scope_has_fuse(pids: &[u64]) -> bool {
+    if !host_has_fuse_connection() {
+        return false;
+    }
+    static FUSE_MEMO: std::sync::Mutex<BTreeMap<(u64, u64), (std::time::Instant, bool)>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let now = std::time::Instant::now();
     for &pid in pids.iter().take(64) {
-        let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-            continue;
-        };
-        for ent in rd.flatten() {
-            if let Ok(target) = fs::read_link(ent.path()) {
-                if target == std::path::Path::new("/dev/fuse") {
-                    return true;
+        let key = start_time(pid).map(|st| (pid, st));
+        if let Some(k) = key {
+            if let Ok(g) = FUSE_MEMO.lock() {
+                if let Some(&(at, val)) = g.get(&k) {
+                    if now.duration_since(at) < std::time::Duration::from_secs(30) {
+                        if val {
+                            return true;
+                        }
+                        continue;
+                    }
                 }
             }
+        }
+        let mut found = false;
+        if let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) {
+            for ent in rd.flatten().take(1024) {
+                if let Ok(target) = fs::read_link(ent.path()) {
+                    if target == std::path::Path::new("/dev/fuse") {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(k) = key {
+            if let Ok(mut g) = FUSE_MEMO.lock() {
+                if g.len() > 2048 {
+                    g.retain(|_, (at, _)| now.duration_since(*at) < std::time::Duration::from_secs(30));
+                }
+                g.insert(k, (now, found));
+            }
+        }
+        if found {
+            return true;
         }
     }
     false
@@ -755,6 +817,14 @@ const PSS_RSS_DELTA_KB: u64 = 16 * 1024;
 const PSS_SMALL_SHARED_KB: u64 = 4 * 1024;
 const PSS_REFRESH_BUDGET: usize = 16;
 
+/// True when a process holds a massive sparse virtual reservation (e.g. CUDA
+/// UVA reserving >8 GiB VmSize for a <1 GiB RSS Python process), where reading
+/// `/proc/PID/smaps_rollup` can stall 25-50 ms under `mmap_read_lock`.
+fn sparse_uva_pid(vsize_pages: u64, rss_kb: u64) -> bool {
+    let vsize_kb = vsize_pages.saturating_mul(page_size_kb());
+    vsize_kb > 8 * 1024 * 1024 && vsize_kb > rss_kb.saturating_mul(8)
+}
+
 impl PssCache {
     fn load() -> Self {
         let now_s = std::time::SystemTime::now()
@@ -832,12 +902,15 @@ impl PssCache {
     /// by a prior `smaps_rollup` sample, or `None` when completely uncached and
     /// budget is exhausted (so caller preserves `family_mem_kb_from` DRM shmem dedup).
     fn estimate_pss_kb(&mut self, pid: u64, allow_refresh: bool) -> Option<u64> {
-        let (rss, shr) = statm_kb(pid)?;
+        let (vsize_pages, rss, shr) = statm_raw(pid)?;
         if rss == 0 {
             return Some(0);
         }
         if shr <= PSS_SMALL_SHARED_KB {
             return Some(rss);
+        }
+        if sparse_uva_pid(vsize_pages, rss) {
+            return None;
         }
         let st = start_time(pid).unwrap_or(0);
         let key = format!("{pid}:{st}");
@@ -868,7 +941,7 @@ fn family_mem_kb_cached(pids: &[u64], drm_kb: u64, cache: &mut PssCache) -> u64 
     let mut results: Vec<Option<u64>> = vec![None; pids.len()];
     let mut stale_idxs: Vec<usize> = Vec::new();
     for (i, &p) in pids.iter().enumerate() {
-        let Some((rss, shr)) = statm_kb(p) else {
+        let Some((vsize_pages, rss, shr)) = statm_raw(p) else {
             continue;
         };
         if rss == 0 {
@@ -877,6 +950,9 @@ fn family_mem_kb_cached(pids: &[u64], drm_kb: u64, cache: &mut PssCache) -> u64 
         }
         if shr <= PSS_SMALL_SHARED_KB {
             results[i] = Some(rss);
+            continue;
+        }
+        if sparse_uva_pid(vsize_pages, rss) {
             continue;
         }
         let st = start_time(p).unwrap_or(0);
@@ -2293,32 +2369,49 @@ pub fn comp_stats() -> Option<CompStats> {
 }
 
 /// O(1) resident unified GPU memory (MiB) on Apple Silicon (`aurora`/`asahi`)
-/// or integrated AMD APUs (skipped on discrete GPUs with dedicated VRAM > 1 GiB).
+/// or integrated AMD APUs (cached topology once; 0 syscalls on discrete-GPU desktops).
 pub fn uma_gpu_mb() -> u64 {
-    let Ok(rd) = fs::read_dir("/sys/class/drm") else {
-        return 0;
-    };
-    let mut total_bytes = 0u64;
-    for ent in rd.flatten().take(16) {
-        let name = ent.file_name();
-        let Some(ns) = name.to_str() else { continue };
-        if !ns.starts_with("card") || ns.contains('-') {
-            continue;
-        }
-        let dev = format!("/sys/class/drm/{ns}/device");
-        // Apple Silicon `aurora`/`asahi`: `gpu_memory` reports space-separated resident bytes.
-        if let Some(gm) = read_trim(&format!("{dev}/gpu_memory")) {
-            total_bytes = total_bytes.saturating_add(gpu::agx_resident_bytes(&gm));
-            continue;
-        }
-        // Integrated AMD APU: `mem_info_gtt_used` when dedicated VRAM <= 1 GiB.
-        if let (Some(vt), Some(gu)) = (
-            read_trim(&format!("{dev}/mem_info_vram_total")).and_then(|s| s.parse::<u64>().ok()),
-            read_trim(&format!("{dev}/mem_info_gtt_used")).and_then(|s| s.parse::<u64>().ok()),
-        ) {
-            if vt <= 1024 * 1024 * 1024 {
-                total_bytes = total_bytes.saturating_add(gu);
+    // Each cached entry is (sysfs_path, is_agx_gpu_memory)
+    static UMA_SOURCES: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
+    let sources = UMA_SOURCES.get_or_init(|| {
+        let mut out = Vec::new();
+        let Ok(rd) = fs::read_dir("/sys/class/drm") else {
+            return out;
+        };
+        for ent in rd.flatten().take(16) {
+            let name = ent.file_name();
+            let Some(ns) = name.to_str() else { continue };
+            if !ns.starts_with("card") || ns.contains('-') {
+                continue;
             }
+            let dev = format!("/sys/class/drm/{ns}/device");
+            let agx = format!("{dev}/gpu_memory");
+            if std::path::Path::new(&agx).is_file() {
+                out.push((agx, true));
+                continue;
+            }
+            if let Some(vt) =
+                read_trim(&format!("{dev}/mem_info_vram_total")).and_then(|s| s.parse::<u64>().ok())
+            {
+                let gtt = format!("{dev}/mem_info_gtt_used");
+                if vt <= 1024 * 1024 * 1024 && std::path::Path::new(&gtt).is_file() {
+                    out.push((gtt, false));
+                }
+            }
+        }
+        out
+    });
+    if sources.is_empty() {
+        return 0;
+    }
+    let mut total_bytes = 0u64;
+    for (path, is_agx) in sources {
+        if *is_agx {
+            if let Some(gm) = read_trim(path) {
+                total_bytes = total_bytes.saturating_add(gpu::agx_resident_bytes(&gm));
+            }
+        } else if let Some(gu) = read_trim(path).and_then(|s| s.parse::<u64>().ok()) {
+            total_bytes = total_bytes.saturating_add(gu);
         }
     }
     total_bytes / (1024 * 1024)
@@ -2339,19 +2432,19 @@ fn zswap_status() -> (bool, bool, bool) {
     (true, enabled, zram)
 }
 
-/// Read a string UI pref from prefs.json.
+/// Read a string UI pref from prefs.json without cloning the whole prefs Value.
 fn pref_str(key: &str, dflt: &str) -> String {
-    read_prefs()
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| dflt.to_string())
+    with_prefs(|v| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| dflt.to_string())
+    })
 }
 
-/// Read a numeric UI pref from prefs.json (written by `pref K V`).
+/// Read a numeric UI pref from prefs.json (written by `pref K V`) without cloning.
 fn pref_num(key: &str, dflt: f64) -> f64 {
-    let v = read_prefs();
-    match v.get(key) {
+    with_prefs(|v| match v.get(key) {
         Some(Value::Bool(b)) => {
             if *b {
                 1.0
@@ -2361,7 +2454,7 @@ fn pref_num(key: &str, dflt: f64) -> f64 {
         }
         Some(x) => x.as_f64().unwrap_or(dflt),
         None => dflt,
-    }
+    })
 }
 
 /// Pressure thresholds (prefs-backed; env still wins, for testing).
@@ -2374,7 +2467,7 @@ fn crit_avail_pct() -> f64 {
     if let Some(n) = env {
         return n; // never touches prefs.json
     }
-    let saved = read_prefs().get("watchMaxRam").and_then(Value::as_f64);
+    let saved = with_prefs(|v| v.get("watchMaxRam").and_then(Value::as_f64));
     crit_avail_from(env, saved, governor::MemProfile::current().default_max_ram_pct)
 }
 
@@ -2816,9 +2909,23 @@ fn collect_background_with_cache(
                 .max_by_key(|p| rss_kb(**p))
                 .copied()
                 .unwrap_or(0);
-            let (mechanism, unit, frozen) = match proc_cgroup(biggest) {
+            // Filter tiny (<30 MiB) unfrozen groups BEFORE calling scope_safe_to_freeze
+            // (which walks cgroup subtrees, comm/exe, and FUSE fds).
+            let maybe_marked = marks.contains(&biggest) || !our_units.is_empty();
+            if rkb + skb < MIN_BG_RSS_KB && !maybe_marked {
+                return None;
+            }
+            let cg_info = proc_cgroup(biggest);
+            let frozen_hint = match &cg_info {
+                Some((cg, u)) => our_units.contains(u) || scope_frozen(cg),
+                None => marks.contains(&biggest) && pid_stopped(biggest),
+            };
+            if rkb + skb < MIN_BG_RSS_KB && !frozen_hint {
+                return None;
+            }
+            let (mechanism, unit, frozen) = match cg_info {
                 Some((cg, u)) if scope_safe_to_freeze(&cg, &u) => {
-                    let f = scope_frozen(&cg) || our_units.contains(&u);
+                    let f = frozen_hint || scope_frozen(&cg) || our_units.contains(&u);
                     ("scope", u, f)
                 }
                 _ => (
@@ -3168,7 +3275,8 @@ fn build_state_json(brief: bool) -> String {
     }
     // Governor at work: say what is being held back, so slow builds are
     // explained instead of looking broken.
-    let gov: Value = json::from_str(&governor::status_json()).unwrap_or(Value::Null);
+    let gov_raw = governor::status_json_cached();
+    let gov: Value = json::from_str(&gov_raw).unwrap_or(Value::Null);
     if let Some(lim) = gov.get("limited").and_then(|v| v.as_array()) {
         if !lim.is_empty() {
             let names: Vec<String> = lim
@@ -3861,17 +3969,27 @@ fn read_prefs_fresh() -> Value {
     read_prefs_impl(true)
 }
 
+fn with_prefs<T>(f: impl FnOnce(&Value) -> T) -> T {
+    let rc = read_prefs_rc(false);
+    f(&rc)
+}
+
 fn read_prefs_impl(force: bool) -> Value {
+    (*read_prefs_rc(force)).clone()
+}
+
+fn read_prefs_rc(force: bool) -> std::rc::Rc<Value> {
     thread_local! {
-        static PREFS_MEMO: std::cell::RefCell<Option<(std::time::Instant, Option<(u64, i64, i64, u64)>, Value)>> =
-            const { std::cell::RefCell::new(None) };
+        static PREFS_MEMO: std::cell::RefCell<
+            Option<(std::time::Instant, Option<(u64, i64, i64, u64)>, std::rc::Rc<Value>)>,
+        > = const { std::cell::RefCell::new(None) };
     }
     if !force {
         let ttl_hit = PREFS_MEMO.with(|c| {
             c.borrow()
                 .as_ref()
                 .filter(|(at, _, _)| at.elapsed() < std::time::Duration::from_millis(500))
-                .map(|(_, _, v)| v.clone())
+                .map(|(_, _, v)| std::rc::Rc::clone(v))
         });
         if let Some(v) = ttl_hit {
             return v;
@@ -3885,7 +4003,7 @@ fn read_prefs_impl(force: bool) -> Value {
         if let Some((at, k, v)) = c.as_mut() {
             if *k == meta_key {
                 *at = now;
-                return Some(v.clone());
+                return Some(std::rc::Rc::clone(v));
             }
         }
         None
@@ -3922,8 +4040,9 @@ fn read_prefs_impl(force: bool) -> Value {
             out[*k] = x.clone();
         }
     }
-    PREFS_MEMO.with(|c| *c.borrow_mut() = Some((now, meta_key, out.clone())));
-    out
+    let rc = std::rc::Rc::new(out);
+    PREFS_MEMO.with(|c| *c.borrow_mut() = Some((now, meta_key, std::rc::Rc::clone(&rc))));
+    rc
 }
 
 /// utime+stime jiffies for a pid (robust against spaces/parens in comm).
@@ -4091,25 +4210,40 @@ impl Hist {
         out.push_str("}}");
         out
     }
+}
 
-    fn write(&self) {
-        if let Some(d) = runtime() {
-            let _ = d.write_atomic_fast(HISTORY, self.to_json().as_bytes());
-        }
+/// In-process latest `(cpu, mem, ts_s)` updated by `sample_history` so
+/// `build_state_json` inside `watch --stream` never re-reads/parses `history.json`.
+static LAST_NOW: std::sync::Mutex<Option<(f32, f32, u64)>> = std::sync::Mutex::new(None);
+
+fn record_last_now(cpu: f32, mem: f32) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut g) = LAST_NOW.lock() {
+        *g = Some((cpu, mem, ts));
     }
 }
 
-/// Latest instantaneous values from the history tail (if the daemon is alive).
+/// Latest instantaneous values from the history tail (RAM first, file fallback for CLI).
 fn now_from_history() -> Option<(f32, f32)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if let Ok(g) = LAST_NOW.lock() {
+        if let Some((c, m, ts)) = *g {
+            if now.saturating_sub(ts) <= 15 {
+                return Some((c, m));
+            }
+        }
+    }
     let text = runtime()?.read_string(HISTORY)?;
     let v = json::from_str(&text).ok()?;
     let cpu = v.get("cpu")?.as_array()?.last()?.as_f64()? as f32;
     let mem = v.get("mem")?.as_array()?.last()?.as_f64()? as f32;
     let ts = v.get("ts")?.as_array()?.last()?.as_u64()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
     if now.saturating_sub(ts) > 15 {
         return None; // daemon dead or stale
     }
@@ -4824,8 +4958,11 @@ fn sample_history(
     hist: &mut Hist,
     prev: &mut (u64, u64, Vec<(u64, u64)>),
     prev_apps: &mut BTreeMap<u64, u64>,
+    mem_totals: (u64, u64),
     with_apps: bool,
-) {
+    write_disk: bool,
+    need_json: bool,
+) -> Option<String> {
     let st = cpu_times();
     let dt = st.1.saturating_sub(prev.1).max(1);
     let cpu = st.0.saturating_sub(prev.0) as f32 * 100.0 / dt as f32;
@@ -4838,12 +4975,13 @@ fn sample_history(
     let ncores = st.2.len().max(1) as f32;
     *prev = st;
 
-    let (ttotal, tavail, _, _, _, _) = mem_info();
+    let (ttotal, tavail) = mem_totals;
     let mem_pct = if ttotal > 0 {
-        (ttotal - tavail) as f32 * 100.0 / ttotal as f32
+        (ttotal.saturating_sub(tavail)) as f32 * 100.0 / ttotal as f32
     } else {
         0.0
     };
+    record_last_now(cpu, mem_pct);
 
     if !with_apps {
         // Card closed: keep global CPU/RAM/per-core sparklines (< 0.1 ms) and
@@ -4851,8 +4989,13 @@ fn sample_history(
         // by a 2 s tick into a false CPU spike.
         prev_apps.clear();
         hist.push(cpu, mem_pct, core_pcts, Vec::new());
-        hist.write();
-        return;
+        let json = (write_disk || need_json).then(|| hist.to_json());
+        if write_disk {
+            if let (Some(d), Some(j)) = (runtime(), json.as_ref()) {
+                let _ = d.write_atomic_fast(HISTORY, j.as_bytes());
+            }
+        }
+        return if need_json { json } else { None };
     }
 
     let mons = monitors();
@@ -4929,7 +5072,13 @@ fn sample_history(
     apps.truncate(72);
     *prev_apps = next_pids;
     hist.push(cpu, mem_pct, core_pcts, apps);
-    hist.write();
+    let json = (write_disk || need_json).then(|| hist.to_json());
+    if write_disk {
+        if let (Some(d), Some(j)) = (runtime(), json.as_ref()) {
+            let _ = d.write_atomic_fast(HISTORY, j.as_bytes());
+        }
+    }
+    if need_json { json } else { None }
 }
 
 /// Thaw every marked scope and pid through `thaw_scope` / `cont_pid` (each
@@ -5078,11 +5227,51 @@ enum Wake {
     Ui,
 }
 
+#[derive(Default)]
+struct GpuCtrl {
+    /// 0 = off, 1 = 1000 ms (smooth GPUs tab), 2 = 2000 ms (standard GPUs tab).
+    mode: u8,
+    wake_now: bool,
+}
+
+#[derive(Default)]
+struct FpsCtrl {
+    active: bool,
+    wake_now: bool,
+    ack_seq: u64,
+}
+
+#[derive(Default)]
+struct StreamSlots {
+    state_full: bool,
+    state_brief: bool,
+    state_lite: Option<String>,
+    mem: Option<String>,
+    history: Option<String>,
+    closed: bool,
+}
+
+impl StreamSlots {
+    fn has_work(&self) -> bool {
+        self.state_full
+            || self.state_brief
+            || self.state_lite.is_some()
+            || self.mem.is_some()
+            || self.history.is_some()
+    }
+}
+
 /// Lifeline: the parent (the shell) holds our stdin open; EOF means it is
 /// gone, so the watchdog must not outlive it with apps left frozen.
 /// Also accepts lightweight single-line UI hints from QML (`p0`/`p1` for popup,
-/// `m0`/`m1` for visual monitors) so `--stream` reacts in < 1 ms without forks.
-fn start_lifeline(wake_tx: Option<std::sync::mpsc::SyncSender<Wake>>) {
+/// `m0`/`m1` for visual monitors, `g0`/`g1`/`g2` for GPUs stream, `f0`/`f1`/`f! [seq]`
+/// for FPS stream) so `--stream` reacts in < 1 ms without forks.
+fn start_lifeline(
+    wake_tx: Option<std::sync::mpsc::SyncSender<Wake>>,
+    gpu_ctrl: Option<std::sync::Arc<(std::sync::Mutex<GpuCtrl>, std::sync::Condvar)>>,
+    fps_ctrl: Option<std::sync::Arc<(std::sync::Mutex<FpsCtrl>, std::sync::Condvar)>>,
+    stream_ctrl: Option<std::sync::Arc<(std::sync::Mutex<StreamSlots>, std::sync::Condvar)>>,
+) {
     std::thread::Builder::new()
         .name("tm-lifeline".into())
         .spawn(move || {
@@ -5098,27 +5287,74 @@ fn start_lifeline(wake_tx: Option<std::sync::mpsc::SyncSender<Wake>>) {
                         for &b in &buf[..n] {
                             if b == b'\n' || b == b'\r' {
                                 if !line.is_empty() {
-                                    let changed = match line.as_slice() {
-                                        b"p1" => {
+                                    let s = std::str::from_utf8(&line).unwrap_or("");
+                                    let mut ui_changed = false;
+                                    match s {
+                                        "p1" => {
                                             STDIN_POPUP_OPEN.store(1, Ordering::Relaxed);
-                                            true
+                                            ui_changed = true;
                                         }
-                                        b"p0" => {
+                                        "p0" => {
                                             STDIN_POPUP_OPEN.store(0, Ordering::Relaxed);
-                                            true
+                                            ui_changed = true;
                                         }
-                                        b"m1" => {
+                                        "m1" => {
                                             STDIN_MONITORS_OPEN.store(true, Ordering::Relaxed);
-                                            true
+                                            ui_changed = true;
                                         }
-                                        b"m0" => {
+                                        "m0" => {
                                             STDIN_MONITORS_OPEN.store(false, Ordering::Relaxed);
-                                            true
+                                            ui_changed = true;
                                         }
-                                        _ => false,
-                                    };
+                                        "g0" | "g1" | "g2" => {
+                                            let mode = match s {
+                                                "g1" => 1,
+                                                "g2" => 2,
+                                                _ => 0,
+                                            };
+                                            if let Some(gc) = &gpu_ctrl {
+                                                if let Ok(mut g) = gc.0.lock() {
+                                                    g.mode = mode;
+                                                    g.wake_now = mode != 0;
+                                                    gc.1.notify_one();
+                                                }
+                                            }
+                                        }
+                                        "f0" => {
+                                            if let Some(fc) = &fps_ctrl {
+                                                if let Ok(mut f) = fc.0.lock() {
+                                                    f.active = false;
+                                                    fc.1.notify_one();
+                                                }
+                                            }
+                                        }
+                                        "f1" => {
+                                            if let Some(fc) = &fps_ctrl {
+                                                if let Ok(mut f) = fc.0.lock() {
+                                                    f.active = true;
+                                                    f.wake_now = true;
+                                                    fc.1.notify_one();
+                                                }
+                                            }
+                                        }
+                                        _ if s == "f!" || s.starts_with("f! ") => {
+                                            let seq = s
+                                                .strip_prefix("f! ")
+                                                .and_then(|t| t.trim().parse::<u64>().ok());
+                                            if let Some(fc) = &fps_ctrl {
+                                                if let Ok(mut f) = fc.0.lock() {
+                                                    if let Some(q) = seq {
+                                                        f.ack_seq = f.ack_seq.max(q);
+                                                    }
+                                                    f.wake_now = true;
+                                                    fc.1.notify_one();
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
                                     line.clear();
-                                    if changed {
+                                    if ui_changed {
                                         if let Some(tx) = &wake_tx {
                                             let _ = tx.try_send(Wake::Ui);
                                         }
@@ -5132,6 +5368,18 @@ fn start_lifeline(wake_tx: Option<std::sync::mpsc::SyncSender<Wake>>) {
                 }
             }
             STOP.store(true, Ordering::SeqCst);
+            if let Some(gc) = &gpu_ctrl {
+                gc.1.notify_all();
+            }
+            if let Some(fc) = &fps_ctrl {
+                fc.1.notify_all();
+            }
+            if let Some(sc) = &stream_ctrl {
+                if let Ok(mut s) = sc.0.lock() {
+                    s.closed = true;
+                }
+                sc.1.notify_all();
+            }
         })
         .ok();
 }
@@ -5203,6 +5451,7 @@ fn cmd_watch(lifeline: bool, stream: bool) {
     let boot_now = std::time::Instant::now();
     let mut next_gov = boot_now;
     let mut next_hist = boot_now + std::time::Duration::from_secs(2);
+    let mut next_hist_disk = boot_now;
     let mut next_stream = boot_now;
     let mut next_mem_stream = boot_now + std::time::Duration::from_millis(500);
     let mut next_anr_log = boot_now;
@@ -5212,20 +5461,49 @@ fn cmd_watch(lifeline: bool, stream: bool) {
     let mut last_brief_mons_json: Option<String> = None;
     let mut next_brief_desktop = boot_now;
 
+    // Latest-wins per-topic stream slots + dedicated `tm-gpu` and `tm-fps`
+    // worker threads so a slow GPU query or compositor timeout can NEVER block
+    // `tm-stream` (`state`/`mem`/`history`) or evict `StateFull` on popup open.
+    let stream_ctrl = stream.then(|| {
+        std::sync::Arc::new((
+            std::sync::Mutex::new(StreamSlots::default()),
+            std::sync::Condvar::new(),
+        ))
+    });
+    let gpu_ctrl = stream.then(|| {
+        std::sync::Arc::new((
+            std::sync::Mutex::new(GpuCtrl::default()),
+            std::sync::Condvar::new(),
+        ))
+    });
+    let fps_ctrl = stream.then(|| {
+        std::sync::Arc::new((
+            std::sync::Mutex::new(FpsCtrl::default()),
+            std::sync::Condvar::new(),
+        ))
+    });
+
     // Event-driven focus wakeup via Hyprland socket2 + kernel PSI trigger
     // (unprivileged PSI triggers evaluate on the kernel's 2 s averaging window)
     // + instant stdin UI wakeups when QML toggles the card or visual monitors.
     let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<Wake>(16);
     if lifeline {
-        start_lifeline(Some(wake_tx.clone()));
+        start_lifeline(
+            Some(wake_tx.clone()),
+            gpu_ctrl.clone(),
+            fps_ctrl.clone(),
+            stream_ctrl.clone(),
+        );
     }
     let focus_tx = wake_tx.clone();
+    let focus_fps = fps_ctrl.clone();
     let _focus_thread = std::thread::Builder::new()
         .name("tm-focus".into())
         .spawn(move || {
             let mut backoff_ms = 250u64;
             while !stopping() {
                 let tx = focus_tx.clone();
+                let fps_c = focus_fps.clone();
                 let ok = hypr::try_events(|line| {
                     if line.starts_with("activewindow>>")
                         || line.starts_with("activewindowv2>>")
@@ -5236,6 +5514,15 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                         || line.starts_with("fullscreen>>")
                     {
                         let _ = tx.try_send(Wake::Focus);
+                    } else if line.starts_with("configreloaded>>") {
+                        if let Some(fc) = &fps_c {
+                            if let Ok(mut f) = fc.0.lock() {
+                                if f.active {
+                                    f.wake_now = true;
+                                    fc.1.notify_one();
+                                }
+                            }
+                        }
                     }
                     !stopping()
                 });
@@ -5267,31 +5554,54 @@ fn cmd_watch(lifeline: bool, stream: bool) {
             }
         });
 
-    enum StreamReq {
-        StateFull,
-        StateBriefFull,
-        StateLite(String),
-        StateMem(String),
-        History(String),
-    }
-    // Non-blocking NDJSON producer thread: if Quickshell ever stalls on the
-    // pipe, `try_send` drops frames instead of blocking the watchdog/governor.
-    let stream_tx = if stream {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<StreamReq>(4);
+    // Non-blocking NDJSON producer thread (per-topic latest-wins coalescing).
+    if let Some(sc) = stream_ctrl.clone() {
         let _ = std::thread::Builder::new()
             .name("tm-stream".into())
             .spawn(move || {
                 use std::io::Write;
-                while let Ok(req) = rx.recv() {
+                let (mu, cv) = &*sc;
+                loop {
+                    let req = {
+                        let Ok(mut g) = mu.lock() else { break };
+                        while !stopping() && !g.closed && !g.has_work() {
+                            match cv.wait_timeout(g, std::time::Duration::from_millis(500)) {
+                                Ok((guard, _)) => g = guard,
+                                Err(_) => return,
+                            }
+                        }
+                        if stopping() || g.closed {
+                            break;
+                        }
+                        // Priority order: StateFull > StateBrief > StateLite > Mem > History
+                        if g.state_full {
+                            g.state_full = false;
+                            g.state_brief = false;
+                            g.state_lite = None;
+                            (0u8, String::new())
+                        } else if g.state_brief {
+                            g.state_brief = false;
+                            g.state_lite = None;
+                            (1u8, String::new())
+                        } else if let Some(s) = g.state_lite.take() {
+                            (2u8, s)
+                        } else if let Some(s) = g.mem.take() {
+                            (3u8, s)
+                        } else if let Some(s) = g.history.take() {
+                            (4u8, s)
+                        } else {
+                            continue;
+                        }
+                    };
                     if stopping() {
                         break;
                     }
-                    let (kind, payload) = match req {
-                        StreamReq::StateFull => ("state", build_state_json(false)),
-                        StreamReq::StateBriefFull => ("state", build_state_json(true)),
-                        StreamReq::StateLite(s) => ("state", s),
-                        StreamReq::StateMem(s) => ("mem", s),
-                        StreamReq::History(s) => ("history", s),
+                    let (kind, payload) = match req.0 {
+                        0 => ("state", build_state_json(false)),
+                        1 => ("state", build_state_json(true)),
+                        2 => ("state", req.1),
+                        3 => ("mem", req.1),
+                        _ => ("history", req.1),
                     };
                     let mut out = std::io::stdout().lock();
                     if writeln!(out, "{{\"type\":\"{kind}\",\"data\":{payload}}}").is_err()
@@ -5301,10 +5611,319 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                     }
                 }
             });
-        Some(tx)
-    } else {
-        None
-    };
+    }
+
+    // Dedicated zero-fork GPU telemetry thread (`tm-gpu`): sleeps at 0% CPU on
+    // `g0`, keeps AMD/Intel/Apple Silicon DRM + D3cold-suspended NVIDIA 100%
+    // in-process (`4.3 MB` RSS), and isolates active NVIDIA NVML into an on-demand
+    // `/proc/self/exe gpu-stream` child helper spawned ONCE on `g1`/`g2` (0 forks/min
+    // steady-state while open) and reaped cleanly on `g0` (0 s hybrid / 10 s desktop)
+    // so the 27 MB `libnvidia-ml.so.1` anonymous mmap is reclaimed 100% by the OS.
+    if let Some(gc) = gpu_ctrl.clone() {
+        let _ = std::thread::Builder::new()
+            .name("tm-gpu".into())
+            .spawn(move || {
+                use std::io::{Read, Write};
+                use std::os::unix::io::AsRawFd;
+                use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+                struct GpuHelper {
+                    child: Child,
+                    stdin: ChildStdin,
+                    stdout: ChildStdout,
+                    buf: Vec<u8>,
+                    seq: u64,
+                }
+
+                impl GpuHelper {
+                    fn spawn() -> Option<Self> {
+                        let mut child = Command::new("/proc/self/exe")
+                            .arg("gpu-stream")
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .ok()?;
+                        let stdin = child.stdin.take()?;
+                        let stdout = child.stdout.take()?;
+                        Some(Self {
+                            child,
+                            stdin,
+                            stdout,
+                            buf: Vec::with_capacity(8192),
+                            seq: 0,
+                        })
+                    }
+
+                    fn poll_sample(&mut self, timeout_ms: i32) -> Result<String, i32> {
+                        self.seq = self.seq.wrapping_add(1);
+                        let want_seq = self.seq;
+                        if writeln!(self.stdin, "s {want_seq}").is_err() || self.stdin.flush().is_err() {
+                            return Err(-1);
+                        }
+                        let fd = self.stdout.as_raw_fd();
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_millis(timeout_ms.max(100) as u64);
+                        let mut tmp = [0u8; 8192];
+                        loop {
+                            if let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = self.buf.drain(..=nl).collect();
+                                let line = std::str::from_utf8(&line_bytes).unwrap_or("").trim();
+                                if let Ok(v) = json::from_str(line) {
+                                    if v.get("seq").and_then(Value::as_u64) == Some(want_seq) {
+                                        if let Some(d) = v.get("data") {
+                                            return Ok(d.to_string());
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                                return Err(-2);
+                            };
+                            let prc = sys::poll_readable(fd, rem.as_millis().min(5000) as i32);
+                            if prc <= 0 {
+                                return Err(-2);
+                            }
+                            match self.stdout.read(&mut tmp) {
+                                Ok(0) => {
+                                    let code = self
+                                        .child
+                                        .try_wait()
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|s| s.code())
+                                        .unwrap_or(-1);
+                                    return Err(code);
+                                }
+                                Ok(n) => {
+                                    if self.buf.len() + n > 512 * 1024 {
+                                        return Err(-3);
+                                    }
+                                    self.buf.extend_from_slice(&tmp[..n]);
+                                }
+                                Err(_) => return Err(-1),
+                            }
+                        }
+                    }
+
+                    fn close_and_reap(mut self) -> Option<i32> {
+                        drop(self.stdin);
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(500);
+                        loop {
+                            if let Ok(Some(st)) = self.child.try_wait() {
+                                return st.code();
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                let _ = self.child.kill();
+                                return self.child.wait().ok().and_then(|s| s.code());
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                }
+
+                let (mu, cv) = &*gc;
+                let mut sampler = gpu::GpuSampler::new();
+                let mut helper: Option<GpuHelper> = None;
+                let mut helper_backoff_until: Option<std::time::Instant> = None;
+                let mut idle_since: Option<std::time::Instant> = None;
+                let mut next_tick = std::time::Instant::now();
+                loop {
+                    let mode = {
+                        let Ok(mut g) = mu.lock() else { break };
+                        loop {
+                            if stopping() {
+                                if let Some(h) = helper.take() {
+                                    h.close_and_reap();
+                                }
+                                sampler.shutdown_nvml();
+                                return;
+                            }
+                            if g.mode == 0 {
+                                if helper.is_some() {
+                                    // Always arm idle_since when g0 arrives (fixes wait_timeout miss).
+                                    let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+                                    let grace = if gpu::nvidia_is_hybrid() {
+                                        std::time::Duration::ZERO
+                                    } else {
+                                        std::time::Duration::from_secs(10)
+                                    };
+                                    if since.elapsed() >= grace {
+                                        if let Some(h) = helper.take() {
+                                            drop(g);
+                                            h.close_and_reap();
+                                            sampler.clear_stream_caches();
+                                            idle_since = None;
+                                            let Ok(g2) = mu.lock() else { return };
+                                            g = g2;
+                                            continue;
+                                        }
+                                    } else {
+                                        let wait = (grace - since.elapsed())
+                                            .min(std::time::Duration::from_millis(500));
+                                        match cv.wait_timeout(g, wait) {
+                                            Ok((guard, _)) => {
+                                                g = guard;
+                                                continue;
+                                            }
+                                            Err(_) => return,
+                                        }
+                                    }
+                                } else {
+                                    idle_since = None;
+                                    sampler.clear_stream_caches();
+                                }
+                                match cv.wait_timeout(g, std::time::Duration::from_millis(1000)) {
+                                    Ok((guard, _)) => g = guard,
+                                    Err(_) => return,
+                                }
+                                continue;
+                            }
+                            idle_since = None;
+                            if g.wake_now {
+                                g.wake_now = false;
+                                break g.mode;
+                            }
+                            let now = std::time::Instant::now();
+                            if now >= next_tick {
+                                break g.mode;
+                            }
+                            let wait = (next_tick - now).min(std::time::Duration::from_millis(500));
+                            match cv.wait_timeout(g, wait) {
+                                Ok((guard, _)) => g = guard,
+                                Err(_) => return,
+                            }
+                        }
+                    };
+                    if stopping() {
+                        break;
+                    }
+                    let interval_ms: u64 = if mode == 1 { 1000 } else { 2000 };
+                    next_tick = std::time::Instant::now() + std::time::Duration::from_millis(interval_ms);
+
+                    // Use isolated `gpu-stream` child only when active NVIDIA PCI is present
+                    // so `watch` stays ~4.7 MB RSS and reclaims the 27 MB NVML mmap on `g0`.
+                    let use_helper = gpu::nvidia_has_active_pci()
+                        && helper_backoff_until.is_none_or(|t| std::time::Instant::now() >= t);
+                    let payload = if use_helper {
+                        if helper.is_none() {
+                            helper = GpuHelper::spawn();
+                        }
+                        if let Some(h) = helper.as_mut() {
+                            // First sample after spawn gets 5 s for cold nvmlInit without persistenced.
+                            let timeout_ms = if h.seq == 0 { 5000 } else { 1500 };
+                            match h.poll_sample(timeout_ms) {
+                                Ok(p) => p,
+                                Err(code) => {
+                                    let exit_code = helper.take().and_then(GpuHelper::close_and_reap);
+                                    helper_backoff_until = Some(
+                                        std::time::Instant::now() + std::time::Duration::from_secs(30),
+                                    );
+                                    if code == 18 || exit_code == Some(18) {
+                                        // Driver/RM version mismatch until reboot: don't hammer nvidia-smi.
+                                        "{\"gpus\":[],\"procs\":[]}".to_string()
+                                    } else {
+                                        // Never dlopen NVML in parent `watch`; fall back via nvidia-smi/DRM.
+                                        sampler.sample_json_no_nvml(false)
+                                    }
+                                }
+                            }
+                        } else {
+                            sampler.sample_json_no_nvml(false)
+                        }
+                    } else {
+                        if let Some(h) = helper.take() {
+                            let _ = h.close_and_reap();
+                        }
+                        sampler.sample_json_no_nvml(false)
+                    };
+
+                    // Re-check mode before writing so a late frame after `g0` is dropped cleanly.
+                    let still_on = mu.lock().map(|g| g.mode != 0).unwrap_or(false);
+                    if !still_on {
+                        idle_since = Some(std::time::Instant::now());
+                        continue;
+                    }
+                    let mut out = std::io::stdout().lock();
+                    if writeln!(
+                        out,
+                        "{{\"type\":\"gpus\",\"interval_ms\":{interval_ms},\"data\":{payload}}}"
+                    )
+                    .is_err()
+                        || out.flush().is_err()
+                    {
+                        break;
+                    }
+                    if mu.lock().map(|g| g.mode == 0).unwrap_or(false) {
+                        idle_since = Some(std::time::Instant::now());
+                    }
+                }
+                if let Some(h) = helper.take() {
+                    h.close_and_reap();
+                }
+                sampler.shutdown_nvml();
+            });
+    }
+
+    // Dedicated zero-fork Compositor FPS snapshot thread (`tm-fps`): sends ONE
+    // JSON-only `[[BATCH]]` over `.socket.sock` (~0.07 ms) on `f1`, `f! <seq>`,
+    // Hyprland `configreloaded`, and a 10 s safety poll while active.
+    if let Some(fc) = fps_ctrl.clone() {
+        let _ = std::thread::Builder::new()
+            .name("tm-fps".into())
+            .spawn(move || {
+                use std::io::Write;
+                let (mu, cv) = &*fc;
+                let mut next_poll = std::time::Instant::now();
+                loop {
+                    let ack_seq = {
+                        let Ok(mut f) = mu.lock() else { break };
+                        loop {
+                            if stopping() {
+                                return;
+                            }
+                            if !f.active && !f.wake_now {
+                                match cv.wait_timeout(f, std::time::Duration::from_millis(500)) {
+                                    Ok((guard, _)) => f = guard,
+                                    Err(_) => return,
+                                }
+                                continue;
+                            }
+                            if f.wake_now {
+                                f.wake_now = false;
+                                break f.ack_seq;
+                            }
+                            let now = std::time::Instant::now();
+                            if now >= next_poll {
+                                break f.ack_seq;
+                            }
+                            let wait = (next_poll - now).min(std::time::Duration::from_millis(500));
+                            match cv.wait_timeout(f, wait) {
+                                Ok((guard, _)) => f = guard,
+                                Err(_) => return,
+                            }
+                        }
+                    };
+                    if stopping() {
+                        break;
+                    }
+                    next_poll = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let payload = hypr::fps_snapshot_json();
+                    let mut out = std::io::stdout().lock();
+                    if writeln!(
+                        out,
+                        "{{\"type\":\"fps\",\"ack\":{ack_seq},\"data\":{payload}}}"
+                    )
+                    .is_err()
+                        || out.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+    }
 
     let handle_focus_wakeup = |gov: &mut governor::Governor, auto_paused: &mut Vec<AutoPause>, last_frozen: &mut BTreeMap<String, std::time::Instant>| {
         match focus_state() {
@@ -5519,22 +6138,44 @@ fn cmd_watch(lifeline: bool, stream: bool) {
         let want_hist = pop || mon_open || pref_str("barMode", "off") == "graph";
         if after_now >= next_hist || pop_opened || mon_opened {
             next_hist = after_now + std::time::Duration::from_secs(2);
-            sample_history(&mut hist, &mut prev_stat, &mut prev_apps, pop || mon_open);
-            if let Some(tx) = &stream_tx {
-                if want_hist {
-                    let _ = tx.try_send(StreamReq::History(hist.to_json()));
+            // Under `--stream`, live history goes over stdout in RAM every 2 s;
+            // persist `history.json` every 30 s when closed/idle (10 s when open).
+            let hist_disk_gap = if pop || mon_open || want_hist { 10 } else { 30 };
+            let write_disk = !stream || after_now >= next_hist_disk || pop_opened || mon_opened;
+            if write_disk {
+                next_hist_disk = after_now + std::time::Duration::from_secs(hist_disk_gap);
+            }
+            let hist_json = sample_history(
+                &mut hist,
+                &mut prev_stat,
+                &mut prev_apps,
+                (total, avail),
+                pop || mon_open,
+                write_disk,
+                stream && want_hist,
+            );
+            if let (Some(sc), Some(hj)) = (&stream_ctrl, hist_json) {
+                if let Ok(mut g) = sc.0.lock() {
+                    g.history = Some(hj);
+                    sc.1.notify_one();
                 }
             }
         }
-        if let Some(tx) = &stream_tx {
+        if let Some(sc) = &stream_ctrl {
             if after_now >= next_stream || pop_opened || mon_opened {
                 let cadence_ms = if pop || mon_open || !auto_paused.is_empty() { 2000 } else { 3000 };
                 next_stream = after_now + std::time::Duration::from_millis(cadence_ms);
                 if pop {
                     next_mem_stream = after_now + std::time::Duration::from_millis(500);
-                    let _ = tx.try_send(StreamReq::StateFull);
+                    if let Ok(mut g) = sc.0.lock() {
+                        g.state_full = true;
+                        sc.1.notify_one();
+                    }
                 } else if frozen_any {
-                    let _ = tx.try_send(StreamReq::StateBriefFull);
+                    if let Ok(mut g) = sc.0.lock() {
+                        g.state_brief = true;
+                        sc.1.notify_one();
+                    }
                 } else {
                     // Ultra-fast closed-card lite frame: tagged `"brief":true,"lite":true`
                     // and omits unsampled fields (`apps`, `comp`, `file_cache_mb`, `zswap`,
@@ -5561,14 +6202,17 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                             0.0
                         }
                     });
-                    let gov_json = governor::status_json();
-                    let prefs_json = read_prefs().to_string();
+                    let gov_json = governor::status_json_cached();
+                    let prefs_json = with_prefs(|v| v.to_string());
                     let default_max_ram = governor::MemProfile::for_total_mb(total).default_max_ram_pct;
                     let mons_part = last_brief_mons_json.as_deref().unwrap_or("");
                     let frame = format!(
                         "{{\"engine\":\"rust\",\"brief\":true,\"lite\":true,\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"psi_some10\":{psi_some:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used}}},\"pressure\":{{\"avail_pct\":{pct:.1},\"critical\":{crit},\"default_max_ram\":{default_max_ram}}},\"governor\":{gov_json},\"now\":{{\"cpu\":{cpu_last:.1},\"mem\":{mem_last:.1}}},\"prefs\":{prefs_json}{mons_part}}}"
                     );
-                    let _ = tx.try_send(StreamReq::StateLite(frame));
+                    if let Ok(mut g) = sc.0.lock() {
+                        g.state_lite = Some(frame);
+                        sc.1.notify_one();
+                    }
                 }
             } else if pop && after_now >= next_mem_stream {
                 // Live 500 ms RAM bar update while the card is open (< 0.15 ms,
@@ -5588,7 +6232,10 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                 let frame = format!(
                     "{{\"engine\":\"rust\",\"mem_only\":true,\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swap_disk_used_mb\":{swap_disk_used},\"comp\":{comp_json}}},\"now\":{{\"mem\":{mem_now:.1}}}}}"
                 );
-                let _ = tx.try_send(StreamReq::StateMem(frame));
+                if let Ok(mut g) = sc.0.lock() {
+                    g.mem = Some(frame);
+                    sc.1.notify_one();
+                }
             }
         }
         was_popup_open = pop;
@@ -5608,7 +6255,7 @@ fn cmd_watch(lifeline: bool, stream: bool) {
         let max_sleep = std::time::Duration::from_millis(if gov.has_bg_renderers() && !calm_idle {
             250
         } else if calm_idle {
-            1000
+            2000
         } else {
             500
         });
@@ -5816,6 +6463,8 @@ fn main() {
         "binds" => cmd_binds(),
         "history" => cmd_history(),
         "gpus" if args.len() == 2 => gpu::cmd_gpus(),
+        "gpu-stream" if args.len() == 2 => gpu::cmd_gpu_stream(),
+        "fps" if args.len() == 2 => println!("{}", hypr::fps_snapshot_json()),
         "pref" if args.len() == 4 => cmd_pref(&args[2], &args[3]),
         "rule" if args.len() == 4 => cmd_rule(&args[2], &args[3]),
         "shell-reset" => match args.get(2).map(String::as_str) {

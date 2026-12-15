@@ -121,13 +121,14 @@ class OsSetupTests(unittest.TestCase):
             home = root / "home"
             sysroot = root / "sysroot"
             home.mkdir()
-            (sysroot / "usr/lib/systemd/user/app-.scope.d").mkdir(parents=True)
-            (sysroot / "usr/lib/systemd/user/app-.scope.d/10-omarchy-cpu.conf").write_text("[Scope]\nCPUWeight=100\n")
+            (sysroot / "etc/systemd/user/app-.scope.d").mkdir(parents=True)
+            (sysroot / "etc/systemd/user/app-.scope.d/10-omarchy.conf").write_text("[Scope]\nCPUWeight=100\n")
             (sysroot / "etc/systemd/system/user@.service.d").mkdir(parents=True)
             (sysroot / "etc/systemd/system/user@.service.d/25-omarchy-io.conf").write_text("[Service]\nDelegate=io\n")
             (sysroot / "etc/systemd/system/user@.service.d/28-omarchy-nice.conf").write_text("[Service]\nLimitNICE=20\n")
             (sysroot / "etc/systemd/system/omarchy-zram-recompress.timer").write_text("[Timer]\n")
-            (sysroot / "etc/systemd/system/omarchy-thp.service").write_text("[Service]\n")
+            (sysroot / "etc/tmpfiles.d").mkdir(parents=True)
+            (sysroot / "etc/tmpfiles.d/omarchy-thp.conf").write_text("w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise\n")
             meminfo = root / "meminfo"
             meminfo.write_text("MemTotal:       32768000 kB\n", encoding="utf-8")
             cg = root / "cgroup.controllers"
@@ -138,6 +139,7 @@ class OsSetupTests(unittest.TestCase):
             thp = root / "thp"
             thp.mkdir()
             (thp / "enabled").write_text("[madvise]\n", encoding="utf-8")
+            (thp / "hpage_pmd_size").write_text("2097152\n", encoding="utf-8")
             mglru = root / "lru_enabled"
             mglru.write_text("0x0007\n", encoding="utf-8")
             limits = root / "limits"
@@ -154,10 +156,59 @@ class OsSetupTests(unittest.TestCase):
                 "TM_OS_MGLRU_FILE": str(mglru),
                 "TM_OS_PROC_LIMITS": str(limits),
             })
+            self.assertEqual(st["cpu"], "active")
+            self.assertEqual(st["thp"], "active")
             self.assertEqual(st["nice"], "active")
             self.assertEqual(st["missing_count"], 0)
             self.assertEqual(st["tm_installed_count"], 0)
             self.assertFalse(st["needs_reboot"])
+
+            # On 16K-page kernels (PMD > 2 MiB), upstream tmpfiles madvise is not
+            # enough, so the PMD-aware THP override should still be offered.
+            (thp / "hpage_pmd_size").write_text("33554432\n", encoding="utf-8")
+            st16k = self._run_status({
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "TM_OS_SYS_ROOT": str(sysroot),
+                "TM_OS_PROC_MEMINFO": str(meminfo),
+                "TM_OS_CGROUP_CTRL": str(cg),
+                "TM_OS_ZRAM_SYSFS": str(zram),
+                "TM_OS_THP_SYSFS": str(thp),
+                "TM_OS_MGLRU_FILE": str(mglru),
+                "TM_OS_PROC_LIMITS": str(limits),
+            })
+            self.assertEqual(st16k["thp"], "missing")
+
+            # Missing hpage_pmd_size must also be treated as missing (matches apply script).
+            (thp / "hpage_pmd_size").unlink()
+            st_nopmd = self._run_status({
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "TM_OS_SYS_ROOT": str(sysroot),
+                "TM_OS_PROC_MEMINFO": str(meminfo),
+                "TM_OS_CGROUP_CTRL": str(cg),
+                "TM_OS_ZRAM_SYSFS": str(zram),
+                "TM_OS_THP_SYSFS": str(thp),
+                "TM_OS_MGLRU_FILE": str(mglru),
+                "TM_OS_PROC_LIMITS": str(limits),
+            })
+            self.assertEqual(st_nopmd["thp"], "missing")
+
+            # Upstream tmpfiles with [always] instead of [madvise] is not active.
+            (thp / "hpage_pmd_size").write_text("2097152\n", encoding="utf-8")
+            (thp / "enabled").write_text("[always] madvise never\n", encoding="utf-8")
+            st_always = self._run_status({
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "TM_OS_SYS_ROOT": str(sysroot),
+                "TM_OS_PROC_MEMINFO": str(meminfo),
+                "TM_OS_CGROUP_CTRL": str(cg),
+                "TM_OS_ZRAM_SYSFS": str(zram),
+                "TM_OS_THP_SYSFS": str(thp),
+                "TM_OS_MGLRU_FILE": str(mglru),
+                "TM_OS_PROC_LIMITS": str(limits),
+            })
+            self.assertEqual(st_always["thp"], "missing")
 
 
 if __name__ == "__main__":

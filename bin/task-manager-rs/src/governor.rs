@@ -2734,6 +2734,8 @@ impl Desktop {
 
 const STATE: &str = "governor.json";
 
+static CACHED_STATUS_JSON: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 fn read_state() -> Value {
     runtime()
         .and_then(|d| d.read_string(STATE))
@@ -2743,7 +2745,25 @@ fn read_state() -> Value {
 }
 
 fn write_state(v: &Value) -> bool {
-    runtime().is_some_and(|d| d.write_atomic_fast(STATE, v.to_string().as_bytes()).is_ok())
+    let ok = runtime().is_some_and(|d| d.write_atomic_fast(STATE, v.to_string().as_bytes()).is_ok());
+    if ok {
+        if let Ok(mut g) = CACHED_STATUS_JSON.lock() {
+            *g = Some(status_json_from_value(v));
+        }
+    }
+    ok
+}
+
+/// Fast in-process governor status JSON for `watch --stream`: returns the
+/// snapshot already built in RAM by `write_state` (0 syscalls, 0 JSON parses),
+/// falling back to `status_json()` on cold start or CLI invocations.
+pub fn status_json_cached() -> String {
+    if let Ok(g) = CACHED_STATUS_JSON.lock() {
+        if let Some(s) = g.as_ref() {
+            return s.clone();
+        }
+    }
+    status_json()
 }
 
 /// cgroup -> (memory.high it had before us, value we last wrote).
@@ -3352,8 +3372,31 @@ pub fn parse_agx_util_pct(text: &str) -> Option<f64> {
     best
 }
 
+/// True when the root disk's blk-mq I/O scheduler honors `IOPRIO_CLASS_IDLE`
+/// (`bfq` and `mq-deadline` since Linux 5.14). `none` and `kyber` ignore I/O
+/// priority classes, so writing `io.prio.class` / `ioprio_set` there only adds
+/// persist/restore churn with no scheduling effect.
+pub fn io_prio_supported(sched: &str) -> bool {
+    matches!(sched, "bfq" | "mq-deadline")
+}
+
+/// Filesystem-aware `io.max` gate: on Btrfs, throttling a background writer
+/// below severe pressure can stall foreground `fsync`/transaction commits behind
+/// the capped cgroup's dirty extents, so only engage at `IO_PSI_IO_MAX_SEVERE`.
+pub fn io_max_want_fs(sched: &str, btrfs_root: bool, io_psi: f64, level: Level, writes_hot: bool) -> bool {
+    if !writes_hot {
+        return false;
+    }
+    if btrfs_root {
+        return io_psi >= IO_PSI_IO_MAX_SEVERE;
+    }
+    io_max_want(sched, io_psi, level, writes_hot)
+}
+
 /// Busiest GPU (%) from cheap sysfs counters: Asahi `agx_stats`, amdgpu /
 /// others' `gpu_busy_percent`. None when no GPU exposes one.
+/// Checks `power/runtime_status` first so runtime-suspended hybrid dGPUs
+/// never wake from PCI D3cold.
 fn gpu_busy_pct() -> Option<f64> {
     let rd = fs::read_dir("/sys/class/drm").ok()?;
     let mut best: Option<f64> = None;
@@ -3364,6 +3407,9 @@ fn gpu_busy_pct() -> Option<f64> {
             continue;
         }
         let dev = format!("/sys/class/drm/{name}/device");
+        if crate::gpu::pci_is_suspended(std::path::Path::new(&dev)) {
+            continue;
+        }
         let pct = crate::read_capped(&format!("{dev}/agx_stats"), 8192)
             .and_then(|t| parse_agx_util_pct(&t))
             .or_else(|| {
@@ -3674,6 +3720,8 @@ pub struct IoTarget {
     pub io_max: Option<String>,
     /// Explain reason of the cap (`"none io psi 17%"`).
     pub io_max_reason: String,
+    /// True when the root disk scheduler ignores `IOPRIO_CLASS_IDLE` (`none`/`kyber`).
+    pub skip_ioprio: bool,
 }
 
 /// Where the Performance Lab reads and writes; faked in tests.
@@ -4100,94 +4148,125 @@ impl PerfLab {
         events: &mut VecDeque<GovEvent>,
     ) {
         let newly = !self.io_scopes.contains(rel);
-        // 1. The scope's own io.prio.class, when the io controller is there.
-        if let Some((_, wrote)) = self.saved_io_prio.get(rel).cloned() {
-            if b.io_prio_class_get(rel).as_deref() != Some(wrote.as_str()) {
-                self.saved_io_prio.remove(rel); // changed by someone else: theirs now
+        // 1. The scope's own io.prio.class & ioprio_set(2), only when the root
+        //    scheduler honors ioprio (`bfq` / `mq-deadline`). If the scheduler
+        //    switched away at runtime (e.g. bfq -> kyber), release stale ioprio
+        //    ownership cleanly so it never pins `io_qos_count() > 0`.
+        if t.skip_ioprio {
+            let mut released = false;
+            if let Some((orig, wrote)) = self.saved_io_prio.get(rel).cloned() {
+                if b.io_prio_class_get(rel).as_deref() != Some(wrote.as_str())
+                    || b.io_prio_class_set(rel, &orig)
+                {
+                    self.saved_io_prio.remove(rel);
+                    released = true;
+                }
+            }
+            if let Some(stale_keys) = self.io_scope_keys.remove(rel) {
+                let kv: Vec<String> = stale_keys.into_iter().collect();
+                self.io_restore_keys(b, &kv);
+                let left: BTreeSet<String> =
+                    kv.into_iter().filter(|k| self.saved_ioprio_pids.contains_key(k)).collect();
+                if !left.is_empty() {
+                    self.io_scope_keys.insert(rel.to_string(), left);
+                }
+                released = true;
+            }
+            if released {
                 let _ = b.persist(self);
             }
-        } else if !self.io_prio_failed.contains(rel) {
-            if let Some(cur) = b.io_prio_class_get(rel).filter(|c| c != "idle") {
-                self.saved_io_prio.insert(rel.to_string(), (cur, "idle".to_string()));
-                if !b.persist(self) {
-                    self.saved_io_prio.remove(rel);
-                } else if !b.io_prio_class_set(rel, "idle") {
-                    self.saved_io_prio.remove(rel);
-                    self.io_prio_failed.insert(rel.to_string());
+        } else {
+            if let Some((_, wrote)) = self.saved_io_prio.get(rel).cloned() {
+                if b.io_prio_class_get(rel).as_deref() != Some(wrote.as_str()) {
+                    self.saved_io_prio.remove(rel); // changed by someone else: theirs now
                     let _ = b.persist(self);
                 }
-            }
-        }
-        // 2. ioprio_set(2) on its own-UID processes (pid:start keyed).
-        let mut keys = self.io_scope_keys.remove(rel).unwrap_or_default();
-        let mut gone = Vec::new();
-        for k in &keys {
-            let alive = parse_pid_key(k).is_some_and(|(p, s)| b.start_time(p) == Some(s));
-            let ours = alive
-                && self
-                    .saved_ioprio_pids
-                    .get(k)
-                    .is_some_and(|(_, w)| parse_pid_key(k).and_then(|(p, _)| b.ioprio_get(p)) == Some(*w));
-            if !ours {
-                gone.push(k.clone());
-            }
-        }
-        for k in &gone {
-            keys.remove(k);
-            self.saved_ioprio_pids.remove(k);
-        }
-        let mut pending: Vec<(String, u32, i32)> = Vec::new();
-        for &pid in t.pids.iter().take(IOPRIO_PIDS_PER_SCOPE) {
-            if keys.len() + pending.len() >= IOPRIO_PIDS_PER_SCOPE
-                || self.saved_ioprio_pids.len() + pending.len() >= IOPRIO_PIDS_MAX
-            {
-                break;
-            }
-            let Some(start) = b.start_time(pid) else { continue };
-            let key = format!("{pid}:{start}");
-            if keys.contains(&key) || self.saved_ioprio_pids.contains_key(&key) || self.ioprio_failed.contains(&key) {
-                continue;
-            }
-            let Some(cur) = b.ioprio_get(pid) else {
-                self.ioprio_failed.insert(key);
-                continue;
-            };
-            // Never take over a real-time task (we could not restore it) and
-            // leave one that already runs idle alone (nothing to own).
-            let class = crate::sys::ioprio_class(cur);
-            if class == crate::sys::IOPRIO_CLASS_RT
-                || class == crate::sys::IOPRIO_CLASS_IDLE
-                || !crate::sys::ioprio_valid_unprivileged(cur)
-            {
-                continue;
-            }
-            pending.push((key, pid, cur));
-        }
-        if !pending.is_empty() {
-            for (k, _, orig) in &pending {
-                self.saved_ioprio_pids.insert(k.clone(), (*orig, crate::sys::IOPRIO_IDLE));
-            }
-            if !b.persist(self) {
-                for (k, _, _) in &pending {
-                    self.saved_ioprio_pids.remove(k);
-                }
-            } else {
-                let mut failed = false;
-                for (k, pid, _) in pending {
-                    if b.ioprio_set(pid, crate::sys::IOPRIO_IDLE) {
-                        keys.insert(k);
-                    } else {
-                        failed = true;
-                        self.saved_ioprio_pids.remove(&k);
-                        self.ioprio_failed.insert(k);
+            } else if !self.io_prio_failed.contains(rel) {
+                if let Some(cur) = b.io_prio_class_get(rel).filter(|c| c != "idle") {
+                    self.saved_io_prio.insert(rel.to_string(), (cur, "idle".to_string()));
+                    if !b.persist(self) {
+                        self.saved_io_prio.remove(rel);
+                    } else if !b.io_prio_class_set(rel, "idle") {
+                        self.saved_io_prio.remove(rel);
+                        self.io_prio_failed.insert(rel.to_string());
+                        let _ = b.persist(self);
                     }
                 }
-                if failed {
-                    let _ = b.persist(self);
+            }
+            // 2. ioprio_set(2) on its own-UID processes (pid:start keyed).
+            let mut keys = self.io_scope_keys.remove(rel).unwrap_or_default();
+            let mut gone = Vec::new();
+            for k in &keys {
+                let alive = parse_pid_key(k).is_some_and(|(p, s)| b.start_time(p) == Some(s));
+                let ours = alive
+                    && self
+                        .saved_ioprio_pids
+                        .get(k)
+                        .is_some_and(|(_, w)| parse_pid_key(k).and_then(|(p, _)| b.ioprio_get(p)) == Some(*w));
+                if !ours {
+                    gone.push(k.clone());
                 }
             }
-        } else if !gone.is_empty() {
-            let _ = b.persist(self);
+            for k in &gone {
+                keys.remove(k);
+                self.saved_ioprio_pids.remove(k);
+            }
+            let mut pending: Vec<(String, u32, i32)> = Vec::new();
+            for &pid in t.pids.iter().take(IOPRIO_PIDS_PER_SCOPE) {
+                if keys.len() + pending.len() >= IOPRIO_PIDS_PER_SCOPE
+                    || self.saved_ioprio_pids.len() + pending.len() >= IOPRIO_PIDS_MAX
+                {
+                    break;
+                }
+                let Some(start) = b.start_time(pid) else { continue };
+                let key = format!("{pid}:{start}");
+                if keys.contains(&key) || self.saved_ioprio_pids.contains_key(&key) || self.ioprio_failed.contains(&key) {
+                    continue;
+                }
+                let Some(cur) = b.ioprio_get(pid) else {
+                    self.ioprio_failed.insert(key);
+                    continue;
+                };
+                // Never take over a real-time task (we could not restore it) and
+                // leave one that already runs idle alone (nothing to own).
+                let class = crate::sys::ioprio_class(cur);
+                if class == crate::sys::IOPRIO_CLASS_RT
+                    || class == crate::sys::IOPRIO_CLASS_IDLE
+                    || !crate::sys::ioprio_valid_unprivileged(cur)
+                {
+                    continue;
+                }
+                pending.push((key, pid, cur));
+            }
+            if !pending.is_empty() {
+                for (k, _, orig) in &pending {
+                    self.saved_ioprio_pids.insert(k.clone(), (*orig, crate::sys::IOPRIO_IDLE));
+                }
+                if !b.persist(self) {
+                    for (k, _, _) in &pending {
+                        self.saved_ioprio_pids.remove(k);
+                    }
+                } else {
+                    let mut failed = false;
+                    for (k, pid, _) in pending {
+                        if b.ioprio_set(pid, crate::sys::IOPRIO_IDLE) {
+                            keys.insert(k);
+                        } else {
+                            failed = true;
+                            self.saved_ioprio_pids.remove(&k);
+                            self.ioprio_failed.insert(k);
+                        }
+                    }
+                    if failed {
+                        let _ = b.persist(self);
+                    }
+                }
+            } else if !gone.is_empty() {
+                let _ = b.persist(self);
+            }
+            if !keys.is_empty() {
+                self.io_scope_keys.insert(rel.to_string(), keys);
+            }
         }
         // 3. io.max write cap on the root disk: a `none` queue ignores both
         // steps above (Apple Silicon ANS NVMe), and severe pressure needs more.
@@ -4197,10 +4276,9 @@ impl PerfLab {
             // Kept until I/O pressure calms down (io_max_calm_tick).
             self.io_max_verify(b, rel);
         }
-        let held = !keys.is_empty() || self.saved_io_prio.contains_key(rel) || self.saved_io_max.contains_key(rel);
-        if !keys.is_empty() {
-            self.io_scope_keys.insert(rel.to_string(), keys);
-        }
+        let held = self.io_scope_keys.contains_key(rel)
+            || self.saved_io_prio.contains_key(rel)
+            || self.saved_io_max.contains_key(rel);
         if held {
             self.io_scopes.insert(rel.to_string());
             if newly {
@@ -4861,10 +4939,17 @@ pub struct Governor {
     bg_renderer_failed: BTreeSet<String>,
     /// Two-speed calm tick counter: skips redundant 55-cgroup walks when completely idle.
     calm_skip_ticks: u8,
+    /// Hysteresis latch for calm-skip I/O PSI (enter < 3.5%, leave >= 5.0%).
+    calm_io_skip: bool,
     /// Forces a full cgroup/desktop scan on the next tick (set on focus/level/PSI events).
     force_scan: bool,
-    /// Last JSON written to `governor.json` so calm ticks avoid redundant disk/tmpfs rewrites.
+    /// Structural status key (excluding volatile float tails) last written to `governor.json`.
     last_status_json: std::cell::RefCell<String>,
+    /// Timestamp of last disk write of `governor.json` (throttles volatile-only flushes to 30 s).
+    last_status_flush: std::cell::Cell<Option<Instant>>,
+    /// Stat `(ino, mtime_s, mtime_ns, len)` of our last `governor.json` write so external
+    /// mutations (CLI `release_all` or tmpfs deletion) force an immediate rewrite.
+    last_status_meta: std::cell::RefCell<Option<(u64, i64, i64, u64)>>,
     /// Last focused window PID so 1 Hz title updates (e.g. Bybit ticker) do not
     /// trigger redundant scope un-slack / "unnap" storms.
     last_focused_pid: Option<u64>,
@@ -4967,8 +5052,11 @@ impl Governor {
             saved_bg_renderer_nice: load_saved_nice_key(&rem, "saved_bg_renderer_nice"),
             bg_renderer_failed: BTreeSet::new(),
             calm_skip_ticks: 0,
+            calm_io_skip: true,
             force_scan: true,
             last_status_json: std::cell::RefCell::new(String::new()),
+            last_status_flush: std::cell::Cell::new(None),
+            last_status_meta: std::cell::RefCell::new(None),
             last_focused_pid: None,
             default_slice_ns: crate::sys::get_task_sched_slice(0),
             focus_threads_cache: None,
@@ -5402,17 +5490,25 @@ impl Governor {
         self.io_delegated = io_delegated();
         self.sched_ext_ops = crate::sys::read_sched_ext_ops();
 
-        // Two-speed calm fast-path: when memory is comfortable (>= 55% avail),
-        // pressure is calm, no caps/naps/I/O holds are active, and no focus or
+        // Two-speed calm fast-path: when firmly Calm (`avail_pct >= elevated_exit_pct`,
+        // working on 8 GB, 16 GB, and 32+ GB hosts), no caps/naps/I/O holds are active,
+        // I/O PSI is calm (hysteresis: enter < 3.5%, leave >= 5.0%), and no focus or
         // PSI event occurred, scan full cgroup leaves every 5th tick (10 s)
         // instead of every 2 s. Cuts calm daemon CPU & Hyprland IPC by ~5x.
+        if self.calm_io_skip {
+            if self.io_psi >= IO_PSI_IO_MAX {
+                self.calm_io_skip = false;
+            }
+        } else if self.io_psi < 3.5 {
+            self.calm_io_skip = true;
+        }
         let can_skip_calm = !self.force_scan
             && lvl == Level::Calm
             && !fc_guard
             && !cpu_busy
             && !self.cpu_load
-            && avail_pct >= 55.0
-            && self.io_psi < IO_PSI_QOS
+            && avail_pct >= p.elevated_exit
+            && self.calm_io_skip
             && !lab.frame_guard
             && self.saved.is_empty()
             && self.saved_cpu.is_empty()
@@ -5595,7 +5691,7 @@ impl Governor {
             }
 
             // Per-renderer background containment INSIDE focused/visible
-            // Chrome & Electron scopes: when DefaultLimitNICE=20 lets Chromium
+            // Chrome & Electron scopes: when LimitNICE=20 lets Chromium
             // renice its own hidden tab renderers (nice > 0), clamp ONLY those
             // background renderers to E-cores (uclamp_max) + 100 ms timerslack
             // without touching the active tab, GPU, network, or audio processes.
@@ -5648,7 +5744,7 @@ impl Governor {
                         Some(dev)
                             if self.io_delegated
                                 && cap_allowed
-                                && io_max_want(&self.root_io_sched, cap_io_psi, lvl, tr.writes_hammering()) =>
+                                && io_max_want_fs(&self.root_io_sched, self.btrfs_root, cap_io_psi, lvl, tr.writes_hammering()) =>
                         {
                             Some(dev.to_string())
                         }
@@ -5656,10 +5752,15 @@ impl Governor {
                     };
                     let io_max_reason =
                         format!("{} desktop io psi {:.0}%", self.root_io_sched, cap_io_psi).trim_start().to_string();
-                    let own = own.unwrap_or_else(|| own_pids(&pids, IOPRIO_PIDS_PER_SCOPE));
+                    let skip_ioprio = !self.root_io_sched.is_empty() && !io_prio_supported(&self.root_io_sched);
+                    let own = if skip_ioprio {
+                        Vec::new()
+                    } else {
+                        own.unwrap_or_else(|| own_pids(&pids, IOPRIO_PIDS_PER_SCOPE))
+                    };
                     io_targets.insert(
                         rel.clone(),
-                        IoTarget { pids: own, label: lbl.clone(), reason, mb_s, io_max, io_max_reason },
+                        IoTarget { pids: own, label: lbl.clone(), reason, mb_s, io_max, io_max_reason, skip_ioprio },
                     );
                 }
             }
@@ -6694,7 +6795,7 @@ impl Governor {
     }
 
     /// Rootless per-TID E-core `uclamp_max` containment for Chromium/Electron
-    /// background renderers (`nice > 0`, unlocked by `DefaultLimitNICE=20`).
+    /// background renderers (`nice > 0`, unlocked by `LimitNICE=20`).
     /// Restores immediately when Chromium raises the tab back to `nice <= 0`.
     /// Deepen Chromium/Electron background renderer `nice` from +5 to +10
     /// (EEVDF share vs active nice-0 tab goes from 3.1:1 to 9.3:1) inside a
@@ -7048,6 +7149,8 @@ impl Governor {
     /// Ownership only (status untouched): called right before each write.
     fn persist(&self) -> bool {
         self.last_status_json.borrow_mut().clear();
+        self.last_status_flush.set(None);
+        *self.last_status_meta.borrow_mut() = None;
         let mut v = read_state();
         v["saved"] = saved_json(&self.saved);
         v["saved_cpu"] = saved_json(&self.saved_cpu);
@@ -7134,10 +7237,40 @@ impl Governor {
         if let Some(low) = &self.legacy_saved_low {
             v["saved_low"] = low.clone();
         }
-        let serialized = v.to_string();
-        if serialized != *self.last_status_json.borrow() {
-            if runtime().is_some_and(|d| d.write_atomic_fast(STATE, serialized.as_bytes()).is_ok()) {
-                *self.last_status_json.borrow_mut() = serialized;
+        // Always refresh the in-process RAM cache for `watch --stream` (0 syscalls,
+        // built outside the mutex so stream readers always see fresh status).
+        let live_status = status_json_from_value(&v);
+        if let Ok(mut g) = CACHED_STATUS_JSON.lock() {
+            *g = Some(live_status);
+        }
+        // Structural dedup key strips volatile float tails (`io_psi_some10`,
+        // `refault_mb_s`, `stall_ms_5m`) so calm float decay doesn't rewrite
+        // `governor.json` 30 times/min. Flush immediately on structural change
+        // or external file mutation, and at most every 30 s for volatile-only drift.
+        let mut structural = v.clone();
+        structural["io_psi_some10"] = Value::Null;
+        structural["refault_mb_s"] = Value::Null;
+        structural["stall_ms_5m"] = Value::Null;
+        let struct_key = structural.to_string();
+        let struct_changed = struct_key != *self.last_status_json.borrow();
+        let rt_dir = runtime();
+        let ext_changed = !struct_changed
+            && rt_dir
+                .as_ref()
+                .and_then(|d| d.meta_key(STATE))
+                != *self.last_status_meta.borrow();
+        let stale_flush = self
+            .last_status_flush
+            .get()
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+        if struct_changed || ext_changed || stale_flush {
+            let serialized = v.to_string();
+            if let Some(d) = rt_dir {
+                if d.write_atomic_fast(STATE, serialized.as_bytes()).is_ok() {
+                    *self.last_status_json.borrow_mut() = struct_key;
+                    self.last_status_flush.set(Some(Instant::now()));
+                    *self.last_status_meta.borrow_mut() = d.meta_key(STATE);
+                }
             }
         }
     }
@@ -7479,6 +7612,10 @@ fn valid_sched_name(s: &str) -> bool {
 
 pub fn status_json() -> String {
     let v = read_state();
+    status_json_from_value(&v)
+}
+
+fn status_json_from_value(v: &Value) -> String {
     // Only the fields the UI renders, re-validated.
     let lim: Vec<Value> = v["limited"]
         .as_array()
