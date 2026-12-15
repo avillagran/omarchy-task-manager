@@ -3144,6 +3144,287 @@ def cmd_pref(key, value):
             os.close(fd)
 
 
+def cmd_prefs_batch(pairs):
+    """Apply multiple UI prefs atomically under `prefs.lock` (`key=val` or `key=__unset__`)."""
+    updates = []
+    for pair in pairs[:32]:
+        if "=" not in pair:
+            continue
+        k, raw = pair.split("=", 1)
+        kind = PREF_KEYS.get(k)
+        if not kind:
+            continue
+        if raw == "__unset__":
+            updates.append((k, None))
+        else:
+            val = pref_value(kind, raw)
+            if val is not None:
+                updates.append((k, val))
+    if not updates:
+        return
+    d = state_dir()
+    if not d:
+        return
+    fd = None
+    try:
+        deadline = time.monotonic() + 2.0
+        while fd is None:
+            fd = d.try_lock("prefs.lock")
+            if fd is None:
+                if time.monotonic() >= deadline:
+                    warn("preferences lock timed out")
+                    return
+                time.sleep(.01)
+        v = read_prefs()
+        for k, val in updates:
+            if val is None:
+                v.pop(k, None)
+            else:
+                v[k] = val
+        d.write_atomic(PREFS, json.dumps(v, separators=(",", ":")).encode())
+    except OSError:
+        warn("preferences lock unavailable")
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def cmd_probe():
+    """Deterministic rootless hardware/kernel capability probe (mirrors Rust probe.rs)."""
+    mem_total_mb = 0
+    txt = read_trim("/proc/meminfo", 64 * 1024) or ""
+    for line in txt.splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                mem_total_mb = int(parts[1]) // 1024
+            break
+    page_size_kb = max(1, os.sysconf("SC_PAGE_SIZE") // 1024)
+    logical_cpus = os.cpu_count() or 1
+    topo = cpu_topology()
+    ecore_pct, p_cores = (topo[0], topo[1]) if topo else (None, None)
+    scx_ops = read_sched_ext_ops()
+    rdev, rsched = read_root_block_io()
+    rot = (read_trim("/sys/dev/block/%s/queue/rotational" % rdev) == "1") if rdev else False
+    btrfs = is_btrfs_root()
+
+    drivers = []
+    try:
+        for name in sorted(os.listdir("/sys/class/drm")):
+            if not name.startswith("card") or "-" in name:
+                continue
+            try:
+                drv = os.path.basename(os.readlink("/sys/class/drm/%s/device/driver" % name))
+                if drv and drv not in drivers:
+                    drivers.append(drv)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    rank = {"legacy_or_sw": 0, "entry_igpu": 1, "pro_or_dgpu": 2}
+    gpu_driver, gpu_class = "", "legacy_or_sw"
+    for d in drivers:
+        if d in ("apple-drm", "simpledrm", "vkms", "vgem", "evdi", "udl"):
+            continue
+        if d in ("nvidia", "amdgpu", "nouveau"):
+            cls = "entry_igpu" if mem_total_mb <= 4096 else "pro_or_dgpu"
+        elif d.startswith("aurora") or d == "asahi":
+            cls = "pro_or_dgpu" if mem_total_mb >= 12288 else "entry_igpu"
+        elif d == "xe":
+            cls = "pro_or_dgpu" if mem_total_mb >= 16384 else "entry_igpu"
+        elif d == "i915":
+            cls = "legacy_or_sw" if mem_total_mb <= 4096 else "entry_igpu"
+        else:
+            cls = "legacy_or_sw"
+        if not gpu_driver or rank[cls] > rank[gpu_class]:
+            gpu_driver, gpu_class = d, cls
+    if not gpu_driver:
+        gpu_driver, gpu_class = "software", "legacy_or_sw"
+
+    zram_b = read_trim("/sys/block/zram0/disksize") or "0"
+    zram_mb = (int(zram_b) // (1024 * 1024)) if zram_b.isdigit() else 0
+    zram_algo = ""
+    for tok in (read_trim("/sys/block/zram0/comp_algorithm") or "").split():
+        if tok.startswith("[") and tok.endswith("]") and len(tok) > 2:
+            zram_algo = tok[1:-1]
+            break
+    swaps_txt = read_trim("/proc/swaps", 32 * 1024) or ""
+    has_swap = zram_mb > 0 or any(l.strip() for l in swaps_txt.splitlines()[1:])
+
+    has_battery = False
+    try:
+        for ent in os.listdir("/sys/class/power_supply"):
+            p = "/sys/class/power_supply/" + ent
+            if read_trim(p + "/type") == "Battery" and read_trim(p + "/scope") != "Device":
+                has_battery = True
+                break
+    except OSError:
+        pass
+
+    has_cpu_ctrl = has_controller(user_root(), "cgroup.controllers", "cpu")
+    if not has_cpu_ctrl:
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+        for cp in ("/etc/systemd/user/app-.scope.d/10-omarchy.conf",
+                   "/usr/lib/systemd/user/app-.scope.d/10-omarchy.conf",
+                   xdg + "/systemd/user/app-.scope.d/10-omarchy-tm-cpu.conf",
+                   xdg + "/systemd/user/app-.scope.d/10-omarchy-cpu.conf"):
+            t = read_trim(cp, 4096) or ""
+            if any(l.lstrip().startswith("CPUWeight=") for l in t.splitlines()):
+                has_cpu_ctrl = True
+                break
+
+    has_rlimit_nice = False
+    for line in (read_trim("/proc/self/limits", 16 * 1024) or "").splitlines():
+        if line.startswith("Max nice priority"):
+            toks = line.split()
+            if toks and toks[-1].isdigit() and int(toks[-1]) >= 20:
+                has_rlimit_nice = True
+            break
+
+    cap_timerslack = False
+    orig_sl = read_trim("/proc/self/timerslack_ns")
+    if orig_sl is not None:
+        try:
+            write_kernel_io("/proc/self/timerslack_ns", "50000000")
+            cap_timerslack = read_trim("/proc/self/timerslack_ns") == "50000000"
+        except OSError:
+            pass
+        finally:
+            try:
+                write_kernel_io("/proc/self/timerslack_ns", orig_sl)
+            except OSError:
+                pass
+    pid = os.getpid()
+    cap_ioprio = False
+    orig_io = ioprio_get(pid)
+    if orig_io is not None:
+        try:
+            cap_ioprio = bool(ioprio_set(pid, IOPRIO_CLASS_IDLE) and ioprio_get(pid) == IOPRIO_CLASS_IDLE)
+        finally:
+            ioprio_set(pid, orig_io)
+    cap_uclamp = False
+    orig_uc = get_task_uclamp_max(pid) if "get_task_uclamp_max" in globals() else None
+    if orig_uc is not None and "set_task_uclamp_max" in globals():
+        tv = 768 if orig_uc == 512 else 512
+        try:
+            cap_uclamp = bool(set_task_uclamp_max(pid, tv) and get_task_uclamp_max(pid) == tv)
+        finally:
+            set_task_uclamp_max(pid, orig_uc)
+    cap_eevdf = False
+    cap_nice_20 = False
+    if has_rlimit_nice:
+        try:
+            os.setpriority(os.PRIO_PROCESS, 0, 5)
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
+            cap_nice_20 = True
+        except OSError:
+            pass
+
+    gb_str = "%d GB" % max(1, (mem_total_mb + 512) // 1024)
+    recs = []
+    if 0 < mem_total_mb <= 4096:
+        recs.append({"key": "governorProfile", "value": "proactive", "status": "value",
+                     "reason_code": "probeGovProactiveLowRam", "reason_arg": gb_str})
+    else:
+        recs.append({"key": "governorProfile", "value": "auto", "status": "value",
+                     "reason_code": "probeGovAuto", "reason_arg": gb_str})
+
+    ram_cap = 85 if 0 < mem_total_mb <= 4096 else (91 if mem_total_mb <= 9216 else (90 if mem_total_mb <= 18432 else (92 if mem_total_mb <= 36864 else 94)))
+    recs.append({"key": "watchMaxRam", "value": ram_cap, "status": "value",
+                 "reason_code": "probeWatchRamTier", "reason_arg": "%d%%" % ram_cap})
+
+    if has_swap:
+        arg = (("zram " + zram_algo).strip() if zram_mb > 0 else "swap")
+        recs.append({"key": "govReclaim", "value": True, "status": "on",
+                     "reason_code": "probeReclaimOn", "reason_arg": arg})
+    else:
+        recs.append({"key": "govReclaim", "value": False, "status": "unsupported",
+                     "reason_code": "probeReclaimNoSwap", "reason_arg": ""})
+
+    if scx_ops:
+        recs.append({"key": "govAppNap", "value": True, "status": "on",
+                     "reason_code": "probeAppNapScx", "reason_arg": scx_ops})
+    elif not has_cpu_ctrl:
+        recs.append({"key": "govAppNap", "value": True, "status": "needs_dropin",
+                     "reason_code": "probeNeedsCpuDropin", "reason_arg": "+cpu"})
+    else:
+        recs.append({"key": "govAppNap", "value": True, "status": "on",
+                     "reason_code": "probeAppNapOn", "reason_arg": ""})
+
+    if scx_ops:
+        recs.append({"key": "govSessionBoost", "value": "off", "status": "off",
+                     "reason_code": "probeDeferScx", "reason_arg": scx_ops})
+    elif p_cores is not None:
+        if p_cores >= 4 and cap_uclamp:
+            recs.append({"key": "govSessionBoost", "value": "auto", "status": "value",
+                         "reason_code": "probeSessionBoostHybrid", "reason_arg": "%dP" % p_cores})
+        else:
+            recs.append({"key": "govSessionBoost", "value": "off", "status": "off",
+                         "reason_code": "probeSessionBoostFewPcores", "reason_arg": "%dP" % p_cores})
+    else:
+        recs.append({"key": "govSessionBoost", "value": "off", "status": "unsupported",
+                     "reason_code": "probeSessionBoostHomog", "reason_arg": ""})
+
+    recs.append({"key": "govTimerslack", "value": cap_timerslack,
+                 "status": "on" if cap_timerslack else "unsupported",
+                 "reason_code": "probeTimerslackOn" if cap_timerslack else "probeTimerslackUnsupported",
+                 "reason_arg": ""})
+
+    if rsched in ("bfq", "mq-deadline") and cap_ioprio:
+        recs.append({"key": "govIoQos", "value": True, "status": "on",
+                     "reason_code": "probeIoQosSupported", "reason_arg": rsched})
+    else:
+        recs.append({"key": "govIoQos", "value": False, "status": "unsupported",
+                     "reason_code": "probeIoQosInactive", "reason_arg": rsched or "unknown"})
+
+    if gpu_class == "legacy_or_sw":
+        recs.append({"key": "govFrameGuard", "value": True, "status": "on",
+                     "reason_code": "probeFrameGuardLegacyGpu", "reason_arg": gpu_driver})
+    else:
+        recs.append({"key": "govFrameGuard", "value": False, "status": "off",
+                     "reason_code": "probeFrameGuardFastGpu", "reason_arg": gpu_driver})
+
+    enough_cores = (p_cores >= 4) if p_cores is not None else (logical_cpus >= 8)
+    if scx_ops:
+        recs.append({"key": "govFocusBoost", "value": False, "status": "off",
+                     "reason_code": "probeDeferScx", "reason_arg": scx_ops})
+    elif not enough_cores or mem_total_mb < 12288:
+        arg = ("%dP" % p_cores) if p_cores is not None else ("%dC / %s" % (logical_cpus, gb_str))
+        recs.append({"key": "govFocusBoost", "value": False, "status": "off",
+                     "reason_code": "probeFocusBoostThermalGuard", "reason_arg": arg})
+    elif not has_cpu_ctrl:
+        recs.append({"key": "govFocusBoost", "value": False, "status": "needs_dropin",
+                     "reason_code": "probeNeedsCpuDropin", "reason_arg": "+cpu"})
+    else:
+        recs.append({"key": "govFocusBoost", "value": True, "status": "on",
+                     "reason_code": "probeFocusBoostOn", "reason_arg": "cpu.weight 500"})
+
+    if (0 < mem_total_mb <= 4096) or gpu_class == "legacy_or_sw":
+        recs.append({"key": "smoothGraphs", "value": False, "status": "off",
+                     "reason_code": "probeSmoothGraphsOff", "reason_arg": gpu_driver})
+    else:
+        recs.append({"key": "smoothGraphs", "value": True, "status": "on",
+                     "reason_code": "probeSmoothGraphsOn", "reason_arg": ""})
+
+    out({
+        "hardware": {
+            "mem_total_mb": mem_total_mb, "page_size_kb": page_size_kb,
+            "logical_cpus": logical_cpus, "p_cores": p_cores,
+            "ecore_uclamp_pct": ecore_pct, "sched_ext_ops": scx_ops,
+            "root_io_sched": rsched, "root_rotational": rot, "btrfs_root": btrfs,
+            "gpu_driver": gpu_driver, "gpu_class": gpu_class,
+            "zram_mb": zram_mb, "zram_algo": zram_algo, "has_swap": has_swap,
+            "has_battery": has_battery, "has_cpu_ctrl": has_cpu_ctrl,
+            "has_rlimit_nice": has_rlimit_nice,
+        },
+        "caps": {
+            "uclamp": cap_uclamp, "eevdf_slice": cap_eevdf,
+            "timerslack": cap_timerslack, "ioprio": cap_ioprio, "nice_20": cap_nice_20,
+        },
+        "recommendations": recs,
+    })
+
+
 def cmd_rule(comm_name, mode):
     """Set or clear a per-app memory rule (`pin` | `eager` | `smart`)."""
     if not valid_rule_comm(comm_name) or mode not in ("pin", "eager", "smart", "clear", "none"):
@@ -3190,7 +3471,7 @@ def cmd_popup(arg):
     if not d:
         sys.exit(1)
     if arg is None:
-        b = d.read_capped("popup", 16)
+        b = d.read_kernel("popup", 16)
         print(1 if b and b[:1] == b"1" else 0)
     elif arg in ("0", "1"):
         if not d.write_atomic("popup", arg.encode()):
@@ -5854,13 +6135,15 @@ def _is_audio_thread_comm(name):
 
 
 def _read_timerslack_ns(pid, tid):
-    s = read_trim("/proc/%d/task/%d/timerslack_ns" % (pid, tid))
+    # Linux procfs exposes timerslack_ns on `/proc/<tid>/timerslack_ns`
+    # (tgid_base_stuff), not under `/proc/<pid>/task/<tid>/timerslack_ns`.
+    s = read_trim("/proc/%d/timerslack_ns" % tid)
     return int(s) if s and s.isdigit() else None
 
 
 def _write_timerslack_ns(pid, tid, ns):
     try:
-        write_kernel_io("/proc/%d/task/%d/timerslack_ns" % (pid, tid), str(ns))
+        write_kernel_io("/proc/%d/timerslack_ns" % tid, str(ns))
         return True
     except OSError:
         return False
@@ -8277,7 +8560,7 @@ class Hist:
 
 def popup_open():
     d = runtime()
-    b = d.read_capped("popup", 16) if d else None
+    b = d.read_kernel("popup", 16) if d else None
     return bool(b) and b[:1] == b"1"
 
 
@@ -9493,8 +9776,12 @@ def main(args):
         cmd_history()
     elif cmd == "gpus" and len(args) == 1:
         cmd_gpus()
+    elif cmd == "probe" and args[1:] in ([], ["--json"]):
+        cmd_probe()
     elif cmd == "pref" and len(args) == 3:
         cmd_pref(args[1], args[2])
+    elif cmd == "prefs-batch" and len(args) >= 2:
+        cmd_prefs_batch(args[1:])
     elif cmd == "rule" and len(args) == 3:
         cmd_rule(args[1], args[2])
     elif cmd == "shell-reset" and args[1:] in ([], ["force"], ["list"]):

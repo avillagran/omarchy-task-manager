@@ -24,6 +24,7 @@ mod anr;
 mod governor;
 mod gpu;
 mod hypr;
+mod probe;
 mod safefs;
 mod shell;
 mod sys;
@@ -4334,6 +4335,47 @@ fn cmd_pref(key: &str, value: &str) {
     let _ = d.write_atomic(PREFS, v.to_string().as_bytes());
 }
 
+/// Apply multiple UI preferences atomically under `prefs.lock` (`key=value`,
+/// or `key=__unset__` to delete an override and restore default for exact Undo).
+fn cmd_prefs_batch(pairs: &[String]) {
+    let mut updates: Vec<(&str, Option<Value>)> = Vec::new();
+    for pair in pairs.iter().take(32) {
+        let Some((k, raw)) = pair.split_once('=') else {
+            continue;
+        };
+        let Some((_, kind)) = PREF_KEYS.iter().find(|(pk, _)| *pk == k) else {
+            continue;
+        };
+        if raw == "__unset__" {
+            updates.push((k, None));
+        } else if let Some(val) = pref_value(kind, raw) {
+            updates.push((k, Some(val)));
+        }
+    }
+    if updates.is_empty() {
+        return;
+    }
+    let Some(d) = state_dir() else { return };
+    let Some(_lock) = lock_wait(&d, "prefs.lock", LOCK_WAIT) else {
+        eprintln!("task-manager: preferences lock unavailable");
+        return;
+    };
+    let mut v = read_prefs_fresh();
+    if let Value::Object(obj) = &mut v {
+        for (k, val) in updates {
+            match val {
+                Some(val) => {
+                    obj.insert(k.to_string(), val);
+                }
+                None => {
+                    obj.remove(k);
+                }
+            }
+        }
+    }
+    let _ = d.write_atomic(PREFS, v.to_string().as_bytes());
+}
+
 /// Set or clear a per-app memory rule (`pin` | `eager` | `smart`), atomic under `prefs.lock`.
 fn cmd_rule(comm_name: &str, mode: &str) {
     if !valid_rule_comm(comm_name) || !matches!(mode, "pin" | "eager" | "smart") {
@@ -6493,7 +6535,9 @@ fn main() {
         "gpus" if args.len() == 2 => gpu::cmd_gpus(),
         "gpu-stream" if args.len() == 2 => gpu::cmd_gpu_stream(),
         "fps" if args.len() == 2 => println!("{}", hypr::fps_snapshot_json()),
+        "probe" if args.len() == 2 || (args.len() == 3 && args[2] == "--json") => probe::cmd_probe(),
         "pref" if args.len() == 4 => cmd_pref(&args[2], &args[3]),
+        "prefs-batch" if args.len() >= 3 => cmd_prefs_batch(&args[2..]),
         "rule" if args.len() == 4 => cmd_rule(&args[2], &args[3]),
         "shell-reset" => match args.get(2).map(String::as_str) {
             Some("list") => shell::cmd_shell_reset_list(),

@@ -2610,6 +2610,159 @@ BarWidget {
     }
   }
 
+  // --- Deterministic Hardware Check & Auto-Configure (`task-manager probe`) -
+  // Zero sudo, zero synthetic load, zero silent writes. Snapshots previous
+  // prefs for exact atomic Undo via `prefs-batch`.
+  property var probeHw: null
+  property var probeCaps: null
+  property var probeRows: []
+  property bool probeRunning: false
+  property bool probeOpen: false
+  property var probeUndoPairs: []
+  property var probeUndoSnap: null
+  property int probeSelectedCount: {
+    var n = 0
+    for (var i = 0; i < probeRows.length; i++) {
+      if (probeRows[i].differs && probeRows[i].selected) n++
+    }
+    return n
+  }
+  function probeCurrentVal(key) {
+    if (key === "governorProfile") return root.governorProfile
+    if (key === "watchMaxRam") return root.watchMaxRam
+    if (key === "govReclaim") return root.govReclaim
+    if (key === "govAppNap") return root.govAppNap
+    if (key === "govSessionBoost") return root.govSessionBoost
+    if (key === "govTimerslack") return root.govTimerslack
+    if (key === "govIoQos") return root.govIoQos
+    if (key === "govFrameGuard") return root.govFrameGuard
+    if (key === "govFocusBoost") return root.govFocusBoost
+    if (key === "smoothGraphs") return root.smoothGraphs
+    return undefined
+  }
+  function probeFeatureLabel(key) {
+    if (key === "governorProfile") return root.tr("prefsGovProfile")
+    if (key === "watchMaxRam") return root.tr("prefsWatchRam")
+    if (key === "govReclaim") return root.tr("prefsGovReclaim")
+    if (key === "govAppNap") return root.tr("prefsGovAppNap")
+    if (key === "govSessionBoost") return root.tr("prefsGovSessionBoost")
+    if (key === "govTimerslack") return root.tr("prefsGovTimerslack")
+    if (key === "govIoQos") return root.tr("prefsGovIoQos")
+    if (key === "govFrameGuard") return root.tr("prefsGovFrameGuard")
+    if (key === "govFocusBoost") return root.tr("prefsGovFocusBoost")
+    if (key === "smoothGraphs") return root.tr("prefsSmoothGraphs")
+    return key
+  }
+  function probeValText(key, v) {
+    if (typeof v === "boolean") return v ? root.tr("probeOn") : root.tr("probeOff")
+    if (key === "watchMaxRam") return String(v) + "%"
+    return String(v)
+  }
+  function probeArgValue(v) {
+    if (typeof v === "boolean") return v ? "1" : "0"
+    return String(v)
+  }
+  function probeReasonText(code, arg) {
+    if (!code) return ""
+    var s = root.tr(code)
+    if (s === code) return arg || ""
+    return arg ? root.trFmt(code, arg) : s
+  }
+  function rebuildProbeRows(recs) {
+    var out = []
+    var prefsObj = root.prefs || {}
+    for (var i = 0; i < recs.length; i++) {
+      var r = recs[i]
+      if (!r || typeof r.key !== "string") continue
+      var cur = root.probeCurrentVal(r.key)
+      var differs = cur !== r.value
+      var manual = Object.prototype.hasOwnProperty.call(prefsObj, r.key)
+      out.push({
+        key: r.key,
+        current: cur,
+        value: r.value,
+        status: r.status || "",
+        reason_code: r.reason_code || "",
+        reason_arg: r.reason_arg || "",
+        differs: differs,
+        manual: manual,
+        selected: differs && !manual
+      })
+    }
+    root.probeRows = out
+  }
+  function toggleProbeRow(idx) {
+    if (idx < 0 || idx >= root.probeRows.length) return
+    var next = root.probeRows.slice()
+    var row = Object.assign({}, next[idx])
+    if (!row.differs) return
+    row.selected = !row.selected
+    next[idx] = row
+    root.probeRows = next
+  }
+  function runHardwareProbe() {
+    if (probeProc.running || !root.engineReady) return
+    root.probeRunning = true
+    probeProc.running = true
+  }
+  function applyHardwareProbe() {
+    if (!root.engineReady) return
+    var pairs = []
+    var undoPairs = []
+    var curPrefs = Object.assign({}, root.prefs || {})
+    var snap = Object.assign({}, root.prefs || {})
+    for (var i = 0; i < root.probeRows.length; i++) {
+      var row = root.probeRows[i]
+      if (!row.differs || !row.selected) continue
+      pairs.push(row.key + "=" + root.probeArgValue(row.value))
+      if (Object.prototype.hasOwnProperty.call(snap, row.key)) {
+        undoPairs.push(row.key + "=" + root.probeArgValue(snap[row.key]))
+      } else {
+        undoPairs.push(row.key + "=__unset__")
+      }
+      curPrefs[row.key] = row.value
+    }
+    if (pairs.length === 0) return
+    root.probeUndoSnap = snap
+    root.probeUndoPairs = undoPairs
+    root.prefs = curPrefs
+    root._lastPrefsJson = ""
+    Quickshell.execDetached([root.binPath, "prefs-batch"].concat(pairs))
+    root.rebuildProbeRows(root.probeRows)
+  }
+  function undoHardwareProbe() {
+    if (!root.engineReady || !root.probeUndoPairs || root.probeUndoPairs.length === 0) return
+    var pairs = root.probeUndoPairs.slice()
+    if (root.probeUndoSnap) {
+      root.prefs = Object.assign({}, root.probeUndoSnap)
+      root._lastPrefsJson = ""
+    }
+    root.probeUndoPairs = []
+    root.probeUndoSnap = null
+    Quickshell.execDetached([root.binPath, "prefs-batch"].concat(pairs))
+    if (root.probeRows.length > 0) root.rebuildProbeRows(root.probeRows)
+  }
+  Process {
+    id: probeProc
+    command: root.capped(16384, 5, [root.binPath, "probe", "--json"])
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.probeRunning = false
+        try {
+          var d = JSON.parse(root.clip(text, 16384) || "{}")
+          if (d && d.hardware && Array.isArray(d.recommendations)) {
+            root.probeHw = d.hardware
+            root.probeCaps = d.caps || {}
+            root.rebuildProbeRows(d.recommendations)
+            root.probeOpen = true
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
   // --- optional Hyprland additions (keybinds, veil rule) -------------------
   // Nothing is written from here. "Apply"/"Remove" open a terminal where
   // bin/task-manager-configure.sh shows the exact change to ~/.config/hypr
@@ -4538,6 +4691,169 @@ BarWidget {
               width: parent.width
               spacing: Style.space(8)
 
+              // Deterministic rootless Hardware Check & Auto-Configure card
+              PrefCard {
+                id: probeCard
+                title: root.tr("probeTitle")
+                hint: root.tr("probeHint")
+                accentTitle: true
+
+                PrefRow {
+                  title: root.probeRunning
+                         ? root.tr("probeRunning")
+                         : (root.probeOpen && root.probeHw
+                            ? root.trFmt("probeSummaryLine",
+                                         Math.max(1, Math.round((root.probeHw.mem_total_mb || 0) / 1024)),
+                                         root.probeHw.p_cores
+                                           ? (root.probeHw.p_cores + "P/" + root.probeHw.logical_cpus + "C")
+                                           : (root.probeHw.logical_cpus + "C"),
+                                         root.probeHw.gpu_driver || "gpu",
+                                         root.probeHw.root_io_sched || "?")
+                            : root.tr("probePrompt"))
+                  Chip {
+                    visible: root.probeUndoPairs && root.probeUndoPairs.length > 0
+                    label: root.tr("probeUndo")
+                    onClicked: root.undoHardwareProbe()
+                  }
+                  Chip {
+                    label: root.probeRunning ? "..." : (root.probeOpen ? root.tr("probeRecheck") : root.tr("probeCheck"))
+                    active: !root.probeOpen
+                    onClicked: root.runHardwareProbe()
+                  }
+                }
+
+                Flow {
+                  visible: root.probeOpen && root.probeHw !== null
+                  width: parent.width
+                  spacing: Style.space(4)
+                  Pill {
+                    visible: root.probeHw && root.probeHw.zram_mb > 0
+                    label: "zram" + (root.probeHw && root.probeHw.zram_algo ? (" " + root.probeHw.zram_algo) : "")
+                    tint: Color.accent
+                  }
+                  Pill {
+                    visible: root.probeHw && root.probeHw.root_rotational === true
+                    label: "HDD"
+                    tint: Color.warning
+                  }
+                  Pill {
+                    visible: root.probeHw && root.probeHw.sched_ext_ops
+                    label: "scx: " + (root.probeHw && root.probeHw.sched_ext_ops ? root.probeHw.sched_ext_ops : "")
+                    tint: Color.accent
+                  }
+                  Pill {
+                    visible: root.probeCaps && root.probeCaps.timerslack === true
+                    label: "✓ timerslack"
+                    tint: root.dimText(0.75)
+                  }
+                  Pill {
+                    visible: root.probeCaps && root.probeCaps.uclamp === true
+                    label: "✓ uclamp"
+                    tint: root.dimText(0.75)
+                  }
+                  Pill {
+                    visible: root.probeCaps && root.probeCaps.nice_20 === true
+                    label: "✓ nice 20"
+                    tint: root.dimText(0.75)
+                  }
+                }
+
+                Column {
+                  visible: root.probeOpen && root.probeRows.length > 0
+                  width: parent.width
+                  spacing: Style.space(4)
+
+                  Repeater {
+                    model: root.probeRows
+                    delegate: Rectangle {
+                      required property var modelData
+                      required property int index
+                      width: parent ? parent.width : 0
+                      implicitHeight: pRowCol.implicitHeight + 8
+                      height: implicitHeight
+                      radius: Math.max(0, Style.cornerRadius - 4)
+                      color: modelData.differs && modelData.selected
+                             ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.10)
+                             : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
+                      border.width: modelData.differs && modelData.selected ? 1 : 0
+                      border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.35)
+
+                      Column {
+                        id: pRowCol
+                        x: Style.space(6)
+                        y: 4
+                        width: parent.width - Style.space(12)
+                        spacing: 2
+
+                        RowLayout {
+                          width: parent.width
+                          spacing: Style.space(4)
+                          Text {
+                            textFormat: Text.PlainText
+                            Layout.fillWidth: true
+                            text: (modelData.differs ? (modelData.selected ? "☑ " : "☐ ") : "✓ ")
+                                  + root.probeFeatureLabel(modelData.key)
+                            color: modelData.differs ? Color.popups.text : root.dimText(0.72)
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                            font.bold: modelData.differs
+                            elide: Text.ElideRight
+                          }
+                          Pill {
+                            visible: modelData.differs && modelData.manual
+                            label: root.tr("probeManual")
+                            tint: Color.warning
+                          }
+                          Pill {
+                            label: modelData.differs
+                                   ? (root.probeValText(modelData.key, modelData.current)
+                                      + " → " + root.probeValText(modelData.key, modelData.value))
+                                   : root.probeValText(modelData.key, modelData.value)
+                            tint: modelData.differs
+                                  ? Color.accent
+                                  : (modelData.status === "unsupported" ? root.dimText(0.55) : Color.accent)
+                          }
+                        }
+
+                        Text {
+                          textFormat: Text.PlainText
+                          width: parent.width
+                          text: root.probeReasonText(modelData.reason_code, modelData.reason_arg)
+                          color: root.dimText(0.60)
+                          font.family: Style.font.family
+                          font.pixelSize: Style.font.caption - 1
+                          wrapMode: Text.WordWrap
+                        }
+                      }
+
+                      MouseArea {
+                        anchors.fill: parent
+                        enabled: modelData.differs
+                        cursorShape: modelData.differs ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: root.toggleProbeRow(index)
+                      }
+                    }
+                  }
+                }
+
+                PrefRow {
+                  visible: root.probeOpen
+                  title: root.probeSelectedCount > 0
+                         ? root.trFmt("probeReadyCount", root.probeSelectedCount)
+                         : root.tr("probeAlreadyOptimal")
+                  Chip {
+                    label: root.tr("probeDismiss")
+                    onClicked: root.probeOpen = false
+                  }
+                  Chip {
+                    visible: root.probeSelectedCount > 0
+                    label: root.trFmt("probeApply", root.probeSelectedCount)
+                    active: true
+                    onClicked: root.applyHardwareProbe()
+                  }
+                }
+              }
+
               PrefCard {
                 id: perfLabCard
                 title: root.tr("perfLabTitle")
@@ -4569,7 +4885,11 @@ BarWidget {
 
                 ToggleRow {
                   title: root.tr("prefsGovFocusBoost")
-                  desc: root.tr("prefsGovFocusBoostDesc")
+                  desc: root.govSchedExt
+                        ? root.trFmt("probeDeferScx", root.govSchedExtOps !== "" ? root.govSchedExtOps : "sched_ext")
+                        : (root.sysPatchesLoaded && root.sysCpuState === "missing"
+                           ? root.trFmt("probeNeedsCpuDropin", "+cpu")
+                           : root.tr("prefsGovFocusBoostDesc"))
                   checked: root.govFocusBoost
                   onToggled: root.setPref("govFocusBoost", !root.govFocusBoost)
                 }
