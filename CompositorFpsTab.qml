@@ -14,6 +14,16 @@ Item {
 
   property bool active: false
   property bool animate: true
+  property bool streamFed: false
+  property bool streamUp: false
+  property string binPath: ""
+  property bool engineFull: false
+  property string screenName: ""
+  onScreenNameChanged: if (tab.active) tab.refreshHypr()
+  signal snapshotRequested(int seq)
+  property int _optSeq: 0
+  property var _pendingOpts: ({})
+  property int _probeGen: 0
   property color textColor: "#c0caf5"
   property color accentColor: "#9ece6a"
   property color bgColor: "transparent"
@@ -319,11 +329,67 @@ Item {
 
   function refreshHypr() {
     if (!tab.active) return
+    if (tab.streamFed) {
+      // Request a fresh snapshot without bumping _optSeq so in-flight toggleOpt
+      // pending entries are never cleared prematurely by a manual refresh.
+      tab.snapshotRequested(0)
+      return
+    }
+    // When the owner NDJSON stream is already live, `f1` delivers the initial
+    // snapshot in <1 ms — skip an unnecessary fallback fork.
+    if (tab.streamUp) return
     if (probeProc.running) {
       tab._rescanQueued = true
       return
     }
+    tab._probeGen = tab._probeGen + 1
     probeProc.running = true
+  }
+
+  function applySnapshot(d, ack) {
+    if (!d || typeof d !== "object") return
+    var mon = null
+    if (tab.screenName && Array.isArray(d.monitors)) {
+      for (var i = 0; i < d.monitors.length; i++) {
+        if (d.monitors[i] && d.monitors[i].name === tab.screenName) {
+          mon = d.monitors[i]
+          break
+        }
+      }
+    }
+    if (!mon) mon = d.monitor
+    if (mon) {
+      var hz = Number(mon.hz) || 60.0
+      if (hz >= 24.0 && hz <= 500.0) tab.targetHz = hz
+      tab.monitorSummary = mon.name + " · " + mon.w + "×" + mon.h
+        + " @ " + Math.round(hz) + " Hz · " + mon.scale + "×"
+    }
+    if (d.opts) {
+      var now = Date.now()
+      var st = Object.assign({}, tab.optState)
+      var pend = Object.assign({}, tab._pendingOpts)
+      var ackNum = (typeof ack === "number" && isFinite(ack)) ? ack : 0
+      // Expire stale pending entries even if Hyprland omitted that option key.
+      for (var pk in pend) {
+        if ((now - pend[pk].ts) >= 3000) delete pend[pk]
+      }
+      for (var k in d.opts) {
+        var p = pend[k]
+        if (p) {
+          if (ackNum >= p.seq) {
+            delete pend[k]
+            st[k] = !!d.opts[k]
+          }
+          // Still awaiting ack for optimistic toggle: keep optimistic chip state.
+        } else {
+          st[k] = !!d.opts[k]
+        }
+      }
+      tab._pendingOpts = pend
+      tab.optState = st
+    }
+    tab.pluginsList = Array.isArray(d.plugins) ? d.plugins.slice(0, 12) : []
+    tab.layersList = Array.isArray(d.layers) ? d.layers.slice(0, 8) : []
   }
 
   function toggleOpt(def) {
@@ -332,7 +398,13 @@ Item {
     var luaVal = def.type === "int01" ? (next ? "1" : "0") : (next ? "true" : "false")
     var kwVal = def.type === "int01" ? (next ? "1" : "0") : (next ? "true" : "false")
     var luaExpr = def.luaTpl.replace("%V", luaVal)
-    // Optimistic UI update, confirmed immediately by probeProc on completion.
+    // Optimistic UI update guarded by monotonic optSeq & probeGen so in-flight
+    // probes or stream frames sampled before `hyprctl eval` finishes never flip back.
+    tab._optSeq = tab._optSeq + 1
+    tab._probeGen = tab._probeGen + 1
+    var pend = Object.assign({}, tab._pendingOpts)
+    pend[def.key] = { seq: tab._optSeq, ts: Date.now() }
+    tab._pendingOpts = pend
     var st = Object.assign({}, tab.optState)
     st[def.key] = next
     tab.optState = st
@@ -349,6 +421,9 @@ Item {
     if (toggleProc.running) return
     tab.hyprBusy = true
     tab.statusToast = tab.tr("fpsReloading")
+    tab._optSeq = tab._optSeq + 1
+    tab._probeGen = tab._probeGen + 1
+    tab._pendingOpts = ({})
     toggleProc.command = tab.capped(4096, 6, ["hyprctl", "reload", "config-only"])
     toggleProc.running = true
   }
@@ -356,7 +431,7 @@ Item {
   Timer {
     interval: 2500
     repeat: true
-    running: tab.active
+    running: tab.active && !tab.streamFed && !tab.streamUp
     onTriggered: tab.refreshHypr()
   }
 
@@ -373,15 +448,32 @@ Item {
     onExited: {
       tab.hyprBusy = false
       if (tab.statusToast !== "") toastClear.restart()
-      tab.refreshHypr()
+      if (tab.streamFed) {
+        tab.snapshotRequested(tab._optSeq)
+      } else {
+        tab._probeGen = tab._probeGen + 1
+        tab.refreshHypr()
+      }
     }
   }
 
-  // Single batched read-only snapshot of Hyprland monitors, options, plugins & layers.
+  // Fallback read-only snapshot (only when NDJSON stream is unavailable):
+  // uses pure-Rust `task-manager fps` (~0.08 ms, 1 binary) when available,
+  // keeping the Python probe only for the legacy Python-only fallback.
   Process {
     id: probeProc
     running: false
-    command: tab.capped(65536, 4, [
+    property int startedGen: 0
+    property int startedSeq: 0
+    onRunningChanged: {
+      if (running) {
+        startedGen = tab._probeGen
+        startedSeq = tab._optSeq
+      }
+    }
+    command: (tab.engineFull && tab.binPath !== "")
+      ? tab.capped(65536, 4, [tab.binPath, "fps"])
+      : tab.capped(65536, 4, [
       "/usr/bin/python3", "-I", "-B", "-c",
       "import json, os, select, signal, subprocess, time\n" +
       "def run(args, cap=262144, secs=2.0):\n" +
@@ -452,22 +544,9 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         var raw = (text || "").trim()
-        if (raw.length > 0 && raw.length <= 65536) {
+        if (!tab.streamFed && raw.length > 0 && raw.length <= 65536 && probeProc.startedGen === tab._probeGen) {
           try {
-            var d = JSON.parse(raw)
-            if (d.monitor) {
-              var hz = Number(d.monitor.hz) || 60.0
-              if (hz >= 24.0 && hz <= 500.0) tab.targetHz = hz
-              tab.monitorSummary = d.monitor.name + " · " + d.monitor.w + "×" + d.monitor.h
-                + " @ " + Math.round(hz) + " Hz · " + d.monitor.scale + "×"
-            }
-            if (d.opts) {
-              var st = Object.assign({}, tab.optState)
-              for (var k in d.opts) st[k] = !!d.opts[k]
-              tab.optState = st
-            }
-            tab.pluginsList = Array.isArray(d.plugins) ? d.plugins.slice(0, 12) : []
-            tab.layersList = Array.isArray(d.layers) ? d.layers.slice(0, 8) : []
+            tab.applySnapshot(JSON.parse(raw), probeProc.startedSeq)
           } catch (e) {}
         }
         if (tab._rescanQueued) {

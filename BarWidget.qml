@@ -366,7 +366,7 @@ BarWidget {
     Shared.setMonitors(cur)
   }
   onOpenMonitorsChanged: {
-    root.sendWatchHint(root.monitorsOpen ? "m1" : "m0")
+    root.syncWatchHints()
     if (root.veilOwner && root.monitorsOpen) {
       root.refreshHistory()
       root.refresh()
@@ -380,8 +380,11 @@ BarWidget {
   property bool popupOpen: false
   function writePopupState(opened) {
     Shared.setPopup(opened)
-    // The light engine's watch samples per-app CPU only while this is 1.
-    Quickshell.execDetached([root.binPath, "popup", opened ? "1" : "0"])
+    // Skip redundant `popup 0|1` subprocess fork while the owner's Rust NDJSON stream
+    // is alive (p1/p0 reaches the daemon in <1 ms via stdin).
+    if (!Shared.ownerStreamAlive()) {
+      Quickshell.execDetached([root.binPath, "popup", opened ? "1" : "0"])
+    }
   }
   property bool pinned: false
   property var prefs: ({})
@@ -536,6 +539,7 @@ BarWidget {
   readonly property bool govFrameGuard: root.pref("govFrameGuard", false) === true
   readonly property bool govFocusBoost: root.pref("govFocusBoost", false) === true
   readonly property bool smoothGraphs: root.pref("smoothGraphs", true) === true
+  onSmoothGraphsChanged: root.syncWatchHints()
   readonly property string graphStyle: {
     var s = root.prefs["graphStyle"]
     return (s === "clean" || s === "border" || s === "fill" || s === "both") ? s : "border"
@@ -1523,7 +1527,7 @@ BarWidget {
     onTriggered: root.refreshHistory()
   }
 
-  // --- GPUs tab state & on-demand 1s poll (zero idle overhead when closed or on other tabs) ---
+  // --- GPUs tab state & zero-fork stream (with fallback timer when stream is off) ---
   property string activeTab: "processes"   // "processes" | "gpus" | "fps"
   property var gpusData: []
   property var gpuProcsData: []
@@ -1531,12 +1535,51 @@ BarWidget {
   property string selectedGpuId: ""
   property bool gpuLoading: false
   property int gpuSampleSeq: 0
+  property bool gpuStreamAlive: false
+  property bool fpsStreamAlive: false
+  property real gpuStreamIntervalSec: 1.0
+
+  function applyGpusObj(d) {
+    if (!d || typeof d !== "object") return
+    root.gpuLoading = false
+    var gs = Array.isArray(d.gpus) ? d.gpus : []
+    var ps = Array.isArray(d.procs) ? d.procs : []
+    root.gpusData = gs
+    root.gpuProcsData = ps
+    if (gs.length > 0) {
+      var found = false
+      for (var i = 0; i < gs.length; i++) {
+        if (gs[i].id === root.selectedGpuId) { found = true; break }
+      }
+      if (!found) root.selectedGpuId = gs[0].id
+      var histCopy = Object.assign({}, root.gpuHistory)
+      for (var j = 0; j < gs.length; j++) {
+        var g = gs[j]
+        // Do not push fake zero samples into history when a hybrid dGPU is suspended in D3cold.
+        if (g.power_state === "suspended") continue
+        var prev = histCopy[g.id] || {}
+        var mp = (g.mem_total_mb > 0) ? Math.min(100, (g.mem_used_mb || 0) * 100 / g.mem_total_mb) : 0
+        histCopy[g.id] = {
+          util: root.gpuHistPush(prev.util, g.util_pct),
+          mem: root.gpuHistPush(prev.mem, mp),
+          power: root.gpuHistPush(prev.power, g.power_w),
+          temp: root.gpuHistPush(prev.temp, g.temp_c),
+          fan: root.gpuHistPush(prev.fan, g.fan_pct),
+          jobs: root.gpuHistPush(prev.jobs, g.jobs_per_s),
+          clock: root.gpuHistPush(prev.clock, g.clock_mhz)
+        }
+      }
+      root.gpuHistory = histCopy
+      Shared.saveGpuHistory(histCopy, root.selectedGpuId)
+      root.gpuSampleSeq = root.gpuSampleSeq + 1
+    }
+  }
 
   Timer {
     id: gpuTimer
     interval: root.smoothGraphs ? 1000 : 2000
     repeat: true
-    running: root.popupOpen && !root.prefsOpen && root.activeTab === "gpus"
+    running: root.veilOwner && root.popupOpen && !root.prefsOpen && root.activeTab === "gpus" && !root.gpuStreamAlive
     onTriggered: root.refreshGpus()
   }
 
@@ -1548,36 +1591,9 @@ BarWidget {
       waitForEnd: true
       onStreamFinished: {
         root.gpuLoading = false
+        if (root.gpuStreamAlive) return
         try {
-          var d = JSON.parse(root.clip(text, root.capJson) || "{}")
-          var gs = Array.isArray(d.gpus) ? d.gpus : []
-          var ps = Array.isArray(d.procs) ? d.procs : []
-          root.gpusData = gs
-          root.gpuProcsData = ps
-          if (gs.length > 0) {
-            var found = false
-            for (var i = 0; i < gs.length; i++) {
-              if (gs[i].id === root.selectedGpuId) { found = true; break }
-            }
-            if (!found) root.selectedGpuId = gs[0].id
-            var histCopy = Object.assign({}, root.gpuHistory)
-            for (var j = 0; j < gs.length; j++) {
-              var g = gs[j]
-              var prev = histCopy[g.id] || {}
-              var mp = (g.mem_total_mb > 0) ? Math.min(100, (g.mem_used_mb || 0) * 100 / g.mem_total_mb) : 0
-              histCopy[g.id] = {
-                util: root.gpuHistPush(prev.util, g.util_pct),
-                mem: root.gpuHistPush(prev.mem, mp),
-                power: root.gpuHistPush(prev.power, g.power_w),
-                temp: root.gpuHistPush(prev.temp, g.temp_c),
-                fan: root.gpuHistPush(prev.fan, g.fan_pct),
-                jobs: root.gpuHistPush(prev.jobs, g.jobs_per_s),
-                clock: root.gpuHistPush(prev.clock, g.clock_mhz)
-              }
-            }
-            root.gpuHistory = histCopy
-            root.gpuSampleSeq = root.gpuSampleSeq + 1
-          }
+          root.applyGpusObj(JSON.parse(root.clip(text, root.capJson) || "{}"))
         } catch (e) {}
       }
     }
@@ -1609,13 +1625,22 @@ BarWidget {
   }
 
   function refreshGpus() {
-    if (!root.engineReady || gpuProc.running) return
+    if (!root.veilOwner || !root.engineReady) return
+    if (root.gpuStreamAlive) {
+      root.sendWatchHint(root.smoothGraphs ? "g1" : "g2")
+      return
+    }
+    if (gpuProc.running) return
     if (root.gpusData.length === 0) root.gpuLoading = true
     gpuProc.running = true
   }
 
   onActiveTabChanged: {
-    if (root.popupOpen && root.activeTab === "gpus") root.refreshGpus()
+    root.syncWatchHints()
+    if (root.veilOwner && root.popupOpen && !root.prefsOpen && root.activeTab === "gpus" && !root.gpuStreamAlive) {
+      if (root.gpusData.length === 0) root.gpuLoading = true
+      if (!root.streamAlive) root.refreshGpus()
+    }
   }
 
   // Delayed refresh after an action so cgroup/compositor state settles.
@@ -1645,8 +1670,8 @@ BarWidget {
     }
   }
 
-  // Shared smooth glide clock for all per-row CPU sparklines (0 cost when hidden).
-  readonly property bool sparkGlideActive: root.popupOpen && !root.prefsOpen
+  // Shared smooth glide clock for all per-row CPU sparklines (0 cost when hidden or non-owner).
+  readonly property bool sparkGlideActive: root.veilOwner && root.popupOpen && !root.prefsOpen
       && root.activeTab === "processes" && root.smoothGraphs && root.pref("sparklines", false)
   property real sparkSlideT: 1.0
   property int sparkPaintTick: 0
@@ -2319,21 +2344,24 @@ BarWidget {
   }
 
   onPopupOpenChanged: {
-    root.sendWatchHint(root.popupOpen ? "p1" : "p0")
     if (root.popupOpen) {
       // No ownership yet? Re-probe: a dead owner instance is claimable now,
       // so the popup can actually render.
       if (!root.veilOwner) root.veilOwner = Shared.claim(root)
+      root.syncWatchHints()
       if (root.veilOwner) {
-        root.refresh()
-        root.refreshHistory()
-        if (root.activeTab === "gpus") root.refreshGpus()
+        if (!root.streamAlive) {
+          root.refresh()
+          root.refreshHistory()
+        }
+        if (root.activeTab === "gpus" && !root.gpuStreamAlive && !root.streamAlive) root.refreshGpus()
         root.readKeybind()
         root.readSysPatches()
       }
       root.selIdx = (root.apps.length + root.background.length) ? 0 : -1
       Qt.callLater(function() { if (root.popupOpen) card.forceActiveFocus() })
     } else {
+      root.syncWatchHints()
       root.cursorValid = false
     }
   }
@@ -2346,6 +2374,7 @@ BarWidget {
   property bool prefsOpen: false
   property string prefsTab: "general"
   onPrefsOpenChanged: {
+    root.syncWatchHints()
     if (prefsOpen) {
       if (typeof prefsFlick !== "undefined") prefsFlick.contentY = 0
       root.readSysPatches()
@@ -2376,7 +2405,7 @@ BarWidget {
     if (ev.key === Qt.Key_K) { root.killByClick(); ev.accepted = true; return }
     if (ev.key === Qt.Key_Slash && !root.prefsOpen && root.activeTab === "processes") { searchField.forceActiveFocus(); ev.accepted = true; return }
     if (ev.key === Qt.Key_Escape) {
-      if (root.prefsOpen) { root.prefsOpen = false }
+      if (root.prefsOpen) { Shared.setPrefsOpen(false) }
       else if (root.monitorsDrawerOpen) { root.monitorsDrawerOpen = false; root.selMonIdx = -1 }
       else { root.closePopup() }
       ev.accepted = true; return
@@ -2405,15 +2434,15 @@ BarWidget {
         ev.accepted = true; return
       }
     }
-    if (ev.key === Qt.Key_1 && !root.prefsOpen) { root.activeTab = "processes"; ev.accepted = true; return }
-    if (ev.key === Qt.Key_2 && !root.prefsOpen) { root.activeTab = "gpus"; ev.accepted = true; return }
-    if (ev.key === Qt.Key_3 && !root.prefsOpen) { root.activeTab = "fps"; ev.accepted = true; return }
+    if (ev.key === Qt.Key_1 && !root.prefsOpen) { Shared.setTab("processes"); ev.accepted = true; return }
+    if (ev.key === Qt.Key_2 && !root.prefsOpen) { Shared.setTab("gpus"); ev.accepted = true; return }
+    if (ev.key === Qt.Key_3 && !root.prefsOpen) { Shared.setTab("fps"); ev.accepted = true; return }
     if ((ev.key === Qt.Key_Tab || ev.key === Qt.Key_Backtab) && !root.prefsOpen) {
       var mTabs = ["processes", "gpus", "fps"]
       var mi = mTabs.indexOf(root.activeTab)
       if (mi < 0) mi = 0
       var mStep = (ev.key === Qt.Key_Backtab || (ev.modifiers & Qt.ShiftModifier)) ? -1 : 1
-      root.activeTab = mTabs[(mi + mStep + mTabs.length) % mTabs.length]
+      Shared.setTab(mTabs[(mi + mStep + mTabs.length) % mTabs.length])
       ev.accepted = true; return
     }
     if (ev.key === Qt.Key_W && !root.prefsOpen) {
@@ -2422,7 +2451,7 @@ BarWidget {
       ev.accepted = true; return
     }
     if (ev.key === Qt.Key_O) {
-      root.prefsOpen = !root.prefsOpen
+      Shared.setPrefsOpen(!root.prefsOpen)
       if (root.prefsOpen) root.readKeybind()
       ev.accepted = true; return
     }
@@ -2527,8 +2556,8 @@ BarWidget {
     function toggle(): void { root.writePopupState(!root.popupOpen) }
     function monitor(style: string): void { root.toggleMonitor(style) }
     function tab(name: string): void {
-      root.activeTab = (name === "gpus" || name === "fps") ? name : "processes"
-      root.prefsOpen = false
+      Shared.setTab(name)
+      Shared.setPrefsOpen(false)
       root.writePopupState(true)
     }
   }
@@ -2560,7 +2589,7 @@ BarWidget {
   }
   function openLabSettings() {
     root.prefsTab = "lab"
-    root.prefsOpen = true
+    Shared.setPrefsOpen(true)
   }
   function sysPatchPrefix(st) {
     return st === "active" ? "✓ " : (st === "installed" ? "↻ " : "○ ")
@@ -2681,8 +2710,9 @@ BarWidget {
   // when it goes away (plugin reload) the next claim hands ownership over.
   readonly property bool alive: true
   property bool veilOwner: false
+  onVeilOwnerChanged: if (veilOwner) root.syncWatchHints()
   Timer {
-    interval: 2000
+    interval: 10000
     repeat: true
     running: !root.veilOwner
     onTriggered: root.veilOwner = Shared.claim(root)
@@ -2691,12 +2721,38 @@ BarWidget {
 
   // Watchdog + memory governor + zero-fork NDJSON telemetry stream: a child of
   // this shell, only in the owner. `--lifeline` releases every limit and resumes
-  // paused apps if the shell exits; `--stream` pushes state/history frames over
-  // stdout directly so QML performs 0 polling forks/min while Rust is active.
+  // paused apps if the shell exits; `--stream` pushes state/history/gpus/fps frames
+  // over stdout directly so QML performs 0 polling forks/min while Rust is active.
   property bool watchDead: false
+  property string _lastHintP: ""
+  property string _lastHintM: ""
+  property string _lastHintG: ""
+  property string _lastHintF: ""
   function sendWatchHint(line) {
     if (root.veilOwner && watchProc.running) {
       try { watchProc.write(line + "\n") } catch (e) {}
+    }
+  }
+  function syncWatchHints(force) {
+    if (!root.veilOwner || !watchProc.running) return
+    var pMode = root.popupOpen ? "p1" : "p0"
+    var mMode = root.monitorsOpen ? "m1" : "m0"
+    var gMode = (root.popupOpen && !root.prefsOpen && root.activeTab === "gpus")
+                ? (root.smoothGraphs ? "g1" : "g2") : "g0"
+    var fMode = (root.popupOpen && !root.prefsOpen && root.activeTab === "fps") ? "f1" : "f0"
+    if (force || pMode !== root._lastHintP) { root._lastHintP = pMode; root.sendWatchHint(pMode) }
+    if (force || mMode !== root._lastHintM) { root._lastHintM = mMode; root.sendWatchHint(mMode) }
+    if (force || gMode !== root._lastHintG) {
+      root._lastHintG = gMode
+      root.sendWatchHint(gMode)
+      if (gMode === "g0") gpuStreamWatchdog.stop()
+      else gpuStreamWatchdog.restart()
+    }
+    if (force || fMode !== root._lastHintF) {
+      root._lastHintF = fMode
+      root.sendWatchHint(fMode)
+      if (fMode === "f0") fpsStreamWatchdog.stop()
+      else fpsStreamWatchdog.restart()
     }
   }
   Process {
@@ -2707,10 +2763,11 @@ BarWidget {
              : [root.binPath, "watch", "--lifeline"]
     stdinEnabled: true
     onRunningChanged: {
-      if (running) {
-        root.sendWatchHint(root.popupOpen ? "p1" : "p0")
-        root.sendWatchHint(root.monitorsOpen ? "m1" : "m0")
-      }
+      root._lastHintP = ""
+      root._lastHintM = ""
+      root._lastHintG = ""
+      root._lastHintF = ""
+      if (running) root.syncWatchHints(true)
     }
     stdout: SplitParser {
       onRead: data => {
@@ -2732,22 +2789,55 @@ BarWidget {
             root.streamAlive = true
             streamWatchdog.restart()
             Shared.publishHistory(env.data)
+          } else if (env.type === "gpus" && env.data) {
+            root.streamAlive = true
+            root.gpuStreamAlive = true
+            streamWatchdog.restart()
+            if (typeof env.interval_ms === "number" && env.interval_ms > 0)
+              root.gpuStreamIntervalSec = env.interval_ms / 1000.0
+            gpuStreamWatchdog.restart()
+            // Drop late frames if the popup closed or switched tabs so hidden animations never restart.
+            if (root.popupOpen && !root.prefsOpen && root.activeTab === "gpus")
+              root.applyGpusObj(env.data)
+          } else if (env.type === "fps" && env.data) {
+            root.streamAlive = true
+            root.fpsStreamAlive = true
+            streamWatchdog.restart()
+            fpsStreamWatchdog.restart()
+            if (root.popupOpen && !root.prefsOpen && root.activeTab === "fps")
+              fpsTabView.applySnapshot(env.data, env.ack || 0)
           }
         } catch (e) {}
       }
     }
     onExited: {
       root.streamAlive = false
+      root.gpuStreamAlive = false
+      root.fpsStreamAlive = false
       streamWatchdog.stop()
+      gpuStreamWatchdog.stop()
+      fpsStreamWatchdog.stop()
       root.watchDead = true
       watchRestart.restart()
     }
   }
   Timer {
     id: streamWatchdog
-    interval: 10000
+    interval: 13000
     repeat: false
     onTriggered: root.streamAlive = false
+  }
+  Timer {
+    id: gpuStreamWatchdog
+    interval: Math.max(4500, Math.round(root.gpuStreamIntervalSec * 3500))
+    repeat: false
+    onTriggered: root.gpuStreamAlive = false
+  }
+  Timer {
+    id: fpsStreamWatchdog
+    interval: 30000
+    repeat: false
+    onTriggered: root.fpsStreamAlive = false
   }
   Timer {
     id: watchRestart
@@ -3408,7 +3498,7 @@ BarWidget {
               active: root.prefsOpen
               hint: root.tr("prefsBtnHint")
               onClicked: {
-                root.prefsOpen = !root.prefsOpen
+                Shared.setPrefsOpen(!root.prefsOpen)
                 if (root.prefsOpen) root.readKeybind()
               }
             }
@@ -3620,7 +3710,7 @@ BarWidget {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: root.activeTab = tabSeg.key
+                    onClicked: Shared.setTab(tabSeg.key)
                   }
                 }
               }
@@ -3675,7 +3765,7 @@ BarWidget {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.prefsOpen = false
+                onClicked: Shared.setPrefsOpen(false)
               }
             }
           }
@@ -4941,7 +5031,7 @@ BarWidget {
           fontFamily: Style.font.family
           monoFamily: Style.font.family
           iconFamily: root.iconFont
-          sampleSeconds: gpuTimer.interval / 1000
+          sampleSeconds: root.gpuStreamAlive ? root.gpuStreamIntervalSec : (gpuTimer.interval / 1000)
           sampleSeq: root.gpuSampleSeq
           historySlots: root.gpuHistSlots
           animate: root.smoothGraphs
@@ -4966,7 +5056,16 @@ BarWidget {
         CompositorFpsTab {
           id: fpsTabView
           visible: !root.prefsOpen && root.activeTab === "fps"
-          active: root.popupOpen && !root.prefsOpen && root.activeTab === "fps"
+          active: root.veilOwner && root.popupOpen && !root.prefsOpen && root.activeTab === "fps"
+          streamFed: root.fpsStreamAlive
+          streamUp: root.streamAlive
+          binPath: root.binPath
+          engineFull: root.engineFull
+          screenName: (popupWin.screen && popupWin.screen.name) ? popupWin.screen.name : ""
+          onSnapshotRequested: function(seq) {
+            if (root.veilOwner && watchProc.running)
+              root.sendWatchHint(seq > 0 ? ("f! " + seq) : "f!")
+          }
           Layout.fillWidth: true
           Layout.fillHeight: true
           Layout.minimumHeight: 240
@@ -6098,7 +6197,7 @@ BarWidget {
     onClicked: function(mouse) {
       if (mouse.button === Qt.LeftButton) {
         root.writePopupState(!root.popupOpen)
-        if (!root.popupOpen) root.refresh()
+        if (root.veilOwner && !root.popupOpen && !root.streamAlive) root.refresh()
       }
     }
   }

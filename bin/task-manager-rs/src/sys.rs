@@ -29,6 +29,12 @@ struct PollFd {
     revents: i16,
 }
 
+/// Wait up to `timeout_ms` for `fd` to become readable (`POLLIN`).
+pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> i32 {
+    let mut pfd = PollFd { fd, events: 0x0001 /* POLLIN */, revents: 0 };
+    unsafe { poll(&mut pfd, 1, timeout_ms) }
+}
+
 pub const O_RDONLY: c_int = 0;
 pub const O_WRONLY: c_int = 1;
 #[allow(dead_code)]

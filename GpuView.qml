@@ -356,7 +356,8 @@ Item {
   }
   onSampleSeqChanged: {
     let gid = gv.activeGpu ? gv.activeGpu.id : ""
-    if (gv.visible && gv.animate && plot.count >= 2 && gid !== "" && gid === gv._lastAnimGpuId) {
+    if (gv.visible && gv.animate && plot.count >= 2 && gid !== "" && gid === gv._lastAnimGpuId
+        && gv.activeGpu && gv.activeGpu.power_state !== "suspended") {
       gv.slideT = 0.0
       slideAnim.restart()
     } else {
@@ -779,7 +780,9 @@ Item {
           id: gcard
           required property int index
           readonly property var g: gv.gpus[index] || ({})
+          readonly property bool isSuspended: g.power_state === "suspended"
           readonly property bool isSel: !!gv.activeGpu && gv.activeGpu.id === g.id
+          opacity: isSuspended ? 0.62 : 1.0
           readonly property real uPct: gv.clampPct(g.util_pct)
           property real animUPct: uPct
           Behavior on animUPct {
@@ -917,9 +920,11 @@ Item {
                 Text {
                   textFormat: Text.PlainText
                   Layout.fillWidth: true
-                  text: gv.fmtMemFn(gcard.g.mem_used_mb || 0)
-                        + (gv.has(gcard.g.power_w) ? "  ·  " + Math.round(gcard.g.power_w) + " W" : "")
-                        + (gv.has(gcard.g.temp_c) ? "  ·  " + Math.round(gcard.g.temp_c) + "°C" : "")
+                  text: gcard.isSuspended
+                        ? "D3cold  ·  " + gv.trFn("gpuSuspended")
+                        : gv.fmtMemFn(gcard.g.mem_used_mb || 0)
+                          + (gv.has(gcard.g.power_w) ? "  ·  " + Math.round(gcard.g.power_w) + " W" : "")
+                          + (gv.has(gcard.g.temp_c) ? "  ·  " + Math.round(gcard.g.temp_c) + "°C" : "")
                   color: gv.dim(0.62)
                   font.family: gv.monoFamily
                   font.pixelSize: gv.cap2
@@ -1101,7 +1106,9 @@ Item {
           RowLayout {
             Layout.alignment: Qt.AlignHCenter
             Layout.topMargin: -2
-            visible: gv.showKpis && !!gv.activeGpu && (gv.has(gv.activeGpu.clock_mhz) || !!gv.activeGpu.pstate)
+            visible: !!gv.activeGpu
+                     && (gv.showKpis || gv.activeGpu.power_state === "suspended")
+                     && (gv.has(gv.activeGpu.clock_mhz) || !!gv.activeGpu.pstate)
             spacing: 6
             Tag {
               Layout.alignment: Qt.AlignBaseline
@@ -1176,7 +1183,11 @@ Item {
               Text {
                 textFormat: Text.PlainText
                 Layout.alignment: Qt.AlignBaseline
-                text: gv.activeGpu ? gv.fmtMemFn(gv.activeGpu.mem_used_mb || 0) : ""
+                text: !gv.activeGpu
+                      ? ""
+                      : (gv.activeGpu.power_state === "suspended"
+                          ? gv.trFn("gpuSuspended")
+                          : gv.fmtMemFn(gv.activeGpu.mem_used_mb || 0))
                 color: gv.textColor
                 font.family: gv.monoFamily
                 font.pixelSize: gv.bodySize

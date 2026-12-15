@@ -453,12 +453,18 @@ impl Parser<'_> {
     }
 }
 
-pub fn from_slice(b: &[u8]) -> Result<Value, Error> {
+pub fn from_prefix(b: &[u8]) -> Result<(Value, usize), Error> {
     if b.len() > MAX_INPUT {
         return Err(Error);
     }
     let mut p = Parser { b, i: 0 };
     let v = p.value(0)?;
+    Ok((v, p.i))
+}
+
+pub fn from_slice(b: &[u8]) -> Result<Value, Error> {
+    let (v, used) = from_prefix(b)?;
+    let mut p = Parser { b, i: used };
     p.ws();
     if p.i != b.len() {
         return Err(Error);

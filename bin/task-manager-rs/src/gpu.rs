@@ -1,13 +1,17 @@
-//! Rootless multi-GPU telemetry: NVIDIA (`nvidia-smi` when present), Apple Silicon
-//! (`aurora`/`asahi` `agx_stats` + `gpu_memory`), AMD (`amdgpu`), Intel (`i915`/`xe`),
-//! and generic DRM/GEM per-process engine & memory accounting (`/proc/<pid>/fdinfo/*`).
+//! Rootless multi-GPU telemetry: NVIDIA (direct NVML via `dlopen("libnvidia-ml.so.1")`
+//! with `nvidia-smi` fallback and PCI D3cold guard), Apple Silicon (`aurora`/`asahi`
+//! `agx_stats` + `gpu_memory`), AMD (`amdgpu`), Intel (`i915`/`xe`), and generic DRM/GEM
+//! per-process engine & memory accounting (`/proc/<pid>/fdinfo/*`).
 
 use crate::json::{self, Map, Value};
 use crate::{cap_str, read_trim, runtime};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SAMPLE_FILE: &str = "gpu_sample.json";
@@ -40,6 +44,7 @@ pub struct GpuInfo {
     pub fan_pct: Option<u64>,
     pub pstate: Option<String>,
     pub jobs_per_s: Option<u64>,
+    pub power_state: Option<String>,
     pub engines: Vec<EngineStat>,
 }
 
@@ -78,9 +83,20 @@ struct AgxMem {
 #[derive(Debug, Default, Clone)]
 pub struct FdinfoDrm {
     pub driver: String,
+    pub pdev: String,
     pub client_id: String,
     pub resident_bytes: u64,
     pub engines_ns: BTreeMap<String, u64>,
+}
+
+/// True when a PCI/DRM device is runtime-suspended (D3cold/RTD3). Reading
+/// `power/runtime_status` never wakes the device. `unsupported` or missing
+/// is treated as active.
+pub fn pci_is_suspended(dev_path: &Path) -> bool {
+    matches!(
+        read_trim(&dev_path.join("power/runtime_status").to_string_lossy()).as_deref(),
+        Some("suspended" | "suspending")
+    )
 }
 
 fn now_ms() -> u64 {
@@ -192,6 +208,8 @@ pub fn parse_drm_fdinfo_full(text: &str) -> Option<FdinfoDrm> {
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("drm-driver:") {
             out.driver = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("drm-pdev:") {
+            out.pdev = v.trim().to_ascii_lowercase();
         } else if let Some(v) = line.strip_prefix("drm-client-id:") {
             out.client_id = v.trim().to_string();
         } else if line.starts_with("drm-resident-") {
@@ -211,6 +229,9 @@ pub fn parse_drm_fdinfo_full(text: &str) -> Option<FdinfoDrm> {
                 found = true;
             }
         } else if let Some(rest_key) = line.strip_prefix("drm-engine-") {
+            if rest_key.starts_with("capacity-") {
+                continue;
+            }
             if let Some((eng, rest)) = rest_key.split_once(':') {
                 let mut parts = rest.split_whitespace();
                 let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
@@ -347,9 +368,13 @@ extern "C" {
     #[link_name = "setpgid"]
     fn libc_setpgid(pid: i32, pgid: i32) -> i32;
     #[link_name = "fcntl"]
-    fn libc_fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    fn libc_fcntl(fd: i32, cmd: i32, ...) -> i32;
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn geteuid() -> u32;
+    fn prctl(option: c_int, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> c_int;
 }
 
 fn parse_opt_f64(s: &str) -> Option<f64> {
@@ -423,6 +448,7 @@ fn parse_nvidia_gpus_csv(text: &str) -> Vec<GpuInfo> {
             fan_pct,
             pstate,
             jobs_per_s: None,
+            power_state: Some("active".to_string()),
             engines,
         });
     }
@@ -528,9 +554,740 @@ fn parse_nvidia_pmon(text: &str) -> Vec<GpuProc> {
     out
 }
 
-fn collect_nvidia() -> (Vec<GpuInfo>, Vec<GpuProc>) {
+// ── Direct NVML (libnvidia-ml.so.1) zero-fork FFI ────────────────────────────
+
+const RTLD_NOW: c_int = 0x2;
+const RTLD_LOCAL: c_int = 0x0;
+const NVML_SUCCESS: c_int = 0;
+const NVML_ERROR_UNINITIALIZED: c_int = 1;
+const NVML_ERROR_NOT_SUPPORTED: c_int = 3;
+const NVML_ERROR_NOT_FOUND: c_int = 6;
+const NVML_ERROR_INSUFFICIENT_SIZE: c_int = 7;
+const NVML_ERROR_GPU_IS_LOST: c_int = 15;
+const NVML_ERROR_LIB_RM_VERSION_MISMATCH: c_int = 18;
+const NVML_TEMPERATURE_GPU: c_uint = 0;
+const NVML_CLOCK_GRAPHICS: c_uint = 0;
+const NVML_MEMORY_V2_VERSION: u32 = (std::mem::size_of::<NvmlMemoryV2>() as u32) | (2 << 24);
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct NvmlUtilization {
+    gpu: u32,
+    memory: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct NvmlMemoryV1 {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct NvmlMemoryV2 {
+    version: u32,
+    total: u64,
+    reserved: u64,
+    free: u64,
+    used: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct NvmlProcessInfoV3 {
+    pid: u32,
+    used_gpu_memory: u64,
+    gpu_instance_id: u32,
+    compute_instance_id: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct NvmlProcessUtilizationSample {
+    pid: u32,
+    timestamp: u64,
+    sm_util: u32,
+    mem_util: u32,
+    enc_util: u32,
+    dec_util: u32,
+}
+
+struct NvmlApi {
+    init_v2: unsafe extern "C" fn() -> c_int,
+    shutdown: unsafe extern "C" fn() -> c_int,
+    device_get_count_v2: unsafe extern "C" fn(*mut c_uint) -> c_int,
+    device_get_handle_by_index_v2: unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_int,
+    device_get_name: unsafe extern "C" fn(*mut c_void, *mut c_char, c_uint) -> c_int,
+    device_get_utilization_rates: unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> c_int,
+    device_get_memory_info_v2: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlMemoryV2) -> c_int>,
+    device_get_memory_info_v1: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlMemoryV1) -> c_int>,
+    device_get_temperature: unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int,
+    device_get_power_usage: Option<unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int>,
+    device_get_power_mgmt_limit: Option<unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int>,
+    device_get_clock_info: Option<unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int>,
+    device_get_max_clock_info: Option<unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int>,
+    device_get_fan_speed: Option<unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int>,
+    device_get_pstate: Option<unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int>,
+    device_get_encoder_util: Option<unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut c_uint) -> c_int>,
+    device_get_decoder_util: Option<unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut c_uint) -> c_int>,
+    device_get_compute_procs_v3:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfoV3) -> c_int>,
+    device_get_graphics_procs_v3:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfoV3) -> c_int>,
+    device_get_process_util: Option<
+        unsafe extern "C" fn(*mut c_void, *mut NvmlProcessUtilizationSample, *mut c_uint, u64) -> c_int,
+    >,
+}
+
+// SAFETY: NVML function pointers loaded from a never-closed process-global library
+// handle are thread-safe to share across threads; access to session state is owned
+// exclusively by a single `GpuSampler` instance.
+unsafe impl Send for NvmlApi {}
+unsafe impl Sync for NvmlApi {}
+
+static NVML_API: OnceLock<Option<NvmlApi>> = OnceLock::new();
+
+unsafe fn sym<T: Copy>(h: *mut c_void, name: &[u8]) -> Option<T> {
+    debug_assert!(name.ends_with(b"\0"));
+    let p = dlsym(h, name.as_ptr() as *const c_char);
+    if p.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy::<*mut c_void, T>(&p))
+    }
+}
+
+fn load_nvml_api() -> Option<&'static NvmlApi> {
+    if std::env::var_os("TM_DISABLE_NVML").is_some_and(|v| v == "1") {
+        return None;
+    }
+    NVML_API
+        .get_or_init(|| unsafe {
+            // Never dlclose: NVML may retain internal worker threads.
+            let h = dlopen(b"libnvidia-ml.so.1\0".as_ptr() as *const c_char, RTLD_NOW | RTLD_LOCAL);
+            if h.is_null() {
+                return None;
+            }
+            Some(NvmlApi {
+                init_v2: sym(h, b"nvmlInit_v2\0")?,
+                shutdown: sym(h, b"nvmlShutdown\0")?,
+                device_get_count_v2: sym(h, b"nvmlDeviceGetCount_v2\0")?,
+                device_get_handle_by_index_v2: sym(h, b"nvmlDeviceGetHandleByIndex_v2\0")?,
+                device_get_name: sym(h, b"nvmlDeviceGetName\0")?,
+                device_get_utilization_rates: sym(h, b"nvmlDeviceGetUtilizationRates\0")?,
+                device_get_memory_info_v2: sym(h, b"nvmlDeviceGetMemoryInfo_v2\0"),
+                device_get_memory_info_v1: sym(h, b"nvmlDeviceGetMemoryInfo\0"),
+                device_get_temperature: sym(h, b"nvmlDeviceGetTemperature\0")?,
+                device_get_power_usage: sym(h, b"nvmlDeviceGetPowerUsage\0"),
+                device_get_power_mgmt_limit: sym(h, b"nvmlDeviceGetPowerManagementLimit\0"),
+                device_get_clock_info: sym(h, b"nvmlDeviceGetClockInfo\0"),
+                device_get_max_clock_info: sym(h, b"nvmlDeviceGetMaxClockInfo\0"),
+                device_get_fan_speed: sym(h, b"nvmlDeviceGetFanSpeed\0"),
+                device_get_pstate: sym(h, b"nvmlDeviceGetPerformanceState\0"),
+                device_get_encoder_util: sym(h, b"nvmlDeviceGetEncoderUtilization\0"),
+                device_get_decoder_util: sym(h, b"nvmlDeviceGetDecoderUtilization\0"),
+                device_get_compute_procs_v3: sym(h, b"nvmlDeviceGetComputeRunningProcesses_v3\0")
+                    .or_else(|| sym(h, b"nvmlDeviceGetComputeRunningProcesses_v2\0")),
+                device_get_graphics_procs_v3: sym(h, b"nvmlDeviceGetGraphicsRunningProcesses_v3\0")
+                    .or_else(|| sym(h, b"nvmlDeviceGetGraphicsRunningProcesses_v2\0")),
+                device_get_process_util: sym(h, b"nvmlDeviceGetProcessUtilization\0"),
+            })
+        })
+        .as_ref()
+}
+
+/// Inspect `/sys/bus/pci/drivers/nvidia/*` without touching PCI registers or
+/// waking a runtime-suspended hybrid dGPU.
+/// Returns `(total_devs, any_active, any_auto_pm)`.
+fn nvidia_pci_power_overview() -> (usize, bool, bool) {
+    let Ok(rd) = fs::read_dir("/sys/bus/pci/drivers/nvidia") else {
+        return (0, false, false);
+    };
+    let mut total = 0usize;
+    let mut any_active = false;
+    let mut any_auto = false;
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.contains(':') {
+            continue;
+        }
+        let dev = ent.path();
+        if !dev.join("power").is_dir() {
+            continue;
+        }
+        total += 1;
+        if !pci_is_suspended(&dev) {
+            any_active = true;
+        }
+        if read_trim(&dev.join("power/control").to_string_lossy()).as_deref() == Some("auto") {
+            any_auto = true;
+        }
+    }
+    (total, any_active, any_auto)
+}
+
+/// True when an NVIDIA GPU is present and at least one NVIDIA PCI device is
+/// active (not runtime-suspended in D3cold). Never wakes a suspended dGPU.
+pub fn nvidia_has_active_pci() -> bool {
+    if !Path::new("/proc/driver/nvidia/gpus").is_dir() {
+        return false;
+    }
+    if std::env::var_os("TM_DISABLE_NVML").is_some_and(|v| v == "1") {
+        return false;
+    }
+    let (total, any_active, _) = nvidia_pci_power_overview();
+    total == 0 || any_active
+}
+
+/// True when any NVIDIA PCI device uses runtime PM (`power/control == "auto"`),
+/// indicating a hybrid laptop where NVML must be released immediately on `g0`.
+pub fn nvidia_is_hybrid() -> bool {
+    nvidia_pci_power_overview().2
+}
+
+/// Build static `GpuInfo` entries for D3cold-suspended NVIDIA GPUs from
+/// `/proc/driver/nvidia/gpus/<bdf>/information` (zero wakeup, < 0.05 ms).
+fn nvidia_suspended_gpus() -> Vec<GpuInfo> {
+    let Ok(rd) = fs::read_dir("/proc/driver/nvidia/gpus") else {
+        return Vec::new();
+    };
+    let mut bdfs: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    bdfs.sort();
+    let mut out = Vec::new();
+    for (idx, bdf) in bdfs.into_iter().enumerate() {
+        let info = fs::read_to_string(format!("/proc/driver/nvidia/gpus/{bdf}/information"))
+            .unwrap_or_default();
+        let name = info
+            .lines()
+            .find_map(|l| l.strip_prefix("Model:").map(|v| v.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "NVIDIA GPU".to_string());
+        out.push(GpuInfo {
+            id: format!("nvidia:{idx}"),
+            index: idx,
+            name,
+            vendor: "nvidia".to_string(),
+            driver: "nvidia".to_string(),
+            unified: false,
+            util_pct: 0.0,
+            mem_util_pct: None,
+            mem_used_mb: 0,
+            mem_total_mb: 0,
+            temp_c: None,
+            power_w: None,
+            power_limit_w: None,
+            clock_mhz: None,
+            clock_max_mhz: None,
+            fan_pct: None,
+            pstate: Some("D3cold".to_string()),
+            jobs_per_s: None,
+            power_state: Some("suspended".to_string()),
+            engines: Vec::new(),
+        });
+    }
+    out
+}
+
+/// Pure helper (unit-tested) to deduplicate NVML compute + graphics running
+/// process lists and overlay per-PID utilization samples safely.
+fn merge_nvml_procs(
+    gpu_idx: usize,
+    compute: &[(u32, u64)],
+    graphics: &[(u32, u64)],
+    util_samples: &[(u32, u64, u32, u32, u32, u32)],
+) -> Vec<GpuProc> {
+    // pid -> (has_c, has_g, max_mem_bytes)
+    let mut by_pid: BTreeMap<u32, (bool, bool, u64)> = BTreeMap::new();
+    let clean_mem = |b: u64| if b == u64::MAX { 0 } else { b };
+    for &(pid, mem) in compute {
+        if pid == 0 {
+            continue;
+        }
+        let e = by_pid.entry(pid).or_insert((false, false, 0));
+        e.0 = true;
+        e.2 = e.2.max(clean_mem(mem));
+    }
+    for &(pid, mem) in graphics {
+        if pid == 0 {
+            continue;
+        }
+        let e = by_pid.entry(pid).or_insert((false, false, 0));
+        e.1 = true;
+        e.2 = e.2.max(clean_mem(mem));
+    }
+
+    // Pick newest timestamp per PID from ProcessUtilization ring.
+    // Values > 100 (e.g. NVML_VALUE_NOT_AVAILABLE = u32::MAX) are treated as None/0.
+    let mut latest_util: BTreeMap<u32, (u64, f64, f64, Option<f64>, Option<f64>)> = BTreeMap::new();
+    for &(pid, ts, sm, mem, enc, dec) in util_samples {
+        if pid == 0 {
+            continue;
+        }
+        let replace = latest_util.get(&pid).is_none_or(|prev| ts >= prev.0);
+        if replace {
+            let sm_f = if sm <= 100 { sm as f64 } else { 0.0 };
+            let mem_f = if mem <= 100 { mem as f64 } else { 0.0 };
+            let enc_o = if enc <= 100 { Some(round1(enc as f64)) } else { None };
+            let dec_o = if dec <= 100 { Some(round1(dec as f64)) } else { None };
+            latest_util.insert(pid, (ts, sm_f, mem_f, enc_o, dec_o));
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_pid.len());
+    for (pid, (has_c, has_g, mem_bytes)) in by_pid {
+        let kind = match (has_c, has_g) {
+            (true, true) => "C+G",
+            (true, false) => "C",
+            _ => "G",
+        }
+        .to_string();
+        let (sm, mem_u, enc, dec) = latest_util
+            .get(&pid)
+            .map(|&(_, s, m, e, d)| (s, m, e, d))
+            .unwrap_or((0.0, 0.0, None, None));
+        let mut engines = BTreeMap::new();
+        if sm > 0.0 {
+            engines.insert("SM".to_string(), round1(sm));
+        }
+        if mem_u > 0.0 {
+            engines.insert("Mem".to_string(), round1(mem_u));
+        }
+        if let Some(e) = enc.filter(|v| *v > 0.0) {
+            engines.insert("Enc".to_string(), e);
+        }
+        if let Some(d) = dec.filter(|v| *v > 0.0) {
+            engines.insert("Dec".to_string(), d);
+        }
+        let gpu_pct = round1(sm.max(enc.unwrap_or(0.0)).max(dec.unwrap_or(0.0)));
+        let (name, detail) = proc_detail(pid as u64, "");
+        out.push(GpuProc {
+            gpu_id: format!("nvidia:{gpu_idx}"),
+            pid: pid as u64,
+            name,
+            detail,
+            kind,
+            gpu_pct,
+            mem_mb: mem_bytes / MIB,
+            enc_pct: enc,
+            dec_pct: dec,
+            engines,
+        });
+    }
+    out
+}
+
+#[derive(Default)]
+struct NvmlCachedDev {
+    name: String,
+    max_clock_mhz: Option<u64>,
+    power_limit_w: Option<f64>,
+    power_limit_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct NvmlSession {
+    initialized: bool,
+    backoff_until: Option<Instant>,
+    dev_cache: BTreeMap<usize, NvmlCachedDev>,
+    hybrid_idle_ticks: u32,
+}
+
+impl NvmlSession {
+    fn shutdown(&mut self) {
+        if self.initialized {
+            if let Some(api) = load_nvml_api() {
+                unsafe {
+                    let _ = (api.shutdown)();
+                }
+            }
+            self.initialized = false;
+            self.dev_cache.clear();
+            self.hybrid_idle_ticks = 0;
+        }
+    }
+
+    fn ensure_init(&mut self, api: &NvmlApi) -> Result<bool, c_int> {
+        if self.initialized {
+            return Ok(false);
+        }
+        if self.backoff_until.is_some_and(|t| Instant::now() < t) {
+            return Err(NVML_ERROR_LIB_RM_VERSION_MISMATCH);
+        }
+        let rc = unsafe { (api.init_v2)() };
+        if rc == NVML_SUCCESS {
+            self.initialized = true;
+            self.backoff_until = None;
+            Ok(true)
+        } else {
+            if matches!(rc, NVML_ERROR_LIB_RM_VERSION_MISMATCH | NVML_ERROR_GPU_IS_LOST) {
+                self.backoff_until = Some(Instant::now() + Duration::from_secs(30));
+            }
+            Err(rc)
+        }
+    }
+
+    fn query_procs(
+        f: unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfoV3) -> c_int,
+        dev: *mut c_void,
+    ) -> Vec<(u32, u64)> {
+        // Single-call optimistic buffer (avoids 2nd NVML RPC on typical <=64 procs),
+        // retrying once with `count + 16` if a process spawned mid-call.
+        let mut buf = vec![NvmlProcessInfoV3::default(); 64];
+        let mut count: c_uint = buf.len() as c_uint;
+        let mut rc = unsafe { f(dev, &mut count, buf.as_mut_ptr()) };
+        if rc == NVML_ERROR_INSUFFICIENT_SIZE && count > 0 {
+            let cap = (count as usize).saturating_add(16).min(256);
+            buf.resize(cap, NvmlProcessInfoV3::default());
+            count = cap as c_uint;
+            rc = unsafe { f(dev, &mut count, buf.as_mut_ptr()) };
+        }
+        if rc != NVML_SUCCESS && rc != NVML_ERROR_INSUFFICIENT_SIZE {
+            return Vec::new();
+        }
+        let n = (count as usize).min(buf.len());
+        buf[..n]
+            .iter()
+            .filter(|p| p.pid != 0)
+            .map(|p| (p.pid, p.used_gpu_memory))
+            .collect()
+    }
+
+    fn query_proc_util(
+        f: unsafe extern "C" fn(*mut c_void, *mut NvmlProcessUtilizationSample, *mut c_uint, u64) -> c_int,
+        dev: *mut c_void,
+        last_seen_us: u64,
+    ) -> Result<Vec<(u32, u64, u32, u32, u32, u32)>, c_int> {
+        let mut buf = vec![NvmlProcessUtilizationSample::default(); 96];
+        let mut count: c_uint = buf.len() as c_uint;
+        let mut rc = unsafe { f(dev, buf.as_mut_ptr(), &mut count, last_seen_us) };
+        if rc == NVML_ERROR_NOT_FOUND || rc == NVML_ERROR_NOT_SUPPORTED {
+            return Ok(Vec::new());
+        }
+        if rc == NVML_ERROR_INSUFFICIENT_SIZE && count > 0 {
+            let cap = (count as usize).saturating_add(16).min(256);
+            buf.resize(cap, NvmlProcessUtilizationSample::default());
+            count = cap as c_uint;
+            rc = unsafe { f(dev, buf.as_mut_ptr(), &mut count, last_seen_us) };
+            if rc == NVML_ERROR_NOT_FOUND || rc == NVML_ERROR_NOT_SUPPORTED {
+                return Ok(Vec::new());
+            }
+        }
+        if rc != NVML_SUCCESS && rc != NVML_ERROR_INSUFFICIENT_SIZE {
+            return Err(rc);
+        }
+        let n = (count as usize).min(buf.len());
+        Ok(buf[..n]
+            .iter()
+            .filter(|s| s.pid != 0)
+            .map(|s| (s.pid, s.timestamp, s.sm_util, s.mem_util, s.enc_util, s.dec_util))
+            .collect())
+    }
+
+    /// Collect NVIDIA GPUs + processes directly via NVML.
+    /// Returns `Some((gpus, procs))` when NVML handled the query (including
+    /// D3cold-suspended GPUs or driver-mismatch backoff), or `None` to allow
+    /// the legacy `nvidia-smi` fallback.
+    fn collect(&mut self, allow_cold_wait: bool) -> Option<(Vec<GpuInfo>, Vec<GpuProc>)> {
+        if !Path::new("/proc/driver/nvidia/gpus").is_dir() {
+            return Some((Vec::new(), Vec::new()));
+        }
+        // D3cold guard: check sysfs runtime_status BEFORE calling nvmlInit_v2.
+        let (pci_total, any_active, any_auto) = nvidia_pci_power_overview();
+        if pci_total > 0 && !any_active {
+            self.shutdown();
+            return Some((nvidia_suspended_gpus(), Vec::new()));
+        }
+        if self.backoff_until.is_some_and(|t| Instant::now() < t) {
+            return Some((Vec::new(), Vec::new()));
+        }
+        let api = load_nvml_api()?;
+        let freshly_inited = match self.ensure_init(api) {
+            Ok(fresh) => fresh,
+            Err(NVML_ERROR_LIB_RM_VERSION_MISMATCH | NVML_ERROR_GPU_IS_LOST) => {
+                return Some((Vec::new(), Vec::new()));
+            }
+            Err(_) => return None,
+        };
+
+        let mut count: c_uint = 0;
+        let rc = unsafe { (api.device_get_count_v2)(&mut count) };
+        if rc != NVML_SUCCESS {
+            if matches!(
+                rc,
+                NVML_ERROR_UNINITIALIZED | NVML_ERROR_GPU_IS_LOST | NVML_ERROR_LIB_RM_VERSION_MISMATCH
+            ) {
+                self.shutdown();
+                if rc == NVML_ERROR_LIB_RM_VERSION_MISMATCH || rc == NVML_ERROR_GPU_IS_LOST {
+                    self.backoff_until = Some(Instant::now() + Duration::from_secs(30));
+                    return Some((Vec::new(), Vec::new()));
+                }
+            }
+            return None;
+        }
+        if count == 0 {
+            return Some((Vec::new(), Vec::new()));
+        }
+
+        let now = Instant::now();
+        let now_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        // 2.5 s lookback window prevents 1 Hz beat-frequency flicker against
+        // NVML's ~600-1000 ms internal accounting ring update cadence.
+        let last_seen_us = now_us.saturating_sub(2_500_000);
+
+        let mut gpus = Vec::with_capacity(count as usize);
+        let mut procs = Vec::new();
+        let mut all_idle = true;
+
+        for idx in 0..(count as usize) {
+            let mut dev: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { (api.device_get_handle_by_index_v2)(idx as c_uint, &mut dev) };
+            if rc != NVML_SUCCESS || dev.is_null() {
+                continue;
+            }
+
+            let entry = self.dev_cache.entry(idx).or_default();
+            if entry.name.is_empty() {
+                let mut name_buf = [0 as c_char; 128];
+                if unsafe { (api.device_get_name)(dev, name_buf.as_mut_ptr(), name_buf.len() as c_uint) }
+                    == NVML_SUCCESS
+                {
+                    let s = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+                        .to_string_lossy()
+                        .trim()
+                        .to_string();
+                    if !s.is_empty() {
+                        entry.name = s;
+                    }
+                }
+                if entry.name.is_empty() {
+                    entry.name = format!("NVIDIA GPU {idx}");
+                }
+            }
+            if entry.max_clock_mhz.is_none() {
+                if let Some(f) = api.device_get_max_clock_info {
+                    let mut mhz: c_uint = 0;
+                    if unsafe { f(dev, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS && mhz > 0 {
+                        entry.max_clock_mhz = Some(mhz as u64);
+                    }
+                }
+            }
+            if entry.power_limit_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30)) {
+                if let Some(f) = api.device_get_power_mgmt_limit {
+                    let mut mw: c_uint = 0;
+                    entry.power_limit_w = if unsafe { f(dev, &mut mw) } == NVML_SUCCESS && mw > 0 {
+                        Some(round1(mw as f64 / 1000.0))
+                    } else {
+                        None
+                    };
+                    entry.power_limit_at = Some(now);
+                }
+            }
+            let dev_name = entry.name.clone();
+            let clock_max_mhz = entry.max_clock_mhz;
+            let power_limit_w = entry.power_limit_w;
+
+            let mut util = NvmlUtilization::default();
+            let (util_pct, mem_util_pct) =
+                if unsafe { (api.device_get_utilization_rates)(dev, &mut util) } == NVML_SUCCESS {
+                    let g = (util.gpu as f64).clamp(0.0, 100.0);
+                    let m = (util.memory as f64).clamp(0.0, 100.0);
+                    (round1(g), Some(round1(m)))
+                } else {
+                    (0.0, None)
+                };
+
+            // Prefer nvmlDeviceGetMemoryInfo_v2 (matches nvidia-smi by excluding
+            // GSP/RM reserved memory); fall back to v1 on pre-R450 drivers.
+            let (mem_used_mb, mem_total_mb) = if let Some(f) = api.device_get_memory_info_v2 {
+                let mut m2 = NvmlMemoryV2 {
+                    version: NVML_MEMORY_V2_VERSION,
+                    ..Default::default()
+                };
+                if unsafe { f(dev, &mut m2) } == NVML_SUCCESS {
+                    (m2.used / MIB, m2.total / MIB)
+                } else {
+                    (0, 0)
+                }
+            } else if let Some(f) = api.device_get_memory_info_v1 {
+                let mut m1 = NvmlMemoryV1::default();
+                if unsafe { f(dev, &mut m1) } == NVML_SUCCESS {
+                    (m1.used / MIB, m1.total / MIB)
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+
+            let mut temp_u: c_uint = 0;
+            let temp_c = if unsafe { (api.device_get_temperature)(dev, NVML_TEMPERATURE_GPU, &mut temp_u) }
+                == NVML_SUCCESS
+            {
+                Some(round1(temp_u as f64))
+            } else {
+                None
+            };
+
+            let power_w = api.device_get_power_usage.and_then(|f| {
+                let mut mw: c_uint = 0;
+                (unsafe { f(dev, &mut mw) } == NVML_SUCCESS).then(|| round1(mw as f64 / 1000.0))
+            });
+
+            let clock_mhz = api.device_get_clock_info.and_then(|f| {
+                let mut mhz: c_uint = 0;
+                (unsafe { f(dev, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS).then_some(mhz as u64)
+            });
+
+            let fan_pct = api.device_get_fan_speed.and_then(|f| {
+                let mut pct: c_uint = 0;
+                (unsafe { f(dev, &mut pct) } == NVML_SUCCESS).then_some((pct as u64).min(100))
+            });
+
+            let pstate = api.device_get_pstate.and_then(|f| {
+                let mut ps: c_int = 32;
+                if unsafe { f(dev, &mut ps) } == NVML_SUCCESS && (0..=15).contains(&ps) {
+                    Some(format!("P{ps}"))
+                } else {
+                    None
+                }
+            });
+
+            let dev_enc = api.device_get_encoder_util.and_then(|f| {
+                let (mut u, mut period): (c_uint, c_uint) = (0, 0);
+                (unsafe { f(dev, &mut u, &mut period) } == NVML_SUCCESS && u <= 100)
+                    .then(|| round1(u as f64))
+            });
+            let dev_dec = api.device_get_decoder_util.and_then(|f| {
+                let (mut u, mut period): (c_uint, c_uint) = (0, 0);
+                (unsafe { f(dev, &mut u, &mut period) } == NVML_SUCCESS && u <= 100)
+                    .then(|| round1(u as f64))
+            });
+
+            let comp_procs = api
+                .device_get_compute_procs_v3
+                .map(|f| Self::query_procs(f, dev))
+                .unwrap_or_default();
+            let gfx_procs = api
+                .device_get_graphics_procs_v3
+                .map(|f| Self::query_procs(f, dev))
+                .unwrap_or_default();
+
+            let has_procs = !comp_procs.is_empty() || !gfx_procs.is_empty();
+            let gpu_busy = util_pct > 0.0
+                || dev_enc.unwrap_or(0.0) > 0.0
+                || dev_dec.unwrap_or(0.0) > 0.0;
+            if has_procs || gpu_busy {
+                all_idle = false;
+            }
+
+            // Skip ProcessUtilization (~1.8 ms/GPU) when GPU has no active load.
+            let mut util_samples = Vec::new();
+            if has_procs && gpu_busy {
+                if let Some(f) = api.device_get_process_util {
+                    if let Ok(mut s) = Self::query_proc_util(f, dev, last_seen_us) {
+                        if s.is_empty() && freshly_inited && allow_cold_wait {
+                            std::thread::sleep(Duration::from_millis(105));
+                            if let Ok(s2) = Self::query_proc_util(f, dev, last_seen_us) {
+                                s = s2;
+                            }
+                        }
+                        util_samples = s;
+                    }
+                }
+            }
+
+            let dev_procs = merge_nvml_procs(idx, &comp_procs, &gfx_procs, &util_samples);
+
+            let mut engines = vec![EngineStat {
+                name: "SM".to_string(),
+                pct: util_pct,
+            }];
+            if let Some(mu) = mem_util_pct {
+                engines.push(EngineStat {
+                    name: "Mem".to_string(),
+                    pct: mu,
+                });
+            }
+            let max_proc_enc = dev_procs
+                .iter()
+                .filter_map(|p| p.enc_pct)
+                .fold(0.0f64, f64::max);
+            let max_proc_dec = dev_procs
+                .iter()
+                .filter_map(|p| p.dec_pct)
+                .fold(0.0f64, f64::max);
+            let enc_bar = dev_enc.unwrap_or(0.0).max(max_proc_enc);
+            let dec_bar = dev_dec.unwrap_or(0.0).max(max_proc_dec);
+            if enc_bar > 0.0 {
+                engines.push(EngineStat {
+                    name: "Enc".to_string(),
+                    pct: round1(enc_bar),
+                });
+            }
+            if dec_bar > 0.0 {
+                engines.push(EngineStat {
+                    name: "Dec".to_string(),
+                    pct: round1(dec_bar),
+                });
+            }
+
+            procs.extend(dev_procs);
+            gpus.push(GpuInfo {
+                id: format!("nvidia:{idx}"),
+                index: idx,
+                name: dev_name,
+                vendor: "nvidia".to_string(),
+                driver: "nvidia".to_string(),
+                unified: false,
+                util_pct,
+                mem_util_pct,
+                mem_used_mb,
+                mem_total_mb,
+                temp_c,
+                power_w,
+                power_limit_w,
+                clock_mhz,
+                clock_max_mhz,
+                fan_pct,
+                pstate,
+                jobs_per_s: None,
+                power_state: Some("active".to_string()),
+                engines,
+            });
+        }
+
+        // On hybrid laptops (`power/control == "auto"`), release NVML after 5
+        // consecutive completely-idle ticks so RTD3/D3cold can re-engage.
+        if any_auto {
+            if all_idle {
+                self.hybrid_idle_ticks = self.hybrid_idle_ticks.saturating_add(1);
+                if self.hybrid_idle_ticks >= 5 {
+                    self.shutdown();
+                }
+            } else {
+                self.hybrid_idle_ticks = 0;
+            }
+        }
+
+        Some((gpus, procs))
+    }
+}
+
+fn collect_nvidia_smi_fallback() -> (Vec<GpuInfo>, Vec<GpuProc>) {
     if !Path::new("/proc/driver/nvidia/gpus").is_dir() {
         return (Vec::new(), Vec::new());
+    }
+    let (pci_total, any_active, _) = nvidia_pci_power_overview();
+    if pci_total > 0 && !any_active {
+        return (nvidia_suspended_gpus(), Vec::new());
     }
     let Some(csv) = run_bounded(
         "/usr/bin/nvidia-smi",
@@ -585,21 +1342,78 @@ fn write_sample(v: &Value) {
     }
 }
 
-fn scan_drm_procs() -> Vec<(u64, FdinfoDrm)> {
+/// Read `/proc/{pid}/stat` field 22 (`starttime`) for PID-reuse safety.
+fn pid_starttime(pid: u64) -> Option<u64> {
+    let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = s.rsplit_once(')')?.1;
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Scan DRM `/proc/<pid>/fdinfo/*` entries, skipping kernel threads and foreign
+/// UIDs to avoid `EACCES` storms. When `cache` is provided (stream mode), full
+/// `/proc/<pid>/fd` `readlink` discovery runs every 5th tick while intermediate
+/// ticks only re-read the cached `/proc/<pid>/fdinfo/<fd>` files directly.
+fn scan_drm_procs_cached(
+    cache: Option<&mut BTreeMap<(u64, u64), Vec<String>>>,
+    full_scan: bool,
+) -> Vec<(u64, FdinfoDrm)> {
     let mut out = Vec::new();
+    let my_uid = unsafe { geteuid() };
+
+    if !full_scan {
+        if let Some(c) = cache {
+            let mut dead = Vec::new();
+            for (&(pid, start), fds) in c.iter() {
+                if pid_starttime(pid) != Some(start) {
+                    dead.push((pid, start));
+                    continue;
+                }
+                let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+                for fd_name in fds {
+                    let Some(text) = read_trim(&format!("/proc/{pid}/fdinfo/{fd_name}")) else {
+                        continue;
+                    };
+                    if let Some(info) = parse_drm_fdinfo_full(&text) {
+                        if seen.insert((info.driver.clone(), info.client_id.clone())) {
+                            out.push((pid, info));
+                        }
+                    }
+                }
+            }
+            for k in dead {
+                c.remove(&k);
+            }
+            return out;
+        }
+    }
+
     let Ok(proc_rd) = fs::read_dir("/proc") else {
         return out;
     };
+    let mut next_cache: BTreeMap<(u64, u64), Vec<String>> = BTreeMap::new();
     for ent in proc_rd.flatten() {
         let fname = ent.file_name();
         let Some(pid) = fname.to_str().and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
+        // Skip foreign-UID processes (avoids hundreds of EACCES openat failures).
+        if let Ok(meta) = ent.metadata() {
+            if meta.uid() != my_uid && my_uid != 0 {
+                continue;
+            }
+        }
+        // Skip kernel threads (statm starts with "0 ").
+        if let Ok(statm) = fs::read_to_string(format!("/proc/{pid}/statm")) {
+            if statm.starts_with("0 ") {
+                continue;
+            }
+        }
         let fd_dir = format!("/proc/{pid}/fd");
         let Ok(fds) = fs::read_dir(&fd_dir) else {
             continue;
         };
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut matched_fds: Vec<String> = Vec::new();
         for f in fds.flatten().take(1024) {
             let Ok(target) = fs::read_link(f.path()) else {
                 continue;
@@ -614,11 +1428,20 @@ fn scan_drm_procs() -> Vec<(u64, FdinfoDrm)> {
                 continue;
             };
             if let Some(info) = parse_drm_fdinfo_full(&text) {
+                matched_fds.push(fd_name);
                 if seen.insert((info.driver.clone(), info.client_id.clone())) {
                     out.push((pid, info));
                 }
             }
         }
+        if !matched_fds.is_empty() && cache.is_some() {
+            if let Some(start) = pid_starttime(pid) {
+                next_cache.insert((pid, start), matched_fds);
+            }
+        }
+    }
+    if let Some(c) = cache {
+        *c = next_cache;
     }
     out
 }
@@ -663,8 +1486,11 @@ fn collect_drm(
     dt_s: Option<f64>,
     next_agx: &mut Map,
     next_procs: &mut Map,
+    fd_cache: Option<&mut BTreeMap<(u64, u64), Vec<String>>>,
+    full_fd_scan: bool,
 ) -> (Vec<GpuInfo>, Vec<GpuProc>) {
     let mut gpus = Vec::new();
+    let mut pdev_to_gpu: BTreeMap<String, usize> = BTreeMap::new();
     let mut driver_to_gpu: BTreeMap<String, usize> = BTreeMap::new();
     let Ok(rd) = fs::read_dir("/sys/class/drm") else {
         return (Vec::new(), Vec::new());
@@ -705,7 +1531,50 @@ fn collect_drm(
 
         let gpu_id = format!("drm:{card}");
         let idx = gpus.len();
+        if let Ok(target) = fs::read_link(&dev_path) {
+            if let Some(bdf) = target.file_name().and_then(|s| s.to_str()) {
+                pdev_to_gpu.insert(bdf.to_ascii_lowercase(), idx);
+            }
+        }
         driver_to_gpu.entry(driver.clone()).or_insert(idx);
+
+        // PCI D3cold guard: skip sysfs register / hwmon reads on suspended GPUs
+        // so hybrid laptops never wake an idle dGPU.
+        if !has_agx && pci_is_suspended(&dev_path) {
+            let vendor_hex = read_trim(&dev_path.join("vendor").to_string_lossy()).unwrap_or_default();
+            let (vendor, default_name) = match vendor_hex.as_str() {
+                "0x1002" => ("amd", "AMD Radeon GPU"),
+                "0x8086" => ("intel", "Intel Graphics"),
+                "0x10de" => ("nvidia", "NVIDIA GPU"),
+                _ => ("drm", "DRM GPU"),
+            };
+            let name = read_trim(&dev_path.join("product_name").to_string_lossy())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{default_name} ({driver})"));
+            gpus.push(GpuInfo {
+                id: gpu_id,
+                index: idx,
+                name,
+                vendor: vendor.to_string(),
+                driver,
+                unified: false,
+                util_pct: 0.0,
+                mem_util_pct: None,
+                mem_used_mb: 0,
+                mem_total_mb: 0,
+                temp_c: None,
+                power_w: None,
+                power_limit_w: None,
+                clock_mhz: None,
+                clock_max_mhz: None,
+                fan_pct: None,
+                pstate: Some("D3cold".to_string()),
+                jobs_per_s: None,
+                power_state: Some("suspended".to_string()),
+                engines: Vec::new(),
+            });
+            continue;
+        }
 
         if has_agx {
             let stats = read_trim(&dev_path.join("agx_stats").to_string_lossy())
@@ -761,6 +1630,7 @@ fn collect_drm(
                 fan_pct: None,
                 pstate: stats.pstate.map(|p| format!("P{p}")),
                 jobs_per_s,
+                power_state: Some("active".to_string()),
                 engines: Vec::new(),
             });
         } else {
@@ -820,6 +1690,7 @@ fn collect_drm(
                 fan_pct,
                 pstate: None,
                 jobs_per_s: None,
+                power_state: Some("active".to_string()),
                 engines: Vec::new(),
             });
         }
@@ -834,8 +1705,28 @@ fn collect_drm(
     let mut by_gpu_pid: BTreeMap<(usize, u64), (u64, BTreeMap<String, f64>)> = BTreeMap::new();
     let mut gpu_eng_totals: BTreeMap<(usize, String), f64> = BTreeMap::new();
 
-    for (pid, fd) in scan_drm_procs() {
-        let Some(&g_idx) = driver_to_gpu.get(&fd.driver) else {
+    for (pid, fd) in scan_drm_procs_cached(fd_cache, full_fd_scan) {
+        // Match by PCI BDF (`drm-pdev`) first so dual-AMD APU+dGPU systems attribute
+        // processes to the right card; fall back to driver name, then single-GPU
+        // family match (e.g. sysfs `aurora-g16` vs fdinfo `aurora`/`asahi`, never
+        // DisplayLink `evdi`/`udl`, `vgem`/`vkms`, or Optimus `nvidia-drm`).
+        let Some(&g_idx) = (!fd.pdev.is_empty())
+            .then(|| pdev_to_gpu.get(&fd.pdev))
+            .flatten()
+            .or_else(|| driver_to_gpu.get(&fd.driver))
+            .or_else(|| {
+                if gpus.len() == 1 && fd.pdev.is_empty() && !fd.driver.starts_with("nvidia") {
+                    let gd = &gpus[0].driver;
+                    let same_family = gd.starts_with(&format!("{}-", fd.driver))
+                        || fd.driver.starts_with(&format!("{}-", gd))
+                        || (gd.starts_with("aurora") && fd.driver == "asahi")
+                        || (gd == "asahi" && fd.driver.starts_with("aurora"));
+                    same_family.then_some(&0)
+                } else {
+                    None
+                }
+            })
+        else {
             continue;
         };
         let key = format!("{pid}:{}:{}", fd.driver, fd.client_id);
@@ -923,106 +1814,215 @@ fn collect_drm(
     (gpus, procs)
 }
 
-pub fn cmd_gpus() {
-    let now = now_ms();
-    let prev = read_prev_sample();
-    let prev_ts = prev.get("ts_ms").and_then(Value::as_u64);
-    let dt_s = prev_ts
-        .and_then(|t| now.checked_sub(t))
-        .map(|ms| ms as f64 / 1000.0)
-        .filter(|dt| (0.2..=30.0).contains(dt));
+/// Stateful, in-memory GPU sampler owned by the dedicated `tm-gpu` worker thread
+/// (zero tmpfs writes, zero subprocess forks via NVML, cached DRM fd table).
+#[derive(Default)]
+pub struct GpuSampler {
+    nvml: NvmlSession,
+    prev_sample: Option<Value>,
+    drm_fd_cache: BTreeMap<(u64, u64), Vec<String>>,
+    drm_scan_tick: u64,
+}
 
-    let (mut gpus, mut procs) = collect_nvidia();
-    let has_nvidia = !gpus.is_empty();
-    let mut next_agx = Map::new();
-    let mut next_procs = Map::new();
-    let (drm_gpus, drm_procs) = collect_drm(has_nvidia, &prev, dt_s, &mut next_agx, &mut next_procs);
-    let base_idx = gpus.len();
-    for (i, mut g) in drm_gpus.into_iter().enumerate() {
-        g.index = base_idx + i;
-        gpus.push(g);
-    }
-    procs.extend(drm_procs);
-
-    if !next_agx.is_empty() || !next_procs.is_empty() {
-        write_sample(&json!({
-            "ts_ms": now,
-            "agx": Value::Object(next_agx),
-            "procs": Value::Object(next_procs),
-        }));
+impl GpuSampler {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    procs.sort_by(|a, b| {
-        b.gpu_pct
-            .partial_cmp(&a.gpu_pct)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.mem_mb.cmp(&a.mem_mb))
-            .then_with(|| a.pid.cmp(&b.pid))
-    });
+    pub fn shutdown_nvml(&mut self) {
+        self.nvml.shutdown();
+    }
 
-    let gpus_json: Vec<Value> = gpus
-        .into_iter()
-        .map(|g| {
-            let engs: Vec<Value> = g
-                .engines
-                .into_iter()
-                .map(|e| json!({"name": e.name, "pct": e.pct}))
-                .collect();
-            json!({
-                "id": g.id,
-                "index": g.index as u64,
-                "name": g.name,
-                "vendor": g.vendor,
-                "driver": g.driver,
-                "unified": g.unified,
-                "util_pct": g.util_pct,
-                "mem_util_pct": g.mem_util_pct.map(Value::from).unwrap_or(Value::Null),
-                "mem_used_mb": g.mem_used_mb,
-                "mem_total_mb": g.mem_total_mb,
-                "temp_c": g.temp_c.map(Value::from).unwrap_or(Value::Null),
-                "power_w": g.power_w.map(Value::from).unwrap_or(Value::Null),
-                "power_limit_w": g.power_limit_w.map(Value::from).unwrap_or(Value::Null),
-                "clock_mhz": g.clock_mhz.map(Value::from).unwrap_or(Value::Null),
-                "clock_max_mhz": g.clock_max_mhz.map(Value::from).unwrap_or(Value::Null),
-                "fan_pct": g.fan_pct.map(Value::from).unwrap_or(Value::Null),
-                "pstate": g.pstate.map(Value::from).unwrap_or(Value::Null),
-                "jobs_per_s": g.jobs_per_s.map(Value::from).unwrap_or(Value::Null),
-                "engines": engs,
+    pub fn clear_stream_caches(&mut self) {
+        self.drm_fd_cache.clear();
+        self.drm_scan_tick = 0;
+    }
+
+    pub fn sample_json(&mut self, persist_file: bool) -> String {
+        self.sample_json_with(persist_file, true)
+    }
+
+    /// Sample GPUs without ever loading `libnvidia-ml.so.1` in-process.
+    /// Used by the parent `watch` `tm-gpu` thread so helper fallback/backoff
+    /// never pins NVML's ~27 MB anonymous mmap inside the long-lived daemon.
+    pub fn sample_json_no_nvml(&mut self, persist_file: bool) -> String {
+        self.sample_json_with(persist_file, false)
+    }
+
+    fn sample_json_with(&mut self, persist_file: bool, allow_nvml: bool) -> String {
+        let now = now_ms();
+        let prev = if persist_file {
+            read_prev_sample()
+        } else {
+            self.prev_sample.clone().unwrap_or_else(|| json!({}))
+        };
+        let prev_ts = prev.get("ts_ms").and_then(Value::as_u64);
+        let dt_s = prev_ts
+            .and_then(|t| now.checked_sub(t))
+            .map(|ms| ms as f64 / 1000.0)
+            .filter(|dt| (0.2..=30.0).contains(dt));
+
+        let (mut gpus, mut procs) = if allow_nvml {
+            self.nvml
+                .collect(persist_file)
+                .unwrap_or_else(collect_nvidia_smi_fallback)
+        } else {
+            collect_nvidia_smi_fallback()
+        };
+        let has_nvidia = !gpus.is_empty();
+        let mut next_agx = Map::new();
+        let mut next_procs = Map::new();
+        // Tick 0 always runs a full scan; thereafter refresh every 5th tick so
+        // headless / 0-DRM-client sessions don't re-walk all of `/proc` every second.
+        let full_scan = persist_file || self.drm_scan_tick % 5 == 0;
+        self.drm_scan_tick = self.drm_scan_tick.wrapping_add(1);
+        let (drm_gpus, drm_procs) = collect_drm(
+            has_nvidia,
+            &prev,
+            dt_s,
+            &mut next_agx,
+            &mut next_procs,
+            if persist_file { None } else { Some(&mut self.drm_fd_cache) },
+            full_scan,
+        );
+        let base_idx = gpus.len();
+        for (i, mut g) in drm_gpus.into_iter().enumerate() {
+            g.index = base_idx + i;
+            gpus.push(g);
+        }
+        procs.extend(drm_procs);
+
+        if !next_agx.is_empty() || !next_procs.is_empty() {
+            let snap = json!({
+                "ts_ms": now,
+                "agx": Value::Object(next_agx),
+                "procs": Value::Object(next_procs),
+            });
+            if persist_file {
+                write_sample(&snap);
+            } else {
+                self.prev_sample = Some(snap);
+            }
+        }
+
+        procs.sort_by(|a, b| {
+            b.gpu_pct
+                .partial_cmp(&a.gpu_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.mem_mb.cmp(&a.mem_mb))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+
+        let gpus_json: Vec<Value> = gpus
+            .into_iter()
+            .map(|g| {
+                let engs: Vec<Value> = g
+                    .engines
+                    .into_iter()
+                    .map(|e| json!({"name": e.name, "pct": e.pct}))
+                    .collect();
+                json!({
+                    "id": g.id,
+                    "index": g.index as u64,
+                    "name": g.name,
+                    "vendor": g.vendor,
+                    "driver": g.driver,
+                    "unified": g.unified,
+                    "util_pct": g.util_pct,
+                    "mem_util_pct": g.mem_util_pct.map(Value::from).unwrap_or(Value::Null),
+                    "mem_used_mb": g.mem_used_mb,
+                    "mem_total_mb": g.mem_total_mb,
+                    "temp_c": g.temp_c.map(Value::from).unwrap_or(Value::Null),
+                    "power_w": g.power_w.map(Value::from).unwrap_or(Value::Null),
+                    "power_limit_w": g.power_limit_w.map(Value::from).unwrap_or(Value::Null),
+                    "clock_mhz": g.clock_mhz.map(Value::from).unwrap_or(Value::Null),
+                    "clock_max_mhz": g.clock_max_mhz.map(Value::from).unwrap_or(Value::Null),
+                    "fan_pct": g.fan_pct.map(Value::from).unwrap_or(Value::Null),
+                    "pstate": g.pstate.map(Value::from).unwrap_or(Value::Null),
+                    "jobs_per_s": g.jobs_per_s.map(Value::from).unwrap_or(Value::Null),
+                    "power_state": g.power_state.map(Value::from).unwrap_or(Value::Null),
+                    "engines": engs,
+                })
             })
-        })
-        .collect();
+            .collect();
 
-    let procs_json: Vec<Value> = procs
-        .into_iter()
-        .take(128)
-        .map(|p| {
-            let em: Map = p
-                .engines
-                .into_iter()
-                .map(|(k, v)| (k, Value::from(v)))
-                .collect();
-            json!({
-                "gpu_id": p.gpu_id,
-                "pid": p.pid,
-                "name": p.name,
-                "detail": p.detail,
-                "kind": p.kind,
-                "gpu_pct": p.gpu_pct,
-                "mem_mb": p.mem_mb,
-                "enc_pct": p.enc_pct.map(Value::from).unwrap_or(Value::Null),
-                "dec_pct": p.dec_pct.map(Value::from).unwrap_or(Value::Null),
-                "engines": Value::Object(em),
+        let procs_json: Vec<Value> = procs
+            .into_iter()
+            .take(128)
+            .map(|p| {
+                let em: Map = p
+                    .engines
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::from(v)))
+                    .collect();
+                json!({
+                    "gpu_id": p.gpu_id,
+                    "pid": p.pid,
+                    "name": p.name,
+                    "detail": p.detail,
+                    "kind": p.kind,
+                    "gpu_pct": p.gpu_pct,
+                    "mem_mb": p.mem_mb,
+                    "enc_pct": p.enc_pct.map(Value::from).unwrap_or(Value::Null),
+                    "dec_pct": p.dec_pct.map(Value::from).unwrap_or(Value::Null),
+                    "engines": Value::Object(em),
+                })
             })
-        })
-        .collect();
+            .collect();
 
-    println!(
-        "{}",
         json!({
             "gpus": gpus_json,
             "procs": procs_json,
         })
-    );
+        .to_string()
+    }
+    pub fn nvml_version_mismatch(&self) -> bool {
+        self.nvml.backoff_until.is_some()
+    }
+}
+
+pub fn cmd_gpus() {
+    let mut sampler = GpuSampler::new();
+    println!("{}", sampler.sample_json(true));
+    sampler.shutdown_nvml();
+}
+
+/// On-demand isolated GPU stream child (`task-manager gpu-stream`):
+/// keeps `libnvidia-ml.so.1`'s ~27 MB anonymous mmap + NVML internal worker thread
+/// out of the long-lived `watch` daemon. Spawned ONCE on `g1`/`g2` (0 forks/min
+/// steady-state while open) and exited cleanly on stdin EOF (reclaiming 100% of
+/// the 27 MB back to the OS and enabling clean reload after NVIDIA driver upgrades).
+/// Pull protocol: parent writes `s <seq>\n`, child replies `{"seq":<seq>,"data":...}\n`.
+pub fn cmd_gpu_stream() {
+    use std::io::{BufRead, Write};
+    // Ensure child dies immediately if parent `watch` is SIGKILLed.
+    unsafe {
+        let _ = prctl(1 /* PR_SET_PDEATHSIG */, 9 /* SIGKILL */, 0, 0, 0);
+    }
+    let mut sampler = GpuSampler::new();
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(l) = line else { break };
+        let t = l.trim();
+        let Some(seq_s) = t.strip_prefix("s ") else {
+            if t == "q" {
+                break;
+            }
+            continue;
+        };
+        let Ok(seq) = seq_s.trim().parse::<u64>() else { continue };
+        let payload = sampler.sample_json(false);
+        if sampler.nvml_version_mismatch() {
+            sampler.shutdown_nvml();
+            std::process::exit(18);
+        }
+        if writeln!(stdout, "{{\"seq\":{seq},\"data\":{payload}}}").is_err() || stdout.flush().is_err() {
+            break;
+        }
+    }
+    sampler.shutdown_nvml();
+    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -1052,14 +2052,49 @@ mod tests {
 
     #[test]
     fn parses_aurora_fdinfo_unitless_bytes_and_engines() {
-        let fd = "pos:\t0\nflags:\t02400002\ndrm-driver:\taurora\ndrm-client-id:\t17\ndrm-engine-vertex:\t724526118842 ns\ndrm-engine-fragment:\t6742127190332 ns\ndrm-engine-compute:\t932085489 ns\ndrm-resident-system:\t871271944\n";
+        let fd = "pos:\t0\nflags:\t02400002\ndrm-driver:\taurora\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t17\ndrm-engine-vertex:\t724526118842 ns\ndrm-engine-fragment:\t6742127190332 ns\ndrm-engine-compute:\t932085489 ns\ndrm-resident-system:\t871271944\n";
         let parsed = parse_drm_fdinfo_full(fd).expect("parsed");
         assert_eq!(parsed.driver, "aurora");
+        assert_eq!(parsed.pdev, "0000:03:00.0");
         assert_eq!(parsed.client_id, "17");
         assert_eq!(parsed.resident_bytes, 871271944);
         assert_eq!(parsed.engines_ns.get("Fragment"), Some(&6742127190332));
         assert_eq!(parsed.engines_ns.get("Vertex"), Some(&724526118842));
         assert_eq!(parsed.engines_ns.get("Compute"), Some(&932085489));
+    }
+
+    #[test]
+    fn nvml_abi_layouts_and_proc_merge() {
+        assert_eq!(std::mem::size_of::<NvmlUtilization>(), 8);
+        assert_eq!(std::mem::size_of::<NvmlMemoryV1>(), 24);
+        assert_eq!(std::mem::size_of::<NvmlMemoryV2>(), 40);
+        assert_eq!(NVML_MEMORY_V2_VERSION, 0x0200_0028);
+        assert_eq!(std::mem::size_of::<NvmlProcessInfoV3>(), 24);
+        assert_eq!(std::mem::size_of::<NvmlProcessUtilizationSample>(), 32);
+
+        // PID 42 appears in both compute and graphics lists (C+G): memory must take
+        // max (not sum!), u64::MAX must map to 0, and u32::MAX sentinel must NOT clamp to 100%.
+        let comp = [(42, 300 * MIB), (99, u64::MAX)];
+        let gfx = [(42, 300 * MIB), (77, 120 * MIB)];
+        let utils = [
+            (42, 100, 10, 5, 19, u32::MAX),
+            (42, 200, 14, 7, 22, u32::MAX),
+            (99, 150, u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+        ];
+        let merged = merge_nvml_procs(1, &comp, &gfx, &utils);
+        assert_eq!(merged.len(), 3);
+        let p42 = merged.iter().find(|p| p.pid == 42).unwrap();
+        assert_eq!(p42.gpu_id, "nvidia:1");
+        assert_eq!(p42.kind, "C+G");
+        assert_eq!(p42.mem_mb, 300);
+        assert_eq!(p42.enc_pct, Some(22.0));
+        assert_eq!(p42.dec_pct, None);
+        assert_eq!(p42.gpu_pct, 22.0);
+        let p99 = merged.iter().find(|p| p.pid == 99).unwrap();
+        assert_eq!(p99.kind, "C");
+        assert_eq!(p99.mem_mb, 0);
+        assert_eq!(p99.gpu_pct, 0.0);
+        assert_eq!(p99.enc_pct, None);
     }
 
     #[test]

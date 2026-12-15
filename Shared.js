@@ -14,10 +14,14 @@
 var instances = []
 var owner = null
 var popupOpen = false
+var activeTab = "processes"
+var prefsOpen = false
 var openMonitors = []
 var lastState = null
 var lastStateBrief = true
 var lastHist = null
+var lastGpuHistory = null
+var lastSelectedGpuId = ""
 
 function alive(inst) {
   try {
@@ -30,12 +34,47 @@ function alive(inst) {
 function register(inst) {
   if (instances.indexOf(inst) < 0) instances.push(inst)
   inst.popupOpen = popupOpen
+  inst.activeTab = activeTab
+  inst.prefsOpen = prefsOpen
   inst.openMonitors = openMonitors.slice()
+  if (lastGpuHistory !== null) inst.gpuHistory = Object.assign({}, lastGpuHistory)
+  if (lastSelectedGpuId !== "") inst.selectedGpuId = lastSelectedGpuId
   if (lastState !== null && typeof inst.applyStateObj === "function")
     inst.applyStateObj(lastState, lastStateBrief)
   if (lastHist !== null && typeof inst.applyHistObj === "function")
     inst.applyHistObj(lastHist)
   return claim(inst)
+}
+
+function saveGpuHistory(hist, selectedId) {
+  lastGpuHistory = hist ? Object.assign({}, hist) : null
+  if (typeof selectedId === "string" && selectedId !== "") lastSelectedGpuId = selectedId
+}
+
+function ownerStreamAlive() {
+  return alive(owner) && owner.streamAlive === true
+}
+
+function setPrefsOpen(open) {
+  prefsOpen = !!open
+  for (var i = instances.length - 1; i >= 0; i--) {
+    if (!alive(instances[i])) {
+      instances.splice(i, 1)
+      continue
+    }
+    instances[i].prefsOpen = prefsOpen
+  }
+}
+
+function setTab(name) {
+  activeTab = (name === "gpus" || name === "fps") ? name : "processes"
+  for (var i = instances.length - 1; i >= 0; i--) {
+    if (!alive(instances[i])) {
+      instances.splice(i, 1)
+      continue
+    }
+    instances[i].activeTab = activeTab
+  }
 }
 
 function publishState(data, brief) {
@@ -80,6 +119,8 @@ function unregister(inst) {
     for (var j = instances.length - 1; j >= 0; j--) {
       if (alive(instances[j])) {
         owner = instances[j]
+        if (lastGpuHistory !== null) instances[j].gpuHistory = Object.assign({}, lastGpuHistory)
+        if (lastSelectedGpuId !== "") instances[j].selectedGpuId = lastSelectedGpuId
         instances[j].veilOwner = true
         break
       } else {
