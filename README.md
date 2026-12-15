@@ -30,7 +30,7 @@ Script: [`dev.sh`](dev.sh). Tracks `dev` (`v0.9.4`) and backports **only** the t
 1. **Persistent `+cpu` cgroup v2 controller** ([`omacom/omarchy#22607`](https://github.com/omacom/omarchy/pull/22607) — **MERGED**) — user-space `10-omarchy-tm-cpu.conf` (`CPUWeight=100`).
 2. **Global `LimitNICE=20` on `user@.service`** ([`omacom/omarchy#23096`](https://github.com/omacom/omarchy/pull/23096) — **MERGED**) — unblocks Chromium/Electron background-tab deprioritization (`28-omarchy-tm-nice.conf`).
 
-*(Closed/rejected upstream PRs `#22833`, `#22832`, and `#22929` have been removed from `dev.sh`. Optional reversible Lab patches remain strictly opt-in inside **Settings → Lab**.)*
+*(Closed/rejected upstream PRs `#22833`, `#22832`, and `#22929` have been removed from both `dev.sh` and the plugin itself. `--revert` and Settings → Lab → **Remove retired** cleanly delete any legacy `*-omarchy-tm-*` files from v0.9.0–v0.9.3.)*
 
 - **Rootless mode (no `sudo`):**
   ```sh

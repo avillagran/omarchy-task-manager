@@ -9,7 +9,6 @@
 #   - omacom/omarchy#23096 (MERGED): user@.service LimitNICE=20 (bg tab nice)
 #
 # Rejected/closed upstream PRs (#22833, #22832, #22929) are NOT installed here.
-# Optional reversible Lab patches remain opt-in inside Settings -> Lab.
 # `--revert` cleanly removes both current and any legacy *-omarchy-tm-* files.
 #
 # Usage:
