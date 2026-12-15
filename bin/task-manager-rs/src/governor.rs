@@ -1178,16 +1178,6 @@ fn unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// `push_event` unless the same kind/app was reported in the last minute
-/// (a cap held across many ticks is one story, not one per tick).
-fn push_event_dedup(ring: &mut VecDeque<GovEvent>, kind: &str, app: &str, mb: u64, reason: &str) {
-    let ts = unix_secs();
-    if ring.iter().any(|e| e.kind == kind && e.app == app && ts.saturating_sub(e.ts) <= 60) {
-        return;
-    }
-    push_event(ring, kind, app, mb, reason);
-}
-
 fn push_event(ring: &mut VecDeque<GovEvent>, kind: &str, app: &str, mb: u64, reason: &str) {
     let ts = unix_secs();
     if kind == "compress" || kind == "filecache" {
@@ -3092,7 +3082,7 @@ pub fn release_all() -> usize {
         "io_psi_some10": 0.0,
         "frame_guard_active": false,
         "focus_boost_active": lab.saved_power_profile.is_some(),
-        "io_delegated": io_delegated(),
+        "io_delegated": false,
         "btrfs_root": btrfs_root(),
         "root_io_sched": crate::sys::read_root_block_io().1,
         "io_max_count": lab.io_max_count(),
@@ -3138,22 +3128,11 @@ pub const IO_ACTIVE_BPS: f64 = 512.0 * 1024.0;
 pub const IO_PSI_QOS: f64 = 2.0;
 /// System I/O pressure that arms the frame guard.
 pub const IO_PSI_FRAME_GUARD: f64 = 5.0;
-/// Desktop/victim I/O pressure at which a background disk writer earns an
-/// `io.max` write cap on schedulers without idle-class write isolation
-/// (`none`, `kyber`, `mq-deadline`).
-pub const IO_PSI_IO_MAX: f64 = 5.0;
-/// Severe I/O pressure: cap background writers whatever the scheduler.
-pub const IO_PSI_IO_MAX_SEVERE: f64 = 15.0;
-/// `io.max` write cap on a background disk hog (32 MiB/s).
+/// Legacy `io.max` cap value from v0.9.0–v0.9.3 (retained strictly so startup
+/// `io_release_all` recognizes and lifts caps left over across an upgrade).
 pub const IO_MAX_WBPS: u64 = 32 * MIB;
-/// Consecutive ticks under IO_PSI_QOS before every `io.max` cap is lifted.
-pub const IO_MAX_CALM_TICKS: u32 = 2;
-/// Ticks a cap can be held below severe pressure before a probe lift re-checks
-/// real contention.
-pub const IO_MAX_PROBE_TICKS: u32 = 15;
-/// Cooldown ticks after a probe lift (~12 s > PSI avg10's 10 s window) so
-/// stale avg10 does not immediately re-cap the writer.
-pub const IO_MAX_PROBE_COOLDOWN_TICKS: u32 = 6;
+/// Calm-skip I/O PSI hysteresis leave threshold (%).
+const IO_PSI_CALM_LEAVE: f64 = 5.0;
 /// Root disk / scheduler are re-read every this many ticks (udev may switch
 /// the elevator at runtime).
 const BLOCK_REFRESH_TICKS: u32 = 15;
@@ -3237,7 +3216,7 @@ pub struct LabPrefs {
 }
 
 impl LabPrefs {
-    pub const DEFAULT: LabPrefs = LabPrefs { io_qos: true, timerslack: true, frame_guard: false, focus_boost: false };
+    pub const DEFAULT: LabPrefs = LabPrefs { io_qos: false, timerslack: true, frame_guard: false, focus_boost: false };
 
     pub fn current() -> LabPrefs {
         let on = |k: &str, d: bool| pref_num(k, if d { 1.0 } else { 0.0 }) > 0.0;
@@ -3327,33 +3306,8 @@ pub fn io_max_wbps(text: &str, dev: &str) -> Option<String> {
 }
 
 /// The `io.max` line we write to cap a scope, and the one that lifts it.
-pub fn io_max_cap_line(dev: &str) -> String {
-    format!("{dev} wbps={IO_MAX_WBPS}")
-}
-
 pub fn io_max_release_line(dev: &str) -> String {
     format!("{dev} wbps=max")
-}
-
-/// Whether a background disk writer (already an I/O QoS target) gets the
-/// `io.max` write cap this tick. `none` and `kyber` do not implement
-/// `IOPRIO_CLASS_IDLE` at all, and `mq-deadline` (Apple Silicon ANS NVMe) does
-/// not isolate buffered writeback from `kworker` flush threads; only `bfq`
-/// enforces idle-class write throttling reliably. So on `none`/`kyber`/
-/// `mq-deadline` a sustained writer is capped once the disk is contended
-/// (I/O pressure >= 5%, or memory pressure with I/O pressure >= 2%); on `bfq`
-/// only under severe I/O pressure (>= 15%). Both triggers need I/O pressure >=
-/// IO_PSI_QOS, the level under which `io_max_calm_tick` lifts the caps, so the
-/// two never fight.
-pub fn io_max_want(sched: &str, io_psi: f64, level: Level, writes_hot: bool) -> bool {
-    if !writes_hot {
-        return false;
-    }
-    if io_psi >= IO_PSI_IO_MAX_SEVERE {
-        return true;
-    }
-    matches!(sched, "none" | "kyber" | "mq-deadline")
-        && (io_psi >= IO_PSI_IO_MAX || (level != Level::Calm && io_psi >= IO_PSI_QOS))
 }
 
 /// Highest `utilN` (%) of an Asahi AGX `agx_stats` text.
@@ -3378,19 +3332,6 @@ pub fn parse_agx_util_pct(text: &str) -> Option<f64> {
 /// persist/restore churn with no scheduling effect.
 pub fn io_prio_supported(sched: &str) -> bool {
     matches!(sched, "bfq" | "mq-deadline")
-}
-
-/// Filesystem-aware `io.max` gate: on Btrfs, throttling a background writer
-/// below severe pressure can stall foreground `fsync`/transaction commits behind
-/// the capped cgroup's dirty extents, so only engage at `IO_PSI_IO_MAX_SEVERE`.
-pub fn io_max_want_fs(sched: &str, btrfs_root: bool, io_psi: f64, level: Level, writes_hot: bool) -> bool {
-    if !writes_hot {
-        return false;
-    }
-    if btrfs_root {
-        return io_psi >= IO_PSI_IO_MAX_SEVERE;
-    }
-    io_max_want(sched, io_psi, level, writes_hot)
 }
 
 /// Busiest GPU (%) from cheap sysfs counters: Asahi `agx_stats`, amdgpu /
@@ -3488,26 +3429,6 @@ fn io_psi_some10() -> f64 {
     read_trim("/proc/pressure/io").map(|s| parse_io_psi_some10(&s)).unwrap_or(0.0)
 }
 
-/// Read `io.pressure` (`some avg10`, %) for a cgroup, or None if unavailable.
-fn read_cg_io_psi(rel: &str) -> Option<f64> {
-    if !rel.starts_with('/') || rel.contains("..") || rel.contains('\0') {
-        return None;
-    }
-    read_trim(&format!("{CGROOT}{rel}/io.pressure")).and_then(|s| psi_some_avg10(&s))
-}
-
-/// Contention experienced by desktop victims (`session.slice` + focused app),
-/// excluding a solitary background writer's own dirty-page iowait. Falls back
-/// to system-wide `sys_psi` only if neither cgroup `io.pressure` is readable.
-pub fn victim_io_psi(session_psi: Option<f64>, focus_psi: Option<f64>, sys_psi: f64) -> f64 {
-    match (session_psi, focus_psi) {
-        (Some(s), Some(f)) => s.max(f),
-        (Some(s), None) => s,
-        (None, Some(f)) => f,
-        (None, None) => sys_psi,
-    }
-}
-
 /// The filesystem type mounted at `/` (the last mount wins, like the kernel).
 pub fn root_fstype(mounts: &str) -> Option<String> {
     mounts
@@ -3527,11 +3448,6 @@ fn btrfs_root() -> bool {
     crate::read_capped("/proc/self/mounts", 256 * 1024)
         .and_then(|m| root_fstype(&m))
         .is_some_and(|f| f == "btrfs")
-}
-
-/// The io controller is available to our delegated subtree.
-fn io_delegated() -> bool {
-    has_controller(&user_root(), "cgroup.controllers", "io")
 }
 
 /// One `/sys/class/power_supply` entry: (type, scope, online).
@@ -3628,6 +3544,7 @@ impl IoTrack {
     }
 
     /// Writing >= IO_HAMMER_BPS for IO_HAMMER_TICKS ticks.
+    #[cfg(test)]
     pub fn writes_hammering(&self) -> bool {
         self.whot_ticks >= IO_HAMMER_TICKS
     }
@@ -3716,10 +3633,6 @@ pub struct IoTarget {
     pub label: String,
     pub reason: String,
     pub mb_s: u64,
-    /// Root disk `major:minor` to cap with `io.max` (see `io_max_want`).
-    pub io_max: Option<String>,
-    /// Explain reason of the cap (`"none io psi 17%"`).
-    pub io_max_reason: String,
     /// True when the root disk scheduler ignores `IOPRIO_CLASS_IDLE` (`none`/`kyber`).
     pub skip_ioprio: bool,
 }
@@ -3887,29 +3800,6 @@ fn io_ctrl_path_ok(rel: &str) -> bool {
     rel == user_root() || crate::cg_path_ok(rel)
 }
 
-/// Where `+io` has to be switched on for the leaf `scope` to get `io.max` /
-/// `io.prio.class`: `user@<uid>.service` down to the scope's parent slice
-/// (`user@<uid>.service` -> `app.slice` -> `app-graphical.slice`), top-down.
-/// Empty for anything not under `app.slice`.
-pub fn io_ctrl_chain(root: &str, scope: &str) -> Vec<String> {
-    let app = format!("{root}/app.slice");
-    if !scope.starts_with(&format!("{app}/")) || scope.contains('\0') {
-        return Vec::new();
-    }
-    let rest = &scope[root.len()..];
-    if rest.split('/').skip(1).any(|c| c.is_empty() || c == "." || c == "..") {
-        return Vec::new();
-    }
-    let parent = parent_of(scope);
-    let mut out = vec![root.to_string()];
-    let mut cur = root.to_string();
-    for comp in parent[root.len() + 1..].split('/') {
-        cur = format!("{cur}/{comp}");
-        out.push(cur.clone());
-    }
-    out
-}
-
 /// Cgroups whose io controller we switched on, from governor.json (missing
 /// key: none, so older files load unchanged).
 fn load_saved_io_ctrl(v: &Value) -> BTreeSet<String> {
@@ -3953,25 +3843,13 @@ pub struct PerfLab {
     pub saved_io_max: BTreeMap<String, String>,
     /// Why the frame guard is on (`"gpu 86%"`, `"io psi 17%"`, `"critical"`).
     pub frame_guard_reason: Option<String>,
-    /// Cgroups whose `cgroup.subtree_control` we gave `+io` (switched back
-    /// off with `-io`, deepest first; never one that had `io` before us).
+    /// Legacy cgroups whose `cgroup.subtree_control` got `+io` in v0.9.0–v0.9.3
+    /// (loaded strictly so startup `io_release_all` switches them back off).
     pub saved_io_ctrl: BTreeSet<String>,
-    /// Cgroups where `+io` was refused (not retried until a release).
-    io_ctrl_failed: BTreeSet<String>,
     /// Scopes in the idle I/O class (in memory: for the count and on_focus).
     io_scopes: BTreeSet<String>,
     io_scope_keys: BTreeMap<String, BTreeSet<String>>,
     ioprio_failed: BTreeSet<String>,
-    io_prio_failed: BTreeSet<String>,
-    /// Scopes whose io.max is unavailable or someone else's (not retried).
-    io_max_failed: BTreeSet<String>,
-    /// Consecutive ticks under IO_PSI_QOS while some io.max cap is held.
-    io_calm_ticks: u32,
-    /// Consecutive ticks any io.max cap has been held (periodic probe prevents
-    /// moderate lingering PSI from holding a cap indefinitely).
-    io_hold_ticks: u32,
-    /// Post-probe cooldown ticks (> PSI avg10 window) before non-severe re-cap.
-    io_probe_cooldown: u32,
     fg_calm_since: Option<Instant>,
     fb_idle_since: Option<Instant>,
     power_checked: Option<Instant>,
@@ -4129,10 +4007,6 @@ impl PerfLab {
             let _ = b.persist(self);
         }
         for (rel, t) in targets {
-            if self.io_ctrl_ensure(b, rel) {
-                // io.max may exist now where it was missing before.
-                self.io_max_failed.clear();
-            }
             self.io_apply_scope(b, rel, t, events);
         }
         if self.ioprio_failed.len() > 4096 {
@@ -4148,20 +4022,30 @@ impl PerfLab {
         events: &mut VecDeque<GovEvent>,
     ) {
         let newly = !self.io_scopes.contains(rel);
-        // 1. The scope's own io.prio.class & ioprio_set(2), only when the root
-        //    scheduler honors ioprio (`bfq` / `mq-deadline`). If the scheduler
-        //    switched away at runtime (e.g. bfq -> kyber), release stale ioprio
-        //    ownership cleanly so it never pins `io_qos_count() > 0`.
-        if t.skip_ioprio {
-            let mut released = false;
-            if let Some((orig, wrote)) = self.saved_io_prio.get(rel).cloned() {
-                if b.io_prio_class_get(rel).as_deref() != Some(wrote.as_str())
-                    || b.io_prio_class_set(rel, &orig)
-                {
-                    self.saved_io_prio.remove(rel);
-                    released = true;
-                }
+        // Release any retired v0.9.0-v0.9.3 cgroup io.prio.class / io.max state
+        // that somehow survived on this scope; we never engage cgroup io writes
+        // anymore (upstream closed #22833).
+        let mut legacy_released = false;
+        if let Some((orig, wrote)) = self.saved_io_prio.get(rel).cloned() {
+            if b.io_prio_class_get(rel).as_deref() != Some(wrote.as_str())
+                || b.io_prio_class_set(rel, &orig)
+            {
+                self.saved_io_prio.remove(rel);
+                legacy_released = true;
             }
+        }
+        if self.saved_io_max.contains_key(rel) {
+            self.io_max_release(b, rel);
+            legacy_released = true;
+        }
+        if legacy_released {
+            let _ = b.persist(self);
+        }
+        // Rootless per-process ioprio_set(2), only when the root scheduler
+        // honors IOPRIO_CLASS_IDLE (`bfq` / `mq-deadline`). If the scheduler
+        // switched away at runtime (e.g. bfq -> kyber), release stale ioprio
+        // ownership cleanly so it never pins `io_qos_count() > 0`.
+        if t.skip_ioprio {
             if let Some(stale_keys) = self.io_scope_keys.remove(rel) {
                 let kv: Vec<String> = stale_keys.into_iter().collect();
                 self.io_restore_keys(b, &kv);
@@ -4170,30 +4054,10 @@ impl PerfLab {
                 if !left.is_empty() {
                     self.io_scope_keys.insert(rel.to_string(), left);
                 }
-                released = true;
-            }
-            if released {
                 let _ = b.persist(self);
             }
         } else {
-            if let Some((_, wrote)) = self.saved_io_prio.get(rel).cloned() {
-                if b.io_prio_class_get(rel).as_deref() != Some(wrote.as_str()) {
-                    self.saved_io_prio.remove(rel); // changed by someone else: theirs now
-                    let _ = b.persist(self);
-                }
-            } else if !self.io_prio_failed.contains(rel) {
-                if let Some(cur) = b.io_prio_class_get(rel).filter(|c| c != "idle") {
-                    self.saved_io_prio.insert(rel.to_string(), (cur, "idle".to_string()));
-                    if !b.persist(self) {
-                        self.saved_io_prio.remove(rel);
-                    } else if !b.io_prio_class_set(rel, "idle") {
-                        self.saved_io_prio.remove(rel);
-                        self.io_prio_failed.insert(rel.to_string());
-                        let _ = b.persist(self);
-                    }
-                }
-            }
-            // 2. ioprio_set(2) on its own-UID processes (pid:start keyed).
+            // ioprio_set(2) on its own-UID processes (pid:start keyed).
             let mut keys = self.io_scope_keys.remove(rel).unwrap_or_default();
             let mut gone = Vec::new();
             for k in &keys {
@@ -4267,14 +4131,6 @@ impl PerfLab {
             if !keys.is_empty() {
                 self.io_scope_keys.insert(rel.to_string(), keys);
             }
-        }
-        // 3. io.max write cap on the root disk: a `none` queue ignores both
-        // steps above (Apple Silicon ANS NVMe), and severe pressure needs more.
-        if let Some(dev) = t.io_max.as_deref() {
-            self.io_max_hold(b, rel, dev, &t.label, &t.io_max_reason, events);
-        } else if self.saved_io_max.contains_key(rel) {
-            // Kept until I/O pressure calms down (io_max_calm_tick).
-            self.io_max_verify(b, rel);
         }
         let held = self.io_scope_keys.contains_key(rel)
             || self.saved_io_prio.contains_key(rel)
@@ -4389,9 +4245,6 @@ impl PerfLab {
         self.io_scope_keys.clear();
         self.io_scopes = self.saved_io_prio.keys().chain(self.saved_io_max.keys()).cloned().collect();
         self.ioprio_failed.clear();
-        self.io_prio_failed.clear();
-        self.io_max_failed.clear();
-        self.io_calm_ticks = 0;
         let _ = b.persist(self);
         n
     }
@@ -4403,59 +4256,11 @@ impl PerfLab {
         self.saved_io_prio.retain(|k, _| still_there(k));
         self.saved_io_max.retain(|k, _| still_there(k));
         self.saved_io_ctrl.retain(|k| still_there(k));
-        self.io_prio_failed.retain(|k| live.contains(k));
-        self.io_max_failed.retain(|k| live.contains(k));
     }
 
-    // ----- io controller propagation -----
+    // ----- legacy cgroup io release shims (v0.9.0-v0.9.3 upgrade cleanup) -----
 
-    /// Mirror of `Governor::enable_cpu_controller` for the io controller.
-    /// With `Delegate=io` on `user@.service`, `io` reaches
-    /// `user@<uid>.service/cgroup.controllers`, but a leaf scope only gets
-    /// `io.max` / `io.prio.class` once every slice above it lists `io` in its
-    /// `cgroup.subtree_control`. Writes `+io` top-down from
-    /// `user@<uid>.service` to the scope's parent slice wherever it is
-    /// missing, recording each cgroup before its write so release switches
-    /// it back off. Returns true when a `+io` was written.
-    fn io_ctrl_ensure<B: LabBackend>(&mut self, b: &mut B, rel: &str) -> bool {
-        let root = user_root();
-        if !b.cg_has_ctrl(&root, "cgroup.controllers", "io") {
-            return false; // not delegated: per-process ioprio only
-        }
-        if b.io_max_get(rel).is_some() && b.io_prio_class_get(rel).is_some() {
-            return false;
-        }
-        let mut wrote = false;
-        for node in io_ctrl_chain(&root, rel) {
-            if b.cg_has_ctrl(&node, "cgroup.subtree_control", "io") {
-                continue; // already on (ours or someone else's): untouched
-            }
-            if self.io_ctrl_failed.contains(&node) || !b.cg_has_ctrl(&node, "cgroup.controllers", "io") {
-                break;
-            }
-            self.saved_io_ctrl.insert(node.clone());
-            if !b.persist(self) {
-                self.saved_io_ctrl.remove(&node);
-                break;
-            }
-            match b.io_subtree_set(&node, "+io") {
-                Ok(()) => {
-                    wrote = true;
-                    eprintln!("governor: io controller on in {} (its apps get io.max / io.prio.class)", unit_of(&node));
-                }
-                Err(e) => {
-                    self.saved_io_ctrl.remove(&node);
-                    self.io_ctrl_failed.insert(node.clone());
-                    let _ = b.persist(self);
-                    eprintln!("governor: io controller refused in {} (errno {e})", unit_of(&node));
-                    break;
-                }
-            }
-        }
-        wrote
-    }
-
-    /// Write `-io` where we wrote `+io`, deepest cgroup first
+    /// Write `-io` where an older release wrote `+io`, deepest cgroup first
     /// (`app-graphical.slice` -> `app.slice` -> `user@<uid>.service`).
     /// `EBUSY` (a child still uses io: someone else's now) and `ENOENT` (the
     /// slice is gone) end ownership quietly; any other error keeps it for a
@@ -4481,84 +4286,11 @@ impl PerfLab {
                 Err(_) => {}
             }
         }
-        self.io_ctrl_failed.clear();
         n
     }
 
-    // ----- io.max write cap -----
-
-    /// Cap `rel`'s writes to the root disk `dev` at IO_MAX_WBPS. Ownership is
-    /// recorded before the write; a limit someone else set is never touched.
-    fn io_max_hold<B: LabBackend>(
-        &mut self,
-        b: &mut B,
-        rel: &str,
-        dev: &str,
-        label: &str,
-        reason: &str,
-        events: &mut VecDeque<GovEvent>,
-    ) -> bool {
-        if !crate::sys::valid_maj_min(dev) {
-            return false;
-        }
-        if let Some(d) = self.saved_io_max.get(rel).cloned() {
-            if d == dev {
-                return self.io_max_verify(b, rel);
-            }
-            // The root disk changed under us: lift the old cap first.
-            self.io_max_release(b, rel);
-            let _ = b.persist(self);
-            if self.saved_io_max.contains_key(rel) {
-                return false;
-            }
-        }
-        if self.io_max_failed.contains(rel) {
-            return false;
-        }
-        let Some(text) = b.io_max_get(rel) else {
-            self.io_max_failed.insert(rel.to_string()); // no io controller on this scope
-            return false;
-        };
-        if io_max_wbps(&text, dev).is_some_and(|w| w != "max") {
-            self.io_max_failed.insert(rel.to_string()); // someone else's limit
-            return false;
-        }
-        self.saved_io_max.insert(rel.to_string(), dev.to_string());
-        if !b.persist(self) {
-            self.saved_io_max.remove(rel);
-            return false;
-        }
-        if !b.io_max_set(rel, &io_max_cap_line(dev)) {
-            self.saved_io_max.remove(rel);
-            self.io_max_failed.insert(rel.to_string());
-            let _ = b.persist(self);
-            return false;
-        }
-        eprintln!("governor: io.max {} wbps {} MiB/s for {label} ({reason})", dev, IO_MAX_WBPS / MIB);
-        push_event_dedup(events, "io_max", label, IO_MAX_WBPS / MIB, reason);
-        true
-    }
-
-    /// Still our cap? A value changed since is someone else's (or systemd
-    /// reset the io controller): drop ownership without permanently
-    /// blacklisting the scope.
-    fn io_max_verify<B: LabBackend>(&mut self, b: &mut B, rel: &str) -> bool {
-        let Some(dev) = self.saved_io_max.get(rel).cloned() else {
-            return false;
-        };
-        match b.io_max_get(rel) {
-            Some(t) if io_max_wbps(&t, &dev).as_deref() == Some(IO_MAX_WBPS.to_string().as_str()) => true,
-            Some(_) => {
-                self.saved_io_max.remove(rel);
-                let _ = b.persist(self);
-                false
-            }
-            None => true, // unreadable right now: kept, io_retain drops a dead scope
-        }
-    }
-
-    /// Lift one cap (`<maj:min> wbps=max`) if it still holds our value.
-    /// The caller persists.
+    /// Lift one legacy `io.max` cap (`<maj:min> wbps=max`) if it still holds
+    /// our value from an earlier release. The caller persists.
     fn io_max_release<B: LabBackend>(&mut self, b: &mut B, rel: &str) -> bool {
         let Some(dev) = self.saved_io_max.get(rel).cloned() else {
             return false;
@@ -4577,54 +4309,6 @@ impl PerfLab {
                 false
             }
         }
-    }
-
-    pub fn io_max_in_cooldown(&self) -> bool {
-        self.io_probe_cooldown > 0
-    }
-
-    /// Lift every cap once victim I/O pressure stays under IO_PSI_QOS for
-    /// IO_MAX_CALM_TICKS ticks, or after a periodic probe window
-    /// (IO_MAX_PROBE_TICKS ~30s) while pressure is below IO_PSI_IO_MAX_SEVERE
-    /// (followed by IO_MAX_PROBE_COOLDOWN_TICKS so avg10 can settle).
-    pub fn io_max_calm_tick<B: LabBackend>(&mut self, b: &mut B, io_psi: f64) -> usize {
-        if self.saved_io_max.is_empty() {
-            self.io_calm_ticks = 0;
-            self.io_hold_ticks = 0;
-            self.io_probe_cooldown = self.io_probe_cooldown.saturating_sub(1);
-            return 0;
-        }
-        self.io_hold_ticks = self.io_hold_ticks.saturating_add(1);
-        let probe_due = self.io_hold_ticks >= IO_MAX_PROBE_TICKS && io_psi < IO_PSI_IO_MAX_SEVERE;
-        if io_psi < IO_PSI_QOS {
-            self.io_calm_ticks = self.io_calm_ticks.saturating_add(1);
-        } else {
-            self.io_calm_ticks = 0;
-        }
-        if self.io_calm_ticks < IO_MAX_CALM_TICKS && !probe_due {
-            return 0;
-        }
-        let was_probe = probe_due && self.io_calm_ticks < IO_MAX_CALM_TICKS;
-        self.io_calm_ticks = 0;
-        self.io_hold_ticks = 0;
-        if was_probe {
-            self.io_probe_cooldown = IO_MAX_PROBE_COOLDOWN_TICKS;
-        }
-        let rels: Vec<String> = self.saved_io_max.keys().cloned().collect();
-        let mut n = 0;
-        for r in &rels {
-            if self.io_max_release(b, r) {
-                n += 1;
-            }
-        }
-        let (prio, keys, capped) = (&self.saved_io_prio, &self.io_scope_keys, &self.saved_io_max);
-        self.io_scopes
-            .retain(|k| prio.contains_key(k) || keys.contains_key(k) || capped.contains_key(k));
-        let _ = b.persist(self);
-        if n > 0 && !was_probe {
-            eprintln!("governor: io pressure calm, lifted {n} io.max cap(s)");
-        }
-        n
     }
 
     // ----- frame guard -----
@@ -5094,7 +4778,7 @@ impl Governor {
             lab: PerfLab::load(&rem),
             io_track: BTreeMap::new(),
             io_psi: 0.0,
-            io_delegated: io_delegated(),
+            io_delegated: false,
             btrfs_root: btrfs_root(),
             cpu_load: false,
             root_blk_dev: None,
@@ -5544,7 +5228,6 @@ impl Governor {
         }
         self.cpu_load = cpu_busy_next(self.cpu_load, cpu_psi, &mode);
         self.io_psi = io_psi_some10();
-        self.io_delegated = io_delegated();
         self.sched_ext_ops = crate::sys::read_sched_ext_ops();
 
         // Two-speed calm fast-path: when firmly Calm (`avail_pct >= elevated_exit_pct`,
@@ -5553,7 +5236,7 @@ impl Governor {
         // PSI event occurred, scan full cgroup leaves every 5th tick (10 s)
         // instead of every 2 s. Cuts calm daemon CPU & Hyprland IPC by ~5x.
         if self.calm_io_skip {
-            if self.io_psi >= IO_PSI_IO_MAX {
+            if self.io_psi >= IO_PSI_CALM_LEAVE {
                 self.calm_io_skip = false;
             }
         } else if self.io_psi < 3.5 {
@@ -5611,12 +5294,6 @@ impl Governor {
         let topo = cpu_topology();
         let ecore = topo.map(|(pct, _)| pct);
         let desk = desktop();
-        let session_io_psi = read_cg_io_psi(&format!("{}/session.slice", user_root()));
-        let focus_io_psi = desk
-            .focus
-            .and_then(proc_cgroup)
-            .and_then(|(frel, _)| read_cg_io_psi(&frel));
-        let cap_io_psi = victim_io_psi(session_io_psi, focus_io_psi, self.io_psi);
         let ours_frozen: BTreeSet<String> = marker_units().into_iter().collect();
 
         let mut limited: Vec<(String, String, u64, u64)> = Vec::new(); // (unit, label, cur, high)
@@ -5791,22 +5468,6 @@ impl Governor {
                     } else {
                         lvl.as_str().to_string()
                     };
-                    // io.max write cap: only with the io controller delegated,
-                    // a known physical root disk, and real desktop victim
-                    // I/O contention (not the writer's own dirty-page iowait).
-                    let cap_allowed = !self.lab.io_max_in_cooldown() || cap_io_psi >= IO_PSI_IO_MAX_SEVERE;
-                    let io_max = match self.root_blk_dev.as_deref() {
-                        Some(dev)
-                            if self.io_delegated
-                                && cap_allowed
-                                && io_max_want_fs(&self.root_io_sched, self.btrfs_root, cap_io_psi, lvl, tr.writes_hammering()) =>
-                        {
-                            Some(dev.to_string())
-                        }
-                        _ => None,
-                    };
-                    let io_max_reason =
-                        format!("{} desktop io psi {:.0}%", self.root_io_sched, cap_io_psi).trim_start().to_string();
                     let skip_ioprio = !self.root_io_sched.is_empty() && !io_prio_supported(&self.root_io_sched);
                     let own = if skip_ioprio {
                         Vec::new()
@@ -5815,7 +5476,7 @@ impl Governor {
                     };
                     io_targets.insert(
                         rel.clone(),
-                        IoTarget { pids: own, label: lbl.clone(), reason, mb_s, io_max, io_max_reason, skip_ioprio },
+                        IoTarget { pids: own, label: lbl.clone(), reason, mb_s, skip_ioprio },
                     );
                 }
             }
@@ -5993,7 +5654,6 @@ impl Governor {
         let mut live_lab = LiveLab { persist: true };
         if lab.io_qos {
             self.lab.io_sync(&mut live_lab, &io_targets, &mut self.events);
-            self.lab.io_max_calm_tick(&mut live_lab, cap_io_psi);
         } else if !self.lab.saved_io_prio.is_empty()
             || !self.lab.saved_ioprio_pids.is_empty()
             || !self.lab.saved_io_max.is_empty()
@@ -6001,7 +5661,7 @@ impl Governor {
             || self.lab.io_qos_count() > 0
         {
             let n = self.lab.io_release_all(&mut live_lab);
-            eprintln!("governor: I/O QoS off, restored {n} I/O priorit(ies) / io.max cap(s)");
+            eprintln!("governor: I/O QoS off, restored {n} I/O priorit(ies)");
         }
         if !lab.io_qos {
             self.io_track.clear();
@@ -7549,12 +7209,13 @@ pub fn cmd_explain() {
     );
     let lab = LabPrefs::current();
     let onoff = |b: bool| if b { "on" } else { "off" };
+    let (rdev, rsched) = crate::sys::read_root_block_io();
     println!(
-        "performance lab: io qos {} ({} scope(s) idle, io pressure {:.2}%, io controller {}, btrfs root {})  timerslack {}  frame guard {} ({})  focus boost {} ({})",
+        "performance lab: io qos {} ({} scope(s) idle, io pressure {:.2}%, ioprio {}, btrfs root {})  timerslack {}  frame guard {} ({})  focus boost {} ({})",
         onoff(lab.io_qos),
         st["io_qos_count"].as_u64().unwrap_or(0),
         io_psi_some10(),
-        if io_delegated() { "delegated" } else { "not delegated: per-process ioprio" },
+        if io_prio_supported(&rsched) { "rootless ioprio_set" } else { "inactive on current scheduler" },
         if btrfs_root() { "yes" } else { "no" },
         onoff(lab.timerslack),
         onoff(lab.frame_guard),
@@ -7562,12 +7223,10 @@ pub fn cmd_explain() {
         onoff(lab.focus_boost),
         if st["focus_boost_active"].as_bool().unwrap_or(false) { "performance profile held" } else { "idle" },
     );
-    let (rdev, rsched) = crate::sys::read_root_block_io();
     println!(
-        "root disk: {} (scheduler {})  io.max caps: {}  sched_ext: {}  frame guard reason: {}",
+        "root disk: {} (scheduler {})  sched_ext: {}  frame guard reason: {}",
         rdev.as_deref().unwrap_or("unknown"),
         if rsched.is_empty() { "unknown" } else { rsched.as_str() },
-        st["saved_io_max"].as_object().map(|m| m.len()).unwrap_or(0),
         crate::sys::read_sched_ext_ops().unwrap_or_else(|| "off".into()),
         st["frame_guard_reason"].as_str().unwrap_or("none"),
     );
@@ -8949,15 +8608,6 @@ mod lab_tests {
 
     const DEV: &str = "259:0";
 
-    /// A target the tick decided to cap with io.max on DEV.
-    fn capped(pids: &[u32]) -> IoTarget {
-        IoTarget { io_max: Some(DEV.into()), io_max_reason: "none io psi 17%".into(), ..target(pids) }
-    }
-
-    fn io_max_events(ev: &VecDeque<GovEvent>) -> usize {
-        ev.iter().filter(|e| e.kind == "io_max").count()
-    }
-
     fn be4() -> i32 {
         ioprio_value(IOPRIO_CLASS_BE, 4)
     }
@@ -9063,12 +8713,13 @@ mod lab_tests {
         let mut ev = VecDeque::new();
         let targets = BTreeMap::from([(r.clone(), target(&[100, 101, 102, 103]))]);
         lab.io_sync(&mut f, &targets, &mut ev);
-        assert_eq!(f.io_class[&r], "idle");
+        // Retired cgroup io.prio.class is never written; only rootless ioprio_set runs.
+        assert_eq!(f.io_class[&r], "no-change");
+        assert!(lab.saved_io_prio.is_empty());
         assert_eq!(f.ioprio[&100], IOPRIO_IDLE);
         assert_eq!(f.ioprio[&101], IOPRIO_IDLE);
         assert_eq!(f.ioprio[&102], ioprio_value(IOPRIO_CLASS_RT, 0));
         assert_eq!(lab.io_qos_count(), 1);
-        assert_eq!(lab.saved_io_prio[&r], ("no-change".to_string(), "idle".to_string()));
         assert_eq!(lab.saved_ioprio_pids["100:5000"], (0, IOPRIO_IDLE));
         assert_eq!(lab.saved_ioprio_pids["101:5001"], (be4(), IOPRIO_IDLE));
         assert!(!lab.saved_ioprio_pids.contains_key("102:5002"));
@@ -9152,7 +8803,7 @@ mod lab_tests {
             &mut ev,
         );
         assert_eq!(lab.io_qos_count(), 2);
-        assert_eq!(lab.io_release_all(&mut f), 3);
+        assert_eq!(lab.io_release_all(&mut f), 2);
         assert_eq!(f.io_class[&a], "restrict-to-be");
         assert_eq!((f.ioprio[&300], f.ioprio[&301]), (be4(), 0));
         assert_eq!(lab.io_qos_count(), 0);
@@ -9217,54 +8868,6 @@ mod lab_tests {
         let after = PerfLab::load(&json!({}));
         assert!(after.saved_power_profile.is_none());
         assert!(!after.focus_boost_active);
-    }
-
-    #[test]
-    fn io_max_periodic_probe_breaks_self_sustaining_cap() {
-        let mut f = Fake::new();
-        let r = rel("app-writer-99.scope");
-        f.io_max.insert(r.clone(), String::new());
-        let mut lab = PerfLab::default();
-        let mut ev = VecDeque::new();
-        let mut t = target(&[]);
-        t.io_max = Some("259:0".into());
-        t.io_max_reason = "kyber io psi 6%".into();
-        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), t)]), &mut ev);
-        assert_eq!(lab.io_max_count(), 1);
-        // Under severe pressure (15%), the cap holds even past 15 ticks.
-        for _ in 0..16 {
-            assert_eq!(lab.io_max_calm_tick(&mut f, 15.0), 0);
-        }
-        assert_eq!(lab.io_max_count(), 1);
-        // Once below severe (6%), the next tick triggers the probe release
-        // and arms the post-probe cooldown (> avg10 10s window).
-        assert_eq!(lab.io_max_calm_tick(&mut f, 6.0), 1);
-        assert_eq!(lab.io_max_count(), 0);
-        assert!(lab.io_max_in_cooldown());
-        assert_eq!(f.io_max[&r], "");
-        assert_eq!(f.writes.last().map(String::as_str), Some(format!("io.max {r}=259:0 wbps=max").as_str()));
-        for _ in 0..(IO_MAX_PROBE_COOLDOWN_TICKS - 1) {
-            assert_eq!(lab.io_max_calm_tick(&mut f, 6.0), 0);
-            assert!(lab.io_max_in_cooldown());
-        }
-        assert_eq!(lab.io_max_calm_tick(&mut f, 6.0), 0);
-        assert!(!lab.io_max_in_cooldown());
-    }
-
-    #[test]
-    fn lone_writer_with_calm_desktop_victims_never_caps() {
-        // Lone writer pushes system-wide /proc/pressure/io to 25%, while
-        // session.slice and focused app io.pressure stay at 0.0%: must NOT cap.
-        let v = victim_io_psi(Some(0.0), Some(0.0), 25.0);
-        assert_eq!(v, 0.0);
-        assert!(!io_max_want("kyber", v, Level::Calm, true));
-        assert!(!io_max_want("none", v, Level::Critical, true));
-        // Focused app stalls at 6% while session is calm: caps on kyber.
-        let v2 = victim_io_psi(Some(0.0), Some(6.0), 25.0);
-        assert_eq!(v2, 6.0);
-        assert!(io_max_want("kyber", v2, Level::Calm, true));
-        // Non-cgroupv2 fallback when neither cgroup io.pressure is readable.
-        assert_eq!(victim_io_psi(None, None, 18.0), 18.0);
     }
 
     #[test]
@@ -9461,121 +9064,57 @@ mod lab_tests {
     }
 
     #[test]
-    fn io_ctrl_chain_walks_from_user_service_to_parent_slice() {
-        let root = user_root();
-        let app = format!("{root}/app.slice");
-        let gfx = format!("{app}/app-graphical.slice");
-        assert_eq!(io_ctrl_chain(&root, &format!("{gfx}/app-x.scope")), vec![root.clone(), app.clone(), gfx]);
-        assert_eq!(io_ctrl_chain(&root, &format!("{app}/app-x.scope")), vec![root.clone(), app]);
-        assert!(io_ctrl_chain(&root, &format!("{root}/session.slice/x.scope")).is_empty());
-        assert!(io_ctrl_chain(&root, &format!("{root}/app.slice/../x.scope")).is_empty());
-        assert!(io_ctrl_chain(&root, "/system.slice/app.slice/x.scope").is_empty());
-    }
-
-    #[test]
-    fn io_ctrl_enables_top_down_and_releases_bottom_up() {
+    fn cgroup_io_never_engaged_and_legacy_state_releases_cleanly() {
         let mut f = Fake::new();
         let (root, app, gfx, leaf) = io_tree(&mut f);
+        f.io_class.insert(leaf.clone(), "no-change".into());
+        f.io_max.insert(leaf.clone(), String::new());
+        f.proc(100, 5000, 0);
         let mut lab = PerfLab::default();
         let mut ev = VecDeque::new();
-        let t = BTreeMap::from([(leaf.clone(), capped(&[]))]);
-        lab.io_sync(&mut f, &t, &mut ev);
-        assert_eq!(
-            subtree_writes(&f),
-            vec![format!("subtree {root}=+io"), format!("subtree {app}=+io"), format!("subtree {gfx}=+io")]
-        );
-        let all: BTreeSet<String> = [root.clone(), app.clone(), gfx.clone()].into_iter().collect();
-        assert_eq!(lab.saved_io_ctrl, all);
-        assert_eq!(f.saved().saved_io_ctrl, all);
-        // The leaf's io files exist now: demoted and capped in the same tick.
-        assert_eq!(f.io_class[&leaf], "idle");
-        assert_eq!(io_max_wbps(&f.io_max[&leaf], DEV).as_deref(), Some(IO_MAX_WBPS.to_string().as_str()));
-        // Already on everywhere: nothing more is written.
-        lab.io_sync(&mut f, &t, &mut ev);
-        assert_eq!(subtree_writes(&f).len(), 3);
-        // Round trip through governor.json.
-        let mut v = json!({});
-        lab.write_into(&mut v);
-        assert_eq!(PerfLab::load(&v).saved_io_ctrl, all);
+        lab.io_sync(&mut f, &BTreeMap::from([(leaf.clone(), target(&[100]))]), &mut ev);
+        // Never touches cgroup subtree_control, io.prio.class, or io.max.
+        assert!(subtree_writes(&f).is_empty());
+        assert!(lab.saved_io_ctrl.is_empty());
+        assert!(lab.saved_io_prio.is_empty());
+        assert!(lab.saved_io_max.is_empty());
+        assert_eq!(f.io_class[&leaf], "no-change");
+        assert_eq!(f.io_max[&leaf], "");
+        // Rootless ioprio_set still works.
+        assert_eq!(f.ioprio[&100], IOPRIO_IDLE);
 
-        // govIoQos off: the leaf's knobs first, then -io deepest first.
-        let first_sub = f.writes.len();
-        lab.io_release_all(&mut f);
-        let tail: Vec<String> = f.writes[first_sub..].to_vec();
+        // Legacy persisted v0.9.0-v0.9.3 cgroup io state is still released cleanly
+        // (io.prio.class + io.max first, then -io deepest-first).
+        let legacy_json = crate::json::from_str(&format!(
+            r#"{{"saved_io_prio": {{"{leaf}": {{"orig": "no-change", "wrote": "idle"}}}}, "saved_io_max": {{"{leaf}": "{DEV}"}}, "saved_io_ctrl": ["{root}", "{app}", "{gfx}"]}}"#
+        ))
+        .unwrap();
+        f.io_class.insert(leaf.clone(), "idle".into());
+        f.io_max.insert(leaf.clone(), format!("{DEV} rbps=max wbps={IO_MAX_WBPS} riops=max wiops=max"));
+        for node in [&root, &app, &gfx] {
+            f.subtree.insert(node.clone(), "cpu io memory pids".into());
+        }
+        let mut legacy = PerfLab::load(&legacy_json);
+        assert_eq!(legacy.io_max_count(), 1);
+        assert_eq!(legacy.saved_io_ctrl.len(), 3);
+        let start = f.writes.len();
+        assert_eq!(legacy.io_release_all(&mut f), 5);
+        let tail: Vec<String> = f.writes[start..].to_vec();
         let pos = |w: &str| tail.iter().position(|x| x == w).unwrap_or_else(|| panic!("{w} missing"));
         let off = [format!("subtree {gfx}=-io"), format!("subtree {app}=-io"), format!("subtree {root}=-io")];
         assert!(pos(&off[0]) < pos(&off[1]) && pos(&off[1]) < pos(&off[2]));
         assert!(pos(&format!("io.prio.class {leaf}=no-change")) < pos(&off[0]));
         assert!(pos(&format!("io.max {leaf}={DEV} wbps=max")) < pos(&off[0]));
-        assert!(lab.saved_io_ctrl.is_empty() && f.saved().saved_io_ctrl.is_empty());
-        assert_eq!(f.subtree[&root], "cpu memory pids");
-        assert_eq!(f.subtree[&gfx], "memory pids");
-        assert!(lab.is_empty());
+        assert!(legacy.is_empty());
+        assert!(f.io_max.get(&leaf).and_then(|t| io_max_wbps(t, DEV)).is_none());
+        assert!(f.io_class.get(&leaf).is_none_or(|c| c == "no-change"));
     }
 
     #[test]
-    fn io_ctrl_preserves_preexisting_io_and_needs_delegation() {
-        // Not delegated: nothing is touched.
+    fn io_ctrl_release_handles_busy_enoent_and_already_off() {
         let mut f = Fake::new();
-        let (root, app, gfx, leaf) = io_tree(&mut f);
-        f.ctrls.insert(root.clone(), "cpu memory pids".into());
+        let (root, app, gfx, _) = io_tree(&mut f);
         let mut lab = PerfLab::default();
-        let mut ev = VecDeque::new();
-        lab.io_sync(&mut f, &BTreeMap::from([(leaf.clone(), target(&[]))]), &mut ev);
-        assert!(subtree_writes(&f).is_empty() && lab.saved_io_ctrl.is_empty());
-
-        // io already on in user@ and app.slice (systemd's, or the user's):
-        // only app-graphical.slice is ours, and only it is switched off.
-        let mut f = Fake::new();
-        let (root, app2, gfx2, leaf) = io_tree(&mut f);
-        assert_eq!((app2.as_str(), gfx2.as_str()), (app.as_str(), gfx.as_str()));
-        f.subtree.insert(root.clone(), "cpu io memory pids".into());
-        f.subtree.insert(app.clone(), "cpu io memory pids".into());
-        f.ctrls.insert(app.clone(), "cpu io memory pids".into());
-        f.ctrls.insert(gfx.clone(), "cpu io memory pids".into());
-        let mut lab = PerfLab::default();
-        lab.io_sync(&mut f, &BTreeMap::from([(leaf.clone(), target(&[]))]), &mut ev);
-        assert_eq!(subtree_writes(&f), vec![format!("subtree {gfx}=+io")]);
-        assert_eq!(lab.saved_io_ctrl, BTreeSet::from([gfx.clone()]));
-        lab.io_release_all(&mut f);
-        assert_eq!(subtree_writes(&f), vec![format!("subtree {gfx}=+io"), format!("subtree {gfx}=-io")]);
-        assert_eq!(f.subtree[&root], "cpu io memory pids");
-        assert_eq!(f.subtree[&app], "cpu io memory pids");
-
-        // Leaf files already there: no walk at all.
-        let mut f = Fake::new();
-        let (_, _, _, leaf) = io_tree(&mut f);
-        f.io_max.insert(leaf.clone(), String::new());
-        f.io_class.insert(leaf.clone(), "no-change".into());
-        let mut lab = PerfLab::default();
-        lab.io_sync(&mut f, &BTreeMap::from([(leaf, target(&[]))]), &mut ev);
-        assert!(subtree_writes(&f).is_empty());
-    }
-
-    #[test]
-    fn io_ctrl_persist_first_failures_and_busy_release() {
-        // Ownership cannot be recorded: nothing is written.
-        let mut f = Fake::new();
-        let (root, app, gfx, leaf) = io_tree(&mut f);
-        f.persist_fail = true;
-        let mut lab = PerfLab::default();
-        let mut ev = VecDeque::new();
-        let t = BTreeMap::from([(leaf.clone(), target(&[]))]);
-        lab.io_sync(&mut f, &t, &mut ev);
-        assert!(subtree_writes(&f).is_empty() && lab.saved_io_ctrl.is_empty());
-
-        // +io refused in app.slice: user@ stays ours, app.slice is not retried.
-        f.persist_fail = false;
-        f.subtree_errno.insert(app.clone(), 13);
-        lab.io_sync(&mut f, &t, &mut ev);
-        lab.io_sync(&mut f, &t, &mut ev);
-        assert_eq!(subtree_writes(&f), vec![format!("subtree {root}=+io")]);
-        assert_eq!(lab.saved_io_ctrl, BTreeSet::from([root.clone()]));
-        f.subtree_errno.clear();
-        lab.io_sync(&mut f, &t, &mut ev);
-        assert_eq!(subtree_writes(&f).len(), 1, "a refusal is not retried before a release");
-
-        // Release: EBUSY / ENOENT end ownership quietly, EACCES keeps it.
         lab.saved_io_ctrl = [root.clone(), app.clone(), gfx.clone()].into_iter().collect();
         for r in [&root, &app, &gfx] {
             f.subtree.insert(r.to_string(), "io memory pids".into());
@@ -9679,7 +9218,7 @@ mod lab_tests {
         assert_eq!(focus_weight(false), CPU_WEIGHT_FOREGROUND);
         assert_eq!(focus_weight(true), 500);
         let d = LabPrefs::DEFAULT;
-        assert!(d.io_qos && d.timerslack && !d.frame_guard && !d.focus_boost);
+        assert!(!d.io_qos && d.timerslack && !d.frame_guard && !d.focus_boost);
     }
 
     #[test]
@@ -9703,7 +9242,7 @@ mod lab_tests {
     }
 
     #[test]
-    fn io_max_parsing_and_decision() {
+    fn io_max_parsing_and_write_tracking() {
         let t = "259:0 rbps=max wbps=33554432 riops=max wiops=max\n8:0 rbps=1000 wbps=max riops=max wiops=max";
         assert_eq!(io_max_wbps(t, "259:0").as_deref(), Some("33554432"));
         assert_eq!(io_max_wbps(t, "8:0").as_deref(), Some("max"));
@@ -9711,25 +9250,7 @@ mod lab_tests {
         assert_eq!(io_max_wbps(t, "259:"), None);
         assert_eq!(io_max_wbps("", DEV), None);
         assert_eq!(IO_MAX_WBPS, 33_554_432);
-        assert_eq!(io_max_cap_line(DEV), "259:0 wbps=33554432");
         assert_eq!(io_max_release_line(DEV), "259:0 wbps=max");
-        // `none`, `kyber`, and `mq-deadline` do not reliably isolate idle
-        // background writeback: cap once contended. Only `bfq` waits for 15%.
-        assert!(!io_max_want("none", 50.0, Level::Critical, false), "not writing: nothing to cap");
-        assert!(io_max_want("none", 5.0, Level::Calm, true));
-        assert!(!io_max_want("none", 4.9, Level::Calm, true));
-        assert!(io_max_want("none", 2.0, Level::Elevated, true));
-        assert!(!io_max_want("none", 1.9, Level::Critical, true), "under IO_PSI_QOS the calm tick lifts caps");
-        assert!(io_max_want("kyber", 5.0, Level::Calm, true));
-        assert!(!io_max_want("kyber", 4.9, Level::Calm, true));
-        assert!(io_max_want("kyber", 2.0, Level::Elevated, true));
-        assert!(io_max_want("mq-deadline", 5.0, Level::Calm, true));
-        assert!(!io_max_want("mq-deadline", 4.9, Level::Calm, true));
-        assert!(io_max_want("mq-deadline", 2.0, Level::Elevated, true));
-        // bfq honours idle write priority: only severe pressure caps.
-        assert!(!io_max_want("bfq", 14.9, Level::Critical, true));
-        assert!(io_max_want("bfq", 15.0, Level::Calm, true));
-        assert!(io_max_want("", 15.0, Level::Calm, true));
         // Write counters.
         assert_eq!(parse_io_stat_wbytes("8:0 rbytes=10 wbytes=20 rios=1\n259:0 rbytes=1 wbytes=5"), Some(25));
         assert_eq!(parse_io_stat_wbytes("8:0 rios=1"), None);
@@ -9749,171 +9270,6 @@ mod lab_tests {
         assert!(tr.writes_hammering());
         tr.observe_writes(BTreeMap::from([(0, 40 * MIB)]), t0 + Duration::from_secs(6));
         assert!(!tr.writes_hammering());
-    }
-
-    #[test]
-    fn io_max_caps_records_first_and_lifts_on_focus() {
-        let mut f = Fake::new();
-        let r = rel("app-rsync-1.scope");
-        f.io_class.insert(r.clone(), "no-change".into());
-        f.io_max.insert(r.clone(), String::new());
-        f.proc(100, 5000, 0);
-        let mut lab = PerfLab::default();
-        let mut ev = VecDeque::new();
-        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), capped(&[100]))]), &mut ev);
-        assert_eq!(lab.io_max_count(), 1);
-        assert_eq!(lab.saved_io_max[&r], DEV);
-        assert_eq!(f.saved().saved_io_max[&r], DEV, "ownership persisted");
-        assert_eq!(io_max_wbps(&f.io_max[&r], DEV).as_deref(), Some("33554432"));
-        assert!(lab.io_held(&r));
-        // The idle class and per-process ioprio still apply alongside.
-        assert_eq!(f.io_class[&r], "idle");
-        assert_eq!(f.ioprio[&100], IOPRIO_IDLE);
-        assert_eq!(io_max_events(&ev), 1);
-        let e = ev.iter().find(|e| e.kind == "io_max").unwrap();
-        assert_eq!((e.app.as_str(), e.mb, e.reason.as_str()), ("rsync", 32, "none io psi 17%"));
-        // Held across ticks: no rewrite, no second event.
-        let writes = f.writes.len();
-        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), capped(&[100]))]), &mut ev);
-        assert_eq!(f.writes.len(), writes);
-        assert_eq!(io_max_events(&ev), 1);
-        // Still a target but under the trigger: the cap is kept (hysteresis).
-        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), target(&[100]))]), &mut ev);
-        assert_eq!(lab.io_max_count(), 1);
-        // Focus: lifted at once with `<dev> wbps=max`.
-        assert!(lab.io_release_scope(&mut f, &r, Some(&BTreeSet::from([100]))));
-        assert!(f.writes.iter().any(|w| w == &format!("io.max {r}=259:0 wbps=max")));
-        assert_eq!(io_max_wbps(&f.io_max[&r], DEV), None);
-        assert_eq!(lab.io_max_count(), 0);
-        assert!(!lab.io_held(&r));
-        assert!(lab.is_empty() && f.saved().saved_io_max.is_empty());
-        // A scope that stops being a target is lifted too.
-        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), capped(&[100]))]), &mut ev);
-        assert_eq!(lab.io_max_count(), 1);
-        lab.io_sync(&mut f, &BTreeMap::new(), &mut ev);
-        assert_eq!(lab.io_max_count(), 0);
-        assert_eq!(io_max_wbps(&f.io_max[&r], DEV), None);
-    }
-
-    #[test]
-    fn io_max_lifts_on_toggle_off_and_governor_release() {
-        let mut f = Fake::new();
-        let (a, b) = (rel("app-a-1.scope"), rel("app-b-2.scope"));
-        for r in [&a, &b] {
-            f.io_class.insert(r.clone(), "no-change".into());
-            f.io_max.insert(r.clone(), "8:0 rbps=max wbps=1048576 riops=max wiops=max".into());
-        }
-        f.proc(300, 1, 0);
-        f.proc(301, 2, 0);
-        let mut lab = PerfLab::default();
-        let mut ev = VecDeque::new();
-        let both = BTreeMap::from([(a.clone(), capped(&[300])), (b.clone(), capped(&[301]))]);
-        lab.io_sync(&mut f, &both, &mut ev);
-        assert_eq!(lab.io_max_count(), 2);
-        // govIoQos off: io_release_all lifts the caps with everything else.
-        assert_eq!(lab.io_release_all(&mut f), 6);
-        assert_eq!(lab.io_max_count(), 0);
-        for r in [&a, &b] {
-            assert_eq!(io_max_wbps(&f.io_max[r], DEV), None);
-            // Another device's limit (not ours) is untouched.
-            assert_eq!(io_max_wbps(&f.io_max[r], "8:0").as_deref(), Some("1048576"));
-        }
-        assert!(lab.is_empty() && f.saved().is_empty());
-        // governor-release from a fresh process: loaded from governor.json.
-        lab.io_sync(&mut f, &both, &mut ev);
-        assert_eq!(lab.io_max_count(), 2);
-        let mut v = json!({});
-        lab.write_into(&mut v);
-        let mut fresh = PerfLab::load(&crate::json::from_str(&v.to_string()).unwrap());
-        assert_eq!(fresh.io_max_count(), 2);
-        assert!(!fresh.is_empty());
-        fresh.release_all(&mut f);
-        assert_eq!(fresh.io_max_count(), 0);
-        for r in [&a, &b] {
-            assert_eq!(io_max_wbps(&f.io_max[r], DEV), None);
-        }
-    }
-
-    #[test]
-    fn io_max_lifts_after_two_calm_ticks() {
-        let mut f = Fake::new();
-        let r = rel("app-dd-1.scope");
-        f.io_class.insert(r.clone(), "no-change".into());
-        f.io_max.insert(r.clone(), String::new());
-        let mut lab = PerfLab::default();
-        let mut ev = VecDeque::new();
-        // Nothing held: the counter never runs.
-        assert_eq!(lab.io_max_calm_tick(&mut f, 0.0), 0);
-        lab.io_sync(&mut f, &BTreeMap::from([(r.clone(), capped(&[]))]), &mut ev);
-        assert_eq!(lab.io_max_count(), 1);
-        assert_eq!(lab.io_max_calm_tick(&mut f, 3.0), 0, "still contended");
-        assert_eq!(lab.io_max_calm_tick(&mut f, 1.0), 0, "one calm tick");
-        assert_eq!(lab.io_max_calm_tick(&mut f, 2.5), 0, "pressure back: streak reset");
-        assert_eq!(lab.io_max_calm_tick(&mut f, 1.9), 0);
-        assert_eq!(lab.io_max_count(), 1);
-        assert_eq!(lab.io_max_calm_tick(&mut f, 0.0), 1);
-        assert_eq!(lab.io_max_count(), 0);
-        assert_eq!(io_max_wbps(&f.io_max[&r], DEV), None);
-        assert!(f.saved().saved_io_max.is_empty());
-        // The idle I/O class stays until the scope stops being a target.
-        assert!(lab.io_held(&r) && f.io_class[&r] == "idle");
-    }
-
-    #[test]
-    fn io_max_never_takes_foreign_limits() {
-        let mut f = Fake::new();
-        let mut ev = VecDeque::new();
-        // Someone else's write limit on the root disk: never overwritten.
-        let user = rel("app-user-1.scope");
-        f.io_max.insert(user.clone(), "259:0 rbps=max wbps=1048576 riops=max wiops=max".into());
-        // No io.max file (io controller not enabled there): nothing.
-        let none = rel("app-none-2.scope");
-        // Our cap, then changed by the user: forgotten and not taken again.
-        let changed = rel("app-changed-3.scope");
-        f.io_max.insert(changed.clone(), String::new());
-        let mut lab = PerfLab::default();
-        let all = BTreeMap::from([
-            (user.clone(), capped(&[])),
-            (none.clone(), capped(&[])),
-            (changed.clone(), capped(&[])),
-        ]);
-        lab.io_sync(&mut f, &all, &mut ev);
-        assert_eq!(lab.io_max_count(), 1);
-        assert!(lab.saved_io_max.contains_key(&changed));
-        assert_eq!(io_max_wbps(&f.io_max[&user], DEV).as_deref(), Some("1048576"));
-        f.io_max.insert(changed.clone(), "259:0 rbps=max wbps=2097152 riops=max wiops=max".into());
-        let before = f.writes.len();
-        lab.io_sync(&mut f, &all, &mut ev);
-        lab.io_sync(&mut f, &all, &mut ev);
-        assert_eq!(lab.io_max_count(), 0);
-        assert_eq!(f.writes.len(), before, "nothing written over the user's values");
-        assert_eq!(lab.io_release_all(&mut f), 0);
-        assert_eq!(io_max_wbps(&f.io_max[&changed], DEV).as_deref(), Some("2097152"));
-        // Ownership not persisted -> no write at all.
-        let mut g = Fake::new();
-        g.persist_fail = true;
-        let r = rel("app-p-4.scope");
-        g.io_max.insert(r.clone(), String::new());
-        let mut lab2 = PerfLab::default();
-        lab2.io_sync(&mut g, &BTreeMap::from([(r.clone(), capped(&[]))]), &mut ev);
-        assert_eq!(lab2.io_max_count(), 0);
-        assert!(g.writes.is_empty());
-        // A failing write is rolled back and not retried.
-        let mut h = Fake::new();
-        h.io_max_fail = true;
-        h.io_max.insert(r.clone(), String::new());
-        let mut lab3 = PerfLab::default();
-        lab3.io_sync(&mut h, &BTreeMap::from([(r.clone(), capped(&[]))]), &mut ev);
-        assert_eq!(lab3.io_max_count(), 0);
-        assert!(h.saved().saved_io_max.is_empty());
-        // A malformed device is refused before anything is read.
-        let mut bad = capped(&[]);
-        bad.io_max = Some("259:0 wbps=1".into());
-        let mut lab4 = PerfLab::default();
-        let mut k = Fake::new();
-        k.io_max.insert(r.clone(), String::new());
-        lab4.io_sync(&mut k, &BTreeMap::from([(r.clone(), bad)]), &mut ev);
-        assert_eq!(lab4.io_max_count(), 0);
     }
 
     #[test]

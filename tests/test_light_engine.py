@@ -935,13 +935,15 @@ class LightEngine(unittest.TestCase):
             stack.enter_context(patch.object(tm.sys, "stderr", unittest.mock.Mock()))
 
             gov = tm.Governor()
-            self.assertTrue(gov.io_delegated)
+            self.assertFalse(gov.io_delegated)
             self.assertTrue(gov.btrfs_root)
+            gov.root_io_sched = "bfq"
 
-            # Apply IO QoS to hammering background scope.
+            # Apply IO QoS to hammering background scope (rootless ioprio_set only;
+            # retired cgroup io.prio.class is never written).
             gov._apply_io_qos({rel: ("indexer", [other_pid] + own_pids, 12.4, "12.4 MB/s")})
-            self.assertEqual(live_io_prio[rel], "idle")
-            self.assertEqual(gov.saved_io_prio[rel], ("no-change", "idle"))
+            self.assertEqual(live_io_prio[rel], "no-change")
+            self.assertEqual(gov.saved_io_prio, {})
             # Up to 32 own-UID PIDs throttled, other-UID PID untouched.
             self.assertEqual(len(gov.saved_ioprio_pids), 32)
             self.assertEqual(live_ioprio[other_pid], 0)
@@ -962,14 +964,12 @@ class LightEngine(unittest.TestCase):
             # Re-apply, then verify governor_release() restores all persisted entries
             # while skipping recycled PIDs.
             gov._apply_io_qos({rel: ("indexer", [5000, 5001], 8.0, "8.0 MB/s")})
-            self.assertEqual(live_io_prio[rel], "idle")
             self.assertEqual(live_ioprio[5000], tm.IOPRIO_CLASS_IDLE)
             self.assertEqual(live_ioprio[5001], tm.IOPRIO_CLASS_IDLE)
             # Simulate PID 5001 recycled (different start time) -> must not be touched.
             live_starts[5001] = 999999
             restored = tm.governor_release()
-            self.assertEqual(restored, 2)  # 1 cgroup io.prio.class + 1 valid PID (5000)
-            self.assertEqual(live_io_prio[rel], "no-change")
+            self.assertEqual(restored, 1)  # 1 valid PID (5000)
             self.assertEqual(live_ioprio[5000], 0)
             self.assertEqual(live_ioprio[5001], tm.IOPRIO_CLASS_IDLE)
             self.assertEqual(disk["saved_io_prio"], {})
@@ -1518,298 +1518,38 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(tm._load_saved_io_ctrl({"saved_io_ctrl": [root, app, "/system.slice", root + "/../x", 7]}),
                          {root, app})
 
-    def test_io_ctrl_enables_top_down_and_releases_bottom_up(self):
-        disk, writes = {}, []
-        with ExitStack() as stack:
-            root, app, gfx, rel, live_io_max, subtree = self._io_ctrl_stack(stack, disk, writes)
-            target = {rel: ("rsync", [4242], 120.0, "120.0 MB/s")}
-            caps = {rel: ("rsync", "none io psi 17%")}
-            gov = tm.Governor()
-            gov._apply_io_qos(target, caps)
-            sub = [w for w in writes if w[1] == "cgroup.subtree_control"]
-            self.assertEqual(sub, [(root, "cgroup.subtree_control", "+io"), (app, "cgroup.subtree_control", "+io"),
-                                   (gfx, "cgroup.subtree_control", "+io")])
-            self.assertEqual(gov.saved_io_ctrl, {root, app, gfx})
-            self.assertEqual(disk["saved_io_ctrl"], sorted([root, app, gfx]))
-            # The leaf's io.max exists now: capped in the same tick.
-            self.assertEqual(live_io_max[rel], "259:0 rbps=max wbps=33554432 riops=max wiops=max")
-            gov._apply_io_qos(target, caps)
-            self.assertEqual(len([w for w in writes if w[1] == "cgroup.subtree_control"]), 3)
-
-            # govIoQos off: leaf knobs first, then -io deepest first.
-            mark = len(writes)
-            gov._apply_io_qos({})
-            self.assertEqual(gov._release_io_controller(), 3)
-            tail = writes[mark:]
-            off = [(c, "cgroup.subtree_control", "-io") for c in (gfx, app, root)]
-            self.assertEqual([w for w in tail if w[1] == "cgroup.subtree_control"], off)
-            self.assertLess(tail.index((rel, "io.max", "259:0 wbps=max")), tail.index(off[0]))
-            self.assertLess(tail.index((rel, "io.prio.class", "no-change")), tail.index(off[0]))
-            self.assertEqual(gov.saved_io_ctrl, set())
-            self.assertEqual(disk["saved_io_ctrl"], [])
-            self.assertNotIn("io", subtree[root] | subtree[app] | subtree[gfx])
-
-    def test_io_ctrl_preserves_preexisting_io(self):
-        disk, writes = {}, []
-        with ExitStack() as stack:
-            pre_on = (tm.user_root(), tm.user_root() + "/app.slice")
-            root, app, gfx, rel, _, subtree = self._io_ctrl_stack(stack, disk, writes, pre_on=pre_on)
-            gov = tm.Governor()
-            gov._apply_io_qos({rel: ("rsync", [4242], 120.0, "120.0 MB/s")})
-            self.assertEqual([w for w in writes if w[1] == "cgroup.subtree_control"],
-                             [(gfx, "cgroup.subtree_control", "+io")])
-            self.assertEqual(gov.saved_io_ctrl, {gfx})
-            # governor-release switches off only what we switched on.
-            tm.governor_release()
-            self.assertEqual([w for w in writes if w[1] == "cgroup.subtree_control"],
-                             [(gfx, "cgroup.subtree_control", "+io"), (gfx, "cgroup.subtree_control", "-io")])
-            self.assertIn("io", subtree[root])
-            self.assertIn("io", subtree[app])
-            self.assertEqual(disk["saved_io_ctrl"], [])
-
-    def test_io_ctrl_refusals_and_busy_release(self):
+    def test_retired_cgroup_io_never_engaged_and_legacy_releases_cleanly(self):
         disk, writes = {}, []
         errnos = {}
         with ExitStack() as stack:
-            root, app, gfx, rel, _, subtree = self._io_ctrl_stack(stack, disk, writes, errnos=errnos)
+            root, app, gfx, rel, live_io_max, subtree = self._io_ctrl_stack(stack, disk, writes, errnos=errnos)
             target = {rel: ("rsync", [4242], 120.0, "120.0 MB/s")}
+            caps = {rel: ("rsync", "none io psi 17%")}
             gov = tm.Governor()
-            # +io refused in app.slice: user@ stays ours, app.slice is not retried.
-            errnos[app] = tm.errno.EACCES
-            gov._apply_io_qos(target)
-            errnos.clear()
-            gov._apply_io_qos(target)
-            self.assertEqual([w for w in writes if w[1] == "cgroup.subtree_control"],
-                             [(root, "cgroup.subtree_control", "+io")])
-            self.assertEqual(disk["saved_io_ctrl"], [root])
+            self.assertFalse(gov.io_delegated)
+            gov._apply_io_qos(target, caps)
+            # Retired cgroup +io / io.prio.class / io.max must NEVER be written.
+            self.assertEqual([w for w in writes if w[1] in ("cgroup.subtree_control", "io.prio.class", "io.max")], [])
+            self.assertEqual(gov.saved_io_ctrl, set())
+            self.assertEqual(gov.saved_io_prio, {})
+            self.assertEqual(gov.saved_io_max, {})
 
-            # governor-release: EBUSY / ENOENT end ownership quietly, EACCES keeps it.
-            gov._apply_io_qos({})              # the leaf's io.prio.class back first
+            # Legacy persisted v0.9.0-v0.9.3 cgroup io state is still released cleanly
+            # by governor_release() (EBUSY/ENOENT cleared, EACCES kept for retry).
             for c in (root, app, gfx):
                 subtree[c].add("io")
+            live_io_max[rel] = "259:0 rbps=max wbps=33554432 riops=max wiops=max"
+            disk["saved_io_max"] = {rel: "259:0"}
             disk["saved_io_ctrl"] = [root, app, gfx]
             errnos.update({gfx: tm.errno.EBUSY, app: tm.errno.ENOENT, root: tm.errno.EACCES})
-            self.assertEqual(tm.governor_release(), 0)
+            self.assertEqual(tm.governor_release(), 1)  # lifted io.max; ctrl busy/eacces
+            self.assertEqual(live_io_max[rel], "")
+            self.assertEqual(disk["saved_io_max"], {})
             self.assertEqual(disk["saved_io_ctrl"], [root])
             errnos.clear()
             self.assertEqual(tm.governor_release(), 1)
             self.assertEqual(disk["saved_io_ctrl"], [])
             self.assertNotIn("io", subtree[root])
-
-    def test_v07_io_max_cap_dedupe_focus_toggle_release_and_calm(self):
-        rel = tm.user_root() + "/app.slice/app-rsync.scope"
-        disk, writes = {}, []
-        live_io_max = {rel: ""}
-        fail = set()
-        target = {rel: ("rsync", [4242], 120.0, "120.0 MB/s")}
-        caps = {rel: ("rsync", "none io psi 17%")}
-        capped = "259:0 rbps=max wbps=33554432 riops=max wiops=max"
-        with ExitStack() as stack:
-            self._v07_gov_stack(stack, disk, rel, live_io_max, writes, fail=fail)
-            gov = tm.Governor()
-            self.assertEqual((gov.root_blk_dev, gov.root_io_sched), ("259:0", "none"))
-            self.assertTrue(gov.io_delegated)
-
-            # 1. Cap: io.prio.class idle stays intact AND wbps=32 MiB/s on the root disk.
-            gov._apply_io_qos(target, caps)
-            self.assertIn((rel, "io.prio.class", "idle"), writes)
-            self.assertIn((rel, "io.max", "259:0 wbps=33554432"), writes)
-            self.assertEqual(live_io_max[rel], capped)
-            self.assertEqual(gov.saved_io_max, {rel: "259:0"})
-            self.assertEqual(disk["saved_io_max"], {rel: "259:0"})   # persisted before the write
-            ev = [e for e in gov.events if e["kind"] == "io_max"]
-            self.assertEqual(len(ev), 1)
-            self.assertEqual((ev[0]["app"], ev[0]["mb"], ev[0]["reason"]), ("rsync", 32, "none io psi 17%"))
-            # Deduped while already capped: no second write, no second event.
-            n_writes = len(writes)
-            gov._apply_io_qos(target, caps)
-            self.assertEqual(len([w for w in writes[n_writes:] if w[1] == "io.max"]), 0)
-            self.assertEqual(len([e for e in gov.events if e["kind"] == "io_max"]), 1)
-            gov.write_status([])
-            self.assertEqual(tm.governor_status()["io_max_count"], 1)
-
-            # 2. Focus restores immediately.
-            gov.on_focus(4242)
-            self.assertIn((rel, "io.max", "259:0 wbps=max"), writes)
-            self.assertEqual(live_io_max[rel], "")
-            self.assertEqual(gov.saved_io_max, {})
-            self.assertTrue(any(e["kind"] == "unnap" for e in gov.events))
-
-            # 3. govIoQos OFF (tick calls _apply_io_qos({})) restores immediately.
-            gov._apply_io_qos(target, caps)
-            self.assertEqual(live_io_max[rel], capped)
-            gov._apply_io_qos({})
-            self.assertEqual(live_io_max[rel], "")
-            self.assertEqual(gov.saved_io_max, {})
-
-            # 4. Scope leaves the I/O QoS targets: cap lifted.
-            gov._apply_io_qos(target, caps)
-            gov._apply_io_qos({tm.user_root() + "/app.slice/other.scope": target[rel]}, {})
-            self.assertEqual(live_io_max[rel], "")
-
-            # 5. Still a target but I/O pressure calm for 2 ticks: cap lifted, no re-cap.
-            gov._apply_io_qos(target, caps)
-            self.assertEqual(live_io_max[rel], capped)
-            gov.io_calm_ticks = 1
-            gov._apply_io_qos(target, {})
-            self.assertEqual(live_io_max[rel], capped)          # hysteresis: 1 calm tick is not enough
-            gov.io_calm_ticks = 2
-            gov._apply_io_qos(target, caps)
-            self.assertEqual(live_io_max[rel], "")
-            self.assertEqual(gov.saved_io_max, {})
-            gov.io_calm_ticks = 0
-
-            # 6. A wbps limit someone else wrote is never overridden, and a cap
-            #    of ours changed since is dropped without a write.
-            live_io_max[rel] = "259:0 rbps=max wbps=1048576 riops=max wiops=max"
-            n_writes = len(writes)
-            gov._apply_io_qos(target, caps)
-            self.assertEqual([w for w in writes[n_writes:] if w[1] == "io.max"], [])
-            self.assertEqual(gov.saved_io_max, {})
-            live_io_max[rel] = ""
-            gov._apply_io_qos(target, caps)
-            live_io_max[rel] = "259:0 rbps=max wbps=2097152 riops=max wiops=max"
-            gov._apply_io_qos({})
-            self.assertEqual(live_io_max[rel], "259:0 rbps=max wbps=2097152 riops=max wiops=max")
-            self.assertEqual(gov.saved_io_max, {})
-            live_io_max[rel] = ""
-
-            # 7. Not delegated / unknown root disk: io.max is never touched.
-            gov.io_delegated = False
-            gov._apply_io_qos(target, caps)
-            self.assertEqual(live_io_max[rel], "")
-            gov.io_delegated = True
-            gov.root_blk_dev = None
-            gov._apply_io_qos(target, caps)
-            self.assertEqual(live_io_max[rel], "")
-            gov.root_blk_dev = "259:0"
-
-            # 7b. A rejected io.max write (EINVAL) rolls back and is not retried every tick.
-            fail.add("io.max")
-            n_writes = len(writes)
-            gov._apply_io_qos(target, caps)
-            gov._apply_io_qos(target, caps)
-            self.assertEqual(len([w for w in writes[n_writes:] if w[1] == "io.max"]), 1)
-            self.assertEqual(gov.saved_io_max, {})
-            self.assertIn((rel, "259:0"), gov.io_max_failed)
-            gov._apply_io_qos(target, {})        # storm over: the failure memo is forgotten
-            self.assertEqual(gov.io_max_failed, set())
-            fail.clear()
-
-            # 8. governor-release (crash recovery / CLI) restores from governor.json.
-            gov._apply_io_qos(target, caps)
-            self.assertEqual(live_io_max[rel], capped)
-            restored = tm.governor_release()
-            self.assertEqual(restored, 2)    # io.prio.class + io.max
-            self.assertEqual(live_io_max[rel], "")
-            self.assertEqual(disk["saved_io_max"], {})
-            self.assertEqual(disk["io_max_count"], 0)
-            self.assertEqual(disk["root_io_sched"], "none")
-            self.assertIsNone(disk["frame_guard_reason"])
-
-    def test_v07_full_tick_caps_only_sustained_writers(self):
-        rel = tm.user_root() + "/app.slice/app-rsync.scope"
-        disk, writes = {}, []
-        live_io_max = {rel: ""}
-        io_bytes = [0, 0]
-        writing = [True]
-        leaves = [[rel]]
-        desk = {"blind": False, "windowed": {999}, "windowed_comms": {"foot"}, "visible": {999},
-                "visible_comms": {"foot"}, "focus_rank": {}, "focus_rank_comm": {},
-                "focus": 999, "fcomm": "foot", "fstate": 999}
-
-        def fake_rw(r, pids):
-            if writing[0]:
-                io_bytes[0] += 50 * tm.MIB
-                io_bytes[1] += 50 * tm.MIB
-            return io_bytes[0], io_bytes[1]
-
-        with ExitStack() as stack:
-            self._v07_gov_stack(stack, disk, rel, live_io_max, writes)
-            for name, val in (("mem_rules", {}), ("ecore_uclamp_pct", None), ("comp_stats", None),
-                              ("disk_swap_used_mb", 0), ("zram_mm_bytes", 0), ("swap_free_mb", 0),
-                              ("zram_stats", (0, 0)), ("cg_frozen", False), ("cg_self_psi", 0.0),
-                              ("cg_exists", True), ("sched_ext_active", False), ("desktop", desk)):
-                stack.enter_context(patch.object(tm, name, return_value=val))
-            stack.enter_context(patch.object(tm, "gov_leaves", side_effect=lambda: list(leaves[0])))
-            stack.enter_context(patch.object(tm, "scope_io_rw_bytes", side_effect=fake_rw))
-            stack.enter_context(patch.object(tm, "cg_reclaim_stats", side_effect=AssertionError("no reclaim")))
-            stack.enter_context(patch.object(tm, "read_scope_stat", return_value=tm.parse_memory_stat("")))
-            gov = tm.Governor()
-            stack.enter_context(patch.object(gov, "note_focus", return_value=(999, "foot")))
-            gov.io_psi_some10 = 6.0
-
-            def run(now):
-                gov.full_tick("calm", now, None, "auto", 0, 0, reclaim_on=False, app_nap_on=False,
-                              io_qos_on=True, timerslack_on=False)
-
-            run(100.0)          # baseline reading
-            run(101.0)          # 50 MB/s written: 1 hot tick
-            self.assertEqual(gov.io_whot_ticks[rel], 1)
-            self.assertEqual(live_io_max[rel], "")
-            self.assertIn(rel, gov.io_idle_scopes)          # idle I/O priority does not wait
-            run(102.0)          # 2 hot ticks on a `none` queue at io psi 6%: capped
-            self.assertEqual(live_io_max[rel], "259:0 rbps=max wbps=33554432 riops=max wiops=max")
-            ev = [e for e in gov.events if e["kind"] == "io_max"]
-            self.assertEqual([(e["app"], e["mb"], e["reason"]) for e in ev], [("rsync", 32, "none io psi 6%")])
-            self.assertEqual(disk["io_max_count"], 1)
-            self.assertEqual(disk["root_io_sched"], "none")
-            # Writer pauses while the disk is still contended: the cap holds (hysteresis).
-            writing[0] = False
-            run(103.0)
-            self.assertEqual(gov.io_whot_ticks[rel], 0)
-            self.assertEqual(gov.saved_io_max, {rel: "259:0"})
-            # The scope goes away: cap lifted, bookkeeping dropped.
-            leaves[0] = []
-            run(104.0)
-            self.assertEqual(live_io_max[rel], "")
-            self.assertEqual(gov.saved_io_max, {})
-            self.assertNotIn(rel, gov.io_whot_ticks)
-
-    def test_v07_io_calm_ticks_and_toggle_off_through_tick(self):
-        rel = tm.user_root() + "/app.slice/app-rsync.scope"
-        disk, writes = {}, []
-        live_io_max = {rel: ""}
-        psi = [1.0]
-        prefs = {"govIoQos": True, "govTimerslack": False, "govAppNap": False, "govReclaim": False}
-        target = {rel: ("rsync", [4242], 0.0, "io psi")}
-        with ExitStack() as stack:
-            self._v07_gov_stack(stack, disk, rel, live_io_max, writes)
-            stack.enter_context(patch.object(tm, "read_prefs", side_effect=lambda: dict(prefs)))
-            stack.enter_context(patch.object(tm, "vm_swappiness", return_value=60))
-            stack.enter_context(patch.object(tm, "zram_stats", return_value=(0, 0)))
-            stack.enter_context(patch.object(tm, "swap_free_mb", return_value=0))
-            stack.enter_context(patch.object(tm, "refault_file_pages", return_value=None))
-            stack.enter_context(patch.object(tm, "cpu_psi_some", return_value=0.0))
-            stack.enter_context(patch.object(tm, "io_psi_some", side_effect=lambda: psi[0]))
-            stack.enter_context(patch.object(tm, "cg_io_psi", return_value=None))
-            stack.enter_context(patch.object(tm, "cpu_topology", return_value=None))
-            stack.enter_context(patch.object(tm, "sched_ext_active", return_value=False))
-            stack.enter_context(patch.object(tm, "focused_pid", return_value=None))
-            gov = tm.Governor()
-            # The scope stays an I/O QoS target every tick; caps come from the storm only.
-            stack.enter_context(patch.object(gov, "full_tick", side_effect=lambda *a, **k: gov._apply_io_qos(
-                target, {rel: ("rsync", "io psi 20%")} if psi[0] >= 15.0 else {})))
-            psi[0] = 20.0
-            gov.tick(60.0, 0.0)
-            self.assertEqual(gov.io_calm_ticks, 0)
-            self.assertEqual(gov.saved_io_max, {rel: "259:0"})
-            psi[0] = 1.0
-            gov.tick(60.0, 0.0)
-            self.assertEqual(gov.io_calm_ticks, 1)
-            self.assertEqual(gov.saved_io_max, {rel: "259:0"})   # one calm tick: still capped
-            gov.tick(60.0, 0.0)
-            self.assertEqual(gov.io_calm_ticks, 2)
-            self.assertEqual(gov.saved_io_max, {})               # two calm ticks: lifted
-            self.assertEqual(live_io_max[rel], "")
-            # Storm again, then the toggle goes OFF: tick restores before full_tick.
-            psi[0] = 20.0
-            gov.tick(60.0, 0.0)
-            self.assertEqual(gov.saved_io_max, {rel: "259:0"})
-            prefs["govIoQos"] = False
-            gov.tick(60.0, 0.0)
-            self.assertEqual(gov.saved_io_max, {})
-            self.assertEqual(live_io_max[rel], "")
 
     def test_v07_sched_ext_ops_and_cooperation(self):
         files = {}
@@ -2102,19 +1842,13 @@ class LightEngine(unittest.TestCase):
             stack.enter_context(patch.object(tm, "marker_units", return_value=[]))
             stack.enter_context(patch.object(tm.sys, "stderr", unittest.mock.Mock()))
             gov = tm.Governor()
-            gov.io_delegated = True
             gov.root_blk_dev = "259:0"
-            gov.cap_io_psi = 6.0
-            gov._apply_io_max({rel}, {rel: ("writer", "kyber io psi 6%")})
-            self.assertIn(rel, gov.saved_io_max)
-            # Hold for 14 ticks: still capped.
-            for _ in range(tm.IO_MAX_PROBE_TICKS - 1):
-                gov._apply_io_max({rel}, {rel: ("writer", "kyber io psi 6%")})
-            self.assertIn(rel, gov.saved_io_max)
-            # 15th tick: probe lifts cap and arms cooldown.
+            gov.saved_io_max[rel] = "259:0"
+            live_io_max[rel] = "259:0 rbps=max wbps=%d riops=max wiops=max" % tm.IO_MAX_WBPS
+            # Release-only shim: any legacy cap is lifted immediately, never re-engaged.
             gov._apply_io_max({rel}, {rel: ("writer", "kyber io psi 6%")})
             self.assertNotIn(rel, gov.saved_io_max)
-            self.assertEqual(gov.io_probe_cooldown, tm.IO_MAX_PROBE_COOLDOWN_TICKS)
+            self.assertEqual(live_io_max[rel], "")
 
         # 3. Persistent focus-boost-orig survives empty runtime governor.json (reboot).
         with tempfile.TemporaryDirectory() as tmp:

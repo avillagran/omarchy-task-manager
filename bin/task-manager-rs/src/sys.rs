@@ -547,10 +547,9 @@ pub fn set_task_sched_slice(_tid: u32, _runtime_ns: u64) -> bool {
 
 // ---------- root block device, its I/O scheduler, sched_ext ----------
 //
-// Read-only sysfs/procfs lookups for the I/O QoS: which physical disk backs
-// `/` (through partitions, dm-crypt/LUKS and LVM), and which blk-mq
-// scheduler it runs. Apple Silicon's ANS NVMe runs `none`, which ignores
-// I/O priorities entirely: only a bandwidth cap (cgroup `io.max`) reaches it.
+// Read-only sysfs/procfs lookups for rootless I/O QoS: which physical disk
+// backs `/` (through partitions, dm-crypt/LUKS and LVM), and which blk-mq
+// scheduler it runs (only `bfq` and `mq-deadline` honor `ioprio_set`).
 
 /// Maximum dm/md/partition hops followed from `/` down to a physical disk.
 pub const BLOCK_RESOLVE_DEPTH: u32 = 4;

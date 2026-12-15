@@ -6251,7 +6251,7 @@ def governor_release():
            "stall_ms_5m": {"some": 0, "full": 0}, "nudge": None,
            "io_qos_count": 0, "io_psi_some10": 0.0,
            "frame_guard_active": False, "focus_boost_active": False,
-           "io_delegated": io_delegated(), "btrfs_root": is_btrfs_root(),
+           "io_delegated": False, "btrfs_root": is_btrfs_root(),
            "root_io_sched": read_root_block_io()[1], "io_max_count": len(rem_io_max),
            "sched_ext_ops": read_sched_ext_ops(), "frame_guard_reason": None,
            "filecache_guard": False, "refault_mb_s": 0.0, "cpu_busy": False,
@@ -6359,7 +6359,7 @@ class Governor:
         self.io_whot_ticks = {}     # leaf -> consecutive ticks writing >= IO_HAMMER_MB_S
         self.io_idle_scopes = set(self.saved_io_prio.keys())
         self.io_psi_some10 = 0.0
-        self.io_delegated = io_delegated()
+        self.io_delegated = False
         self.btrfs_root = is_btrfs_root()
         self.frame_guard_active = False
         self.frame_guard_calm_since = None
@@ -6643,7 +6643,7 @@ class Governor:
         free_swp = swap_free_mb()
         reclaim_on = pref_num("govReclaim", 1.0) > 0.0
         app_nap_on = pref_num("govAppNap", 1.0) > 0.0
-        io_qos_on = pref_num("govIoQos", 1.0) > 0.0
+        io_qos_on = pref_num("govIoQos", 0.0) > 0.0
         timerslack_on = pref_num("govTimerslack", 1.0) > 0.0
         frame_guard_on = pref_num("govFrameGuard", 0.0) > 0.0
         focus_boost_on = pref_num("govFocusBoost", 0.0) > 0.0
@@ -7173,15 +7173,17 @@ class Governor:
             self.persist()
 
     def _apply_io_qos(self, scope_targets, cap_targets=None):
-        """Apply/restore cgroup `io.prio.class = idle` and rootless `ioprio_set`
-        on up to 32 own-UID PIDs per scope, then the `io.max` wbps caps."""
-        for rel in sorted(scope_targets):
-            if self._enable_io_controller(rel):
-                self.io_max_failed.clear()      # io.max may exist now where it was missing
-        self._apply_io_max(scope_targets, cap_targets or {})
+        """Apply/restore rootless `ioprio_set` on up to 32 own-UID PIDs per
+        scope (when the root scheduler honors IOPRIO_CLASS_IDLE). Retired
+        v0.9.0-v0.9.3 cgroup `+io` / `io.prio.class` / `io.max` writes are
+        never engaged anymore; any leftover state is released cleanly."""
+        if self.saved_io_max:
+            self._apply_io_max({}, {})
+        if self.saved_io_ctrl:
+            self._release_io_controller()
         changed = False
-        # 1. Restore cgroup io.prio.class for scopes no longer targeted.
-        for rel in [k for k in self.saved_io_prio if k not in scope_targets]:
+        # 1. Release any retired cgroup io.prio.class state left across upgrade.
+        for rel in list(self.saved_io_prio):
             orig, wrote = self.saved_io_prio[rel]
             live = read_trim(CGROOT + rel + "/io.prio.class")
             if live != wrote:
@@ -7190,18 +7192,21 @@ class Governor:
             elif cg_write(rel, "io.prio.class", orig):
                 self.saved_io_prio.pop(rel, None)
                 changed = True
-        # 2. Restore per-PID ioprio for PIDs no longer targeted.
+        # 2. Restore per-PID ioprio for PIDs no longer targeted (or when the
+        #    active root disk scheduler ignores IOPRIO_CLASS_IDLE, e.g. kyber).
+        sched_ok = not self.root_io_sched or self.root_io_sched in ("bfq", "mq-deadline")
         want_pids = set()
         scope_own_pids = {}
-        for rel, (_, pids, _, _) in scope_targets.items():
-            own = []
-            for p in pids:
-                if len(own) >= IOPRIO_MAX_PIDS_PER_SCOPE:
-                    break
-                if owned_by_us(p):
-                    own.append(p)
-                    want_pids.add(p)
-            scope_own_pids[rel] = own
+        if sched_ok:
+            for rel, (_, pids, _, _) in scope_targets.items():
+                own = []
+                for p in pids:
+                    if len(own) >= IOPRIO_MAX_PIDS_PER_SCOPE:
+                        break
+                    if owned_by_us(p):
+                        own.append(p)
+                        want_pids.add(p)
+                scope_own_pids[rel] = own
         stale_ioprio = {}
         for k, v in list(self.saved_ioprio_pids.items()):
             parsed = _parse_pid_start_key(k)
@@ -7213,10 +7218,10 @@ class Governor:
                 if k not in rem:
                     self.saved_ioprio_pids.pop(k, None)
                     changed = True
-        self.io_idle_scopes.intersection_update(set(scope_targets.keys()) | set(self.saved_io_prio.keys()))
+        self.io_idle_scopes.intersection_update((set(scope_targets.keys()) if sched_ok else set()) | set(self.saved_io_prio.keys()))
         if changed:
             self.persist()
-        if not scope_targets:
+        if not scope_targets or not sched_ok:
             self.ioprio_failed.clear()
             return
         if len(self.ioprio_failed) > 2048:
@@ -7226,27 +7231,7 @@ class Governor:
             }
         for rel, (lbl, _, io_mb_s, reason) in sorted(scope_targets.items()):
             applied_any = False
-            # A. Writable cgroup v2 `io.prio.class = idle`.
-            live = read_trim(CGROOT + rel + "/io.prio.class")
-            if live is not None and live in VALID_IO_PRIO_CLASSES:
-                rec = self.saved_io_prio.get(rel)
-                ours = rec is not None and live == rec[1]
-                if not ours and rec is not None:
-                    self.saved_io_prio.pop(rel, None)
-                    self.persist()
-                if ours and live == "idle":
-                    applied_any = True
-                elif not ours and live != "idle":
-                    self.saved_io_prio[rel] = (live, "idle")
-                    if self.persist():
-                        if cg_write(rel, "io.prio.class", "idle"):
-                            applied_any = True
-                        else:
-                            self.saved_io_prio.pop(rel, None)
-                            self.persist()
-                    else:
-                        self.saved_io_prio.pop(rel, None)
-            # B. Rootless `ioprio_set(pid, IOPRIO_CLASS_IDLE)` on up to 32 own-UID PIDs.
+            # Rootless `ioprio_set(pid, IOPRIO_CLASS_IDLE)` on up to 32 own-UID PIDs.
             pending = []
             for pid in scope_own_pids.get(rel, ()):
                 if len(self.saved_ioprio_pids) + len(pending) >= IOPRIO_MAX_SAVED:
@@ -7304,63 +7289,17 @@ class Governor:
                 push_gov_event(self.events, "io_idle", lbl, mb, reason)
 
     def _apply_io_max(self, keep, cap_targets):
-        """Cap `wbps` of disk-storm scopes (`cap_targets`: rel -> (label, reason))
-        on the root disk at IO_MAX_WBPS; lift every cap we own that left `keep`
-        (the I/O QoS targets), once victim I/O pressure has calmed down, or on a
-        periodic probe window with post-probe cooldown."""
-        calm = self.io_calm_ticks >= IO_MAX_CALM_TICKS
-        if self.saved_io_max:
-            self.io_hold_ticks += 1
-        else:
-            self.io_hold_ticks = 0
-        probe_due = (bool(self.saved_io_max)
-                     and self.io_hold_ticks >= IO_MAX_PROBE_TICKS
-                     and self.cap_io_psi < IO_MAX_SEVERE_PSI)
-        if probe_due and not calm:
-            calm = True
-            self.io_probe_cooldown = IO_MAX_PROBE_COOLDOWN_TICKS
-        if calm:
-            self.io_hold_ticks = 0
+        """Release-only shim for legacy v0.9.0-v0.9.3 `io.max` caps; new caps
+        are never engaged (upstream closed #22833)."""
         changed = False
         for rel, dev in list(self.saved_io_max.items()):
-            if not calm and rel in keep:
-                continue
             if _release_io_max_one(rel, dev):
                 self.saved_io_max.pop(rel, None)
                 changed = True
         if changed:
             self.persist()
-        dev = self.root_blk_dev
-        if calm or not cap_targets or not self.io_delegated or not _valid_devnum(dev):
-            self.io_max_failed.clear()
-            return
-        self.io_max_failed.intersection_update({(r, dev) for r in cap_targets})
-        for rel, (lbl, reason) in sorted(cap_targets.items()):
-            if rel not in keep or (rel, dev) in self.io_max_failed:
-                continue
-            live = read_trim(CGROOT + rel + "/io.max")
-            if live is None:
-                continue        # io controller not enabled for this scope
-            cur = parse_io_max_wbps(live, dev)
-            rec = self.saved_io_max.get(rel)
-            if rec is not None:
-                if rec == dev and cur == IO_MAX_WBPS:
-                    continue    # already capped by us: no duplicate event
-                self.saved_io_max.pop(rel, None)    # changed by someone else: theirs
-                self.persist()
-                continue
-            if cur is not None:
-                continue        # a wbps limit we did not write: leave it alone
-            self.saved_io_max[rel] = dev
-            if not self.persist():
-                self.saved_io_max.pop(rel, None)
-                continue
-            if cg_write(rel, "io.max", "%s wbps=%d" % (dev, IO_MAX_WBPS)):
-                push_gov_event(self.events, "io_max", lbl, IO_MAX_WBPS_MB, reason)
-            else:
-                self.io_max_failed.add((rel, dev))
-                self.saved_io_max.pop(rel, None)
-                self.persist()
+        self.io_max_failed.clear()
+        return
 
     def _apply_hypr_opt(self, opt, want):
         if opt not in FRAME_GUARD_ALLOWED_OPTS:
@@ -7570,15 +7509,6 @@ class Governor:
                     io_reason = io_qos_should_idle(cls, lvl, app_focused, vis, exempt_nap, io_mb_s, self.io_psi_some10)
                     if io_reason is not None:
                         io_targets[rel] = (lbl, pids, io_mb_s, io_reason)
-                        shell = any(c in PROTECT_COMMS or is_shell_name(c) for c in comms if c)
-                        cap_ok = self.io_probe_cooldown == 0 or self.cap_io_psi >= IO_MAX_SEVERE_PSI
-                        max_reason = (
-                            io_max_should_cap(cls, lvl, app_focused, shell, self.cap_io_psi,
-                                              whot >= IO_WRITE_HOT_TICKS, self.root_io_sched)
-                            if cap_ok else None
-                        )
-                        if max_reason is not None:
-                            io_max_targets[rel] = (lbl, max_reason)
 
             if desk["blind"] or scx_on or (not app_nap_on and not focus_boost_on):
                 qos = QOS_NONE
@@ -7865,7 +7795,7 @@ def cmd_governor_explain():
     blk_dev, blk_sched = read_root_block_io()
     print("root disk: %s  scheduler: %s  io.max caps: %d  io delegated: %s  sched_ext: %s"
           % (blk_dev or "unknown", blk_sched or "-", len(_load_saved_io_max(st)),
-             "yes" if io_delegated() else "no", read_sched_ext_ops() or "off"))
+             "no (retired)", read_sched_ext_ops() or "off"))
     root = user_root() + "/"
 
     def short(k):
