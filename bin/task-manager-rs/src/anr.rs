@@ -123,15 +123,38 @@ impl Backend for Live {
     }
 }
 
+/// File identity `(ino, mtime_s, mtime_ns, len)` matching `RuntimeDir::meta_key`.
+pub type MetaKey = (u64, i64, i64, u64);
+
+/// Cache-validation token for `AnrGuard::tolerate_cached`: invalidates on any
+/// Hyprland config reload / socket2 reconnect, or external mutation of
+/// `anr.json` / `frozen.json` (e.g. CLI `freeze` + `thaw` within one 2 s tick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TolerateToken {
+    pub hypr_gen: u64,
+    pub anr_meta: Option<MetaKey>,
+    pub frozen_meta: Option<MetaKey>,
+}
+
+/// Safety re-verification ceiling for `tolerate_cached` (covers manual `hyprctl eval`).
+pub const TOLERATE_CACHE_TTL: Duration = Duration::from_secs(30);
+
 pub struct AnrGuard<B: Backend> {
     b: B,
     /// Last VERIFIED state of the live option (not just "anr.json exists").
     suppressed: bool,
+    /// Verified calm-tolerant cache `(min_pings, token, verified_at)`.
+    tolerant_ok: Option<(i64, TolerateToken, Instant)>,
 }
 
 impl<B: Backend> AnrGuard<B> {
     pub fn new(b: B) -> Self {
-        AnrGuard { b, suppressed: false }
+        AnrGuard { b, suppressed: false, tolerant_ok: None }
+    }
+
+    /// Clear cached tolerant verification (called when leaving the tolerant branch).
+    pub fn clear_tolerant_cache(&mut self) {
+        self.tolerant_ok = None;
     }
 
     /// The live option was last seen switched off by us.
@@ -172,6 +195,7 @@ impl<B: Backend> AnrGuard<B> {
     /// Pick up a suppression done by another process (`task-manager freeze`)
     /// from the live option, not from the mere presence of anr.json.
     pub fn resync(&mut self) {
+        self.tolerant_ok = None;
         match self.load_current() {
             None => self.suppressed = false,
             Some(s) => {
@@ -186,6 +210,7 @@ impl<B: Backend> AnrGuard<B> {
     /// from this session's anr.json); the live option is checked every time,
     /// so a failed eval or a compositor config reload is corrected here.
     pub fn suppress(&mut self) -> bool {
+        self.tolerant_ok = None;
         let Ok(_lock) = self.b.lock() else {
             return false;
         };
@@ -229,6 +254,7 @@ impl<B: Backend> AnrGuard<B> {
     /// Put the user's values back and forget them.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn restore(&mut self) -> bool {
+        self.tolerant_ok = None;
         let Ok(_lock) = self.b.lock() else {
             return false;
         };
@@ -240,6 +266,7 @@ impl<B: Backend> AnrGuard<B> {
     /// dialog and wrote its marker in one locked step can never be undone
     /// halfway by a calm watch.
     pub fn restore_if(&mut self, idle: impl FnOnce() -> bool) -> bool {
+        self.tolerant_ok = None;
         let Ok(_lock) = self.b.lock() else {
             return false;
         };
@@ -308,7 +335,38 @@ impl<B: Backend> AnrGuard<B> {
         verified
     }
 
+    /// Cached wrapper around `tolerate_if` for the steady-state 2 s watch loop on
+    /// `<= 16 GB` hosts: skips `state.lock`, `anr.json`, and 2 Hyprland `getoption`
+    /// IPCs per tick when tolerant mode was already verified within `TOLERATE_CACHE_TTL`
+    /// and neither `hypr_gen` nor the `anr.json`/`frozen.json` stat keys changed.
+    pub fn tolerate_cached(
+        &mut self,
+        min_pings: i64,
+        token: TolerateToken,
+        now: Instant,
+        idle: impl FnOnce() -> bool,
+    ) -> bool {
+        if !self.suppressed {
+            if let Some((cached_pings, cached_tok, at)) = self.tolerant_ok {
+                if cached_pings == min_pings
+                    && cached_tok == token
+                    && now.saturating_duration_since(at) < TOLERATE_CACHE_TTL
+                {
+                    return true;
+                }
+            }
+        }
+        let ok = self.tolerate_if(min_pings, idle);
+        if ok && !self.suppressed {
+            self.tolerant_ok = Some((min_pings, token, now));
+        } else {
+            self.tolerant_ok = None;
+        }
+        ok
+    }
+
     fn restore_locked(&mut self) -> bool {
+        self.tolerant_ok = None;
         let Some(saved) = self.load_current() else {
             self.suppressed = false;
             return true;
@@ -1052,5 +1110,53 @@ mod tests {
         assert_eq!(g.b.dialog, Some(true));
         assert_eq!(g.b.pings, Some(3));
         assert!(g.b.file.is_none());
+    }
+
+    #[test]
+    fn tolerate_cached_skips_ipc_until_reload_mutation_or_ttl() {
+        let mut fake = Fake {
+            dialog: Some(true),
+            pings: Some(3),
+            eval_ok: true,
+            save_ok: true,
+            cur_sig: Some("sigA".into()),
+            ..Default::default()
+        };
+        let mut g = AnrGuard::new(&mut fake);
+        let t0 = Instant::now();
+        let tok0 = TolerateToken { hypr_gen: 0, anr_meta: Some((1, 10, 0, 42)), frozen_meta: None };
+
+        // First call performs full lock + verify + eval.
+        assert!(g.tolerate_cached(6, tok0, t0, || true));
+        assert_eq!(g.b.locks, 1);
+        assert_eq!(g.b.pings, Some(6));
+
+        // Second call within TTL with identical token: 0 locks, 0 IPCs!
+        assert!(g.tolerate_cached(6, tok0, t0 + Duration::from_secs(2), || true));
+        assert_eq!(g.b.locks, 1);
+
+        // Hyprland config reload (`hypr_gen` bump) invalidates cache immediately and re-applies.
+        g.b.pings = Some(3);
+        let tok1 = TolerateToken { hypr_gen: 1, ..tok0 };
+        assert!(g.tolerate_cached(6, tok1, t0 + Duration::from_secs(4), || true));
+        assert_eq!(g.b.locks, 2);
+        assert_eq!(g.b.pings, Some(6));
+
+        // External CLI freeze+thaw mutating frozen_meta invalidates cache even within 2 s.
+        g.b.dialog = Some(false);
+        let tok2 = TolerateToken { frozen_meta: Some((99, 20, 0, 2)), ..tok1 };
+        assert!(g.tolerate_cached(6, tok2, t0 + Duration::from_secs(6), || true));
+        assert_eq!(g.b.locks, 3);
+        assert_eq!(g.b.dialog, Some(true));
+
+        // 30 s TTL expiry forces safety re-verification.
+        assert!(g.tolerate_cached(6, tok2, t0 + Duration::from_secs(36), || true));
+        assert_eq!(g.b.locks, 4);
+
+        // suppress() invalidates cache so next calm tolerate_cached re-enables dialog.
+        assert!(g.suppress());
+        assert_eq!(g.b.dialog, Some(false));
+        assert!(g.tolerate_cached(6, tok2, t0 + Duration::from_secs(38), || true));
+        assert_eq!(g.b.dialog, Some(true));
     }
 }

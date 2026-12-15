@@ -229,6 +229,9 @@ pub fn parse_drm_fdinfo_full(text: &str) -> Option<FdinfoDrm> {
                 found = true;
             }
         } else if let Some(rest_key) = line.strip_prefix("drm-engine-") {
+            if rest_key.starts_with("capacity-") {
+                continue;
+            }
             if let Some((eng, rest)) = rest_key.split_once(':') {
                 let mut parts = rest.split_whitespace();
                 let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
@@ -1704,11 +1707,25 @@ fn collect_drm(
 
     for (pid, fd) in scan_drm_procs_cached(fd_cache, full_fd_scan) {
         // Match by PCI BDF (`drm-pdev`) first so dual-AMD APU+dGPU systems attribute
-        // processes to the right card; fall back to driver name (e.g. aurora).
+        // processes to the right card; fall back to driver name, then single-GPU
+        // family match (e.g. sysfs `aurora-g16` vs fdinfo `aurora`/`asahi`, never
+        // DisplayLink `evdi`/`udl`, `vgem`/`vkms`, or Optimus `nvidia-drm`).
         let Some(&g_idx) = (!fd.pdev.is_empty())
             .then(|| pdev_to_gpu.get(&fd.pdev))
             .flatten()
             .or_else(|| driver_to_gpu.get(&fd.driver))
+            .or_else(|| {
+                if gpus.len() == 1 && fd.pdev.is_empty() && !fd.driver.starts_with("nvidia") {
+                    let gd = &gpus[0].driver;
+                    let same_family = gd.starts_with(&format!("{}-", fd.driver))
+                        || fd.driver.starts_with(&format!("{}-", gd))
+                        || (gd.starts_with("aurora") && fd.driver == "asahi")
+                        || (gd == "asahi" && fd.driver.starts_with("aurora"));
+                    same_family.then_some(&0)
+                } else {
+                    None
+                }
+            })
         else {
             continue;
         };
@@ -1855,7 +1872,9 @@ impl GpuSampler {
         let has_nvidia = !gpus.is_empty();
         let mut next_agx = Map::new();
         let mut next_procs = Map::new();
-        let full_scan = persist_file || self.drm_scan_tick % 5 == 0 || self.drm_fd_cache.is_empty();
+        // Tick 0 always runs a full scan; thereafter refresh every 5th tick so
+        // headless / 0-DRM-client sessions don't re-walk all of `/proc` every second.
+        let full_scan = persist_file || self.drm_scan_tick % 5 == 0;
         self.drm_scan_tick = self.drm_scan_tick.wrapping_add(1);
         let (drm_gpus, drm_procs) = collect_drm(
             has_nvidia,

@@ -179,7 +179,7 @@ class OsSetupTests(unittest.TestCase):
             })
             self.assertEqual(st16k["thp"], "missing")
 
-            # Missing hpage_pmd_size must also be treated as missing (matches apply script).
+            # Missing hpage_pmd_size is reported as missing (apply script conservatively leaves enabled untouched).
             (thp / "hpage_pmd_size").unlink()
             st_nopmd = self._run_status({
                 "HOME": str(home),
@@ -209,6 +209,66 @@ class OsSetupTests(unittest.TestCase):
                 "TM_OS_PROC_LIMITS": str(limits),
             })
             self.assertEqual(st_always["thp"], "missing")
+
+    def test_embedded_thp_script_handles_pmd_and_unknown_safely(self):
+        script_src = SCRIPT.read_text(encoding="utf-8")
+        marker = 'write_root_file "$SYS_THP_BIN" 0755 <<\'EOF\'\n'
+        start = script_src.index(marker) + len(marker)
+        end = script_src.index("\nEOF\n", start)
+        thp_body = script_src[start:end] + "\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            helper = root / "thp-tune.sh"
+            helper.write_text(thp_body, encoding="utf-8")
+            helper.chmod(0o755)
+            cmdline = root / "cmdline"
+            cmdline.write_text("quiet splash\n", encoding="utf-8")
+            meminfo = root / "meminfo"
+            meminfo.write_text("MemTotal:       32768000 kB\n", encoding="utf-8")
+
+            # 1. Missing/0 hpage_pmd_size must NOT touch `enabled` (only khugepaged/defrag).
+            thp = root / "thp_missing"
+            (thp / "khugepaged").mkdir(parents=True)
+            (thp / "enabled").write_text("madvise\n", encoding="utf-8")
+            (thp / "khugepaged" / "defrag").write_text("1\n", encoding="utf-8")
+            r = subprocess.run(
+                ["bash", str(helper)],
+                env={
+                    **os.environ,
+                    "OMARCHY_THP_SYSFS": str(thp),
+                    "OMARCHY_THP_MEMINFO": str(meminfo),
+                    "OMARCHY_THP_CMDLINE": str(cmdline),
+                },
+                check=True,
+            )
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual((thp / "enabled").read_text(encoding="utf-8").strip(), "madvise")
+            self.assertEqual((thp / "khugepaged" / "defrag").read_text(encoding="utf-8").strip(), "0")
+
+            # 2. 16K-page (32 MiB PMD) + 32 GB RAM -> enabled=never, 2M/64K=madvise, 32M=inherit.
+            thp16 = root / "thp_16k"
+            (thp16 / "khugepaged").mkdir(parents=True)
+            for sz in ("64kB", "2048kB", "32768kB", "16384kB"):
+                (thp16 / f"hugepages-{sz}").mkdir()
+                (thp16 / f"hugepages-{sz}" / "enabled").write_text("inherit\n", encoding="utf-8")
+            (thp16 / "hpage_pmd_size").write_text("33554432\n", encoding="utf-8")
+            (thp16 / "enabled").write_text("madvise\n", encoding="utf-8")
+            (thp16 / "khugepaged" / "defrag").write_text("1\n", encoding="utf-8")
+            subprocess.run(
+                ["bash", str(helper)],
+                env={
+                    **os.environ,
+                    "OMARCHY_THP_SYSFS": str(thp16),
+                    "OMARCHY_THP_MEMINFO": str(meminfo),
+                    "OMARCHY_THP_CMDLINE": str(cmdline),
+                },
+                check=True,
+            )
+            self.assertEqual((thp16 / "enabled").read_text(encoding="utf-8").strip(), "never")
+            self.assertEqual((thp16 / "hugepages-2048kB" / "enabled").read_text(encoding="utf-8").strip(), "madvise")
+            self.assertEqual((thp16 / "hugepages-32768kB" / "enabled").read_text(encoding="utf-8").strip(), "inherit")
+            self.assertEqual((thp16 / "hugepages-16384kB" / "enabled").read_text(encoding="utf-8").strip(), "never")
 
 
 if __name__ == "__main__":

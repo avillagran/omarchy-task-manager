@@ -5497,6 +5497,8 @@ fn cmd_watch(lifeline: bool, stream: bool) {
     }
     let focus_tx = wake_tx.clone();
     let focus_fps = fps_ctrl.clone();
+    let hypr_reload_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let focus_reload_gen = hypr_reload_gen.clone();
     let _focus_thread = std::thread::Builder::new()
         .name("tm-focus".into())
         .spawn(move || {
@@ -5504,6 +5506,7 @@ fn cmd_watch(lifeline: bool, stream: bool) {
             while !stopping() {
                 let tx = focus_tx.clone();
                 let fps_c = focus_fps.clone();
+                let rel_gen = focus_reload_gen.clone();
                 let ok = hypr::try_events(|line| {
                     if line.starts_with("activewindow>>")
                         || line.starts_with("activewindowv2>>")
@@ -5515,6 +5518,7 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                     {
                         let _ = tx.try_send(Wake::Focus);
                     } else if line.starts_with("configreloaded>>") {
+                        rel_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if let Some(fc) = &fps_c {
                             if let Ok(mut f) = fc.0.lock() {
                                 if f.active {
@@ -5526,6 +5530,9 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                     }
                     !stopping()
                 });
+                // Bump on every socket2 disconnect/reconnect so config reloads missed
+                // during backoff invalidate cached ANR tolerant verification.
+                focus_reload_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if stopping() {
                     break;
                 }
@@ -5963,7 +5970,8 @@ fn cmd_watch(lifeline: bool, stream: bool) {
             std::process::exit(0);
         }
         let loop_now = std::time::Instant::now();
-        let gov_due = loop_now >= next_gov;
+        let deadline_slack = std::time::Duration::from_millis(25);
+        let gov_due = loop_now + deadline_slack >= next_gov;
         if gov_due {
             next_gov = loop_now + std::time::Duration::from_secs(2);
         }
@@ -6029,6 +6037,7 @@ fn cmd_watch(lifeline: bool, stream: bool) {
         let policy_want = anr_policy.want(anr::busy(gov.level(), crit, frozen_any), std::time::Instant::now());
         let want_anr_off = anr::want_suppress(&anr_mode, policy_want);
         if want_anr_off {
+            anr_guard.clear_tolerant_cache();
             if !anr_guard.suppressed() || gov_due {
                 let was = anr_guard.suppressed();
                 let ok = anr_guard.suppress();
@@ -6041,11 +6050,18 @@ fn cmd_watch(lifeline: bool, stream: bool) {
         } else if let Some(min_pings) = anr::idle_pings(&anr_mode, total) {
             if anr_guard.suppressed() || gov_due {
                 let was = anr_guard.suppressed();
-                if anr_guard.tolerate_if(min_pings, nothing_frozen) && was {
+                let rt = runtime();
+                let tok = anr::TolerateToken {
+                    hypr_gen: hypr_reload_gen.load(std::sync::atomic::Ordering::Relaxed),
+                    anr_meta: rt.as_ref().and_then(|d| d.meta_key("anr.json")),
+                    frozen_meta: rt.as_ref().and_then(|d| d.meta_key("frozen.json")),
+                };
+                if anr_guard.tolerate_cached(min_pings, tok, loop_now, nothing_frozen) && was {
                     eprintln!("watch: ANR dialog set to tolerant ({min_pings} pings)");
                 }
             }
         } else {
+            anr_guard.clear_tolerant_cache();
             if gov_due {
                 anr_guard.resync();
             }
@@ -6136,8 +6152,11 @@ fn cmd_watch(lifeline: bool, stream: bool) {
         let pop_opened = pop && !was_popup_open;
         let mon_opened = mon_open && !was_monitors_open;
         let want_hist = pop || mon_open || pref_str("barMode", "off") == "graph";
-        if after_now >= next_hist || pop_opened || mon_opened {
-            next_hist = after_now + std::time::Duration::from_secs(2);
+        // Anchor `next_hist` and `next_stream` to the same `loop_now + deadline_slack`
+        // grid as `gov_due` so slow full-scan ticks never split history, stream, and
+        // governor into separate wakeups or shorten the 4 s closed-card cadence to 2 s.
+        if loop_now + deadline_slack >= next_hist || pop_opened || mon_opened {
+            next_hist = next_gov;
             // Under `--stream`, live history goes over stdout in RAM every 2 s;
             // persist `history.json` every 30 s when closed/idle (10 s when open).
             let hist_disk_gap = if pop || mon_open || want_hist { 10 } else { 30 };
@@ -6162,9 +6181,14 @@ fn cmd_watch(lifeline: bool, stream: bool) {
             }
         }
         if let Some(sc) = &stream_ctrl {
-            if after_now >= next_stream || pop_opened || mon_opened {
-                let cadence_ms = if pop || mon_open || !auto_paused.is_empty() { 2000 } else { 3000 };
-                next_stream = after_now + std::time::Duration::from_millis(cadence_ms);
+            if loop_now + deadline_slack >= next_stream || pop_opened || mon_opened {
+                // Closed-card lite frame runs on the 4 s harmonic of the 2 s governor tick
+                // (`next_gov + 2 s`), eliminating 3 s vs 2 s beat-frequency extra wakeups.
+                next_stream = if pop || mon_open || !auto_paused.is_empty() {
+                    next_gov
+                } else {
+                    next_gov + std::time::Duration::from_secs(2)
+                };
                 if pop {
                     next_mem_stream = after_now + std::time::Duration::from_millis(500);
                     if let Ok(mut g) = sc.0.lock() {
@@ -6254,6 +6278,10 @@ fn cmd_watch(lifeline: bool, stream: bool) {
             && !(gov.has_bg_renderers() && gov.is_cpu_busy());
         let max_sleep = std::time::Duration::from_millis(if gov.has_bg_renderers() && !calm_idle {
             250
+        } else if gov.has_bg_renderers() {
+            // Keep intra-window tab-promotion restore (nice/uclamp/timerslack) <= 500 ms
+            // while still skipping full cgroup scans via `can_skip_calm`.
+            500
         } else if calm_idle {
             2000
         } else {

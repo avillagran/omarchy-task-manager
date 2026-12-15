@@ -486,7 +486,11 @@ fi
 
 write_sysfs "$sysfs/khugepaged/defrag" 0
 
-if (( pmd_bytes > 0 && pmd_bytes <= 2097152 )); then
+if (( pmd_bytes == 0 )); then
+  exit 0
+fi
+
+if (( pmd_bytes <= 2097152 )); then
   write_sysfs "$sysfs/enabled" madvise
   exit 0
 fi

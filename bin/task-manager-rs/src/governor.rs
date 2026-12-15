@@ -4936,6 +4936,13 @@ pub struct Governor {
     saved_bg_renderer_uclamp_tids: OwnedTids,
     /// Background Chromium/Electron renderers deepened from Chromium's `nice +5` to `+10`.
     saved_bg_renderer_nice: OwnedNice,
+    /// PIDs of background browser renderers observed on the last full scan (so
+    /// `can_skip_calm` can distinguish bg-renderer timerslack from napped-scope timerslack
+    /// and `poll_bg_renderers_restore` can restore timerslack-only renderers on promotion).
+    last_bg_renderer_pids: BTreeSet<u32>,
+    /// Fingerprint of governor-relevant preferences so toggling App Nap / Lab knobs
+    /// forces an immediate full scan instead of waiting out the 10 s calm skip.
+    last_prefs_fp: Option<u64>,
     bg_renderer_failed: BTreeSet<String>,
     /// Two-speed calm tick counter: skips redundant 55-cgroup walks when completely idle.
     calm_skip_ticks: u8,
@@ -5050,6 +5057,8 @@ impl Governor {
             saved_focus_slice_tids: load_saved_slack_key(&rem, "saved_focus_slice_tids"),
             saved_bg_renderer_uclamp_tids: load_saved_tids_key(&rem, "saved_bg_renderer_uclamp_tids", 1024),
             saved_bg_renderer_nice: load_saved_nice_key(&rem, "saved_bg_renderer_nice"),
+            last_bg_renderer_pids: BTreeSet::new(),
+            last_prefs_fp: None,
             bg_renderer_failed: BTreeSet::new(),
             calm_skip_ticks: 0,
             calm_io_skip: true,
@@ -5101,11 +5110,24 @@ impl Governor {
         }
     }
 
-    /// Fast 500 ms check: immediately restore E-core `uclamp_max` and 100 ms
-    /// `timerslack_ns` on any background Chromium renderer that Chromium just
+    /// True when every owned `saved_timerslack_tids` entry belongs to a known
+    /// background browser renderer (never a napped/Elevated whole-app scope).
+    fn only_bg_renderer_timerslack(&self) -> bool {
+        self.saved_timerslack_tids
+            .keys()
+            .all(|k| parse_tid_key(k).is_some_and(|(p, _, _)| self.last_bg_renderer_pids.contains(&p)))
+    }
+
+    /// Fast check: immediately restore E-core `uclamp_max`, deepened `nice`, and
+    /// 100 ms `timerslack_ns` on any background Chromium renderer that Chromium just
     /// promoted back to `nice <= 0` (tab switch inside the same browser window).
     pub fn poll_bg_renderers_restore(&mut self) {
-        if self.saved_bg_renderer_uclamp_tids.is_empty() && self.saved_bg_renderer_nice.is_empty() {
+        let has_bg_slack = !self.last_bg_renderer_pids.is_empty()
+            && !self.saved_timerslack_tids.is_empty();
+        if self.saved_bg_renderer_uclamp_tids.is_empty()
+            && self.saved_bg_renderer_nice.is_empty()
+            && !has_bg_slack
+        {
             return;
         }
         let mut pids: BTreeSet<u32> = BTreeSet::new();
@@ -5119,6 +5141,15 @@ impl Governor {
                 pids.insert(pid);
             }
         }
+        if has_bg_slack {
+            for k in self.saved_timerslack_tids.keys() {
+                if let Some((pid, _, _)) = parse_tid_key(k) {
+                    if self.last_bg_renderer_pids.contains(&pid) {
+                        pids.insert(pid);
+                    }
+                }
+            }
+        }
         let mut promoted: BTreeSet<u32> = BTreeSet::new();
         for pid in pids {
             let still_bg = proc_nice_and_start(pid).is_some_and(|(nice, _)| nice > 0);
@@ -5129,9 +5160,13 @@ impl Governor {
         if promoted.is_empty() {
             return;
         }
-        // Invalidate focus_threads_cache so the newly promoted active renderer
-        // immediately receives focus-lane boosts if Focus Boost is active.
+        // Invalidate focus_threads_cache and force a full scan so the newly promoted
+        // active renderer immediately receives focus-lane boosts if Focus Boost is active.
         self.focus_threads_cache = None;
+        self.force_scan = true;
+        for pid in &promoted {
+            self.last_bg_renderer_pids.remove(pid);
+        }
         // Drop ownership of nice overrides on renderers Chromium already promoted back to nice 0.
         self.saved_bg_renderer_nice
             .retain(|k, _| !parse_pid_start_key(k).is_some_and(|(p, _)| promoted.contains(&p)));
@@ -5171,7 +5206,9 @@ impl Governor {
     }
 
     pub fn has_bg_renderers(&self) -> bool {
-        !self.saved_bg_renderer_uclamp_tids.is_empty() || !self.saved_bg_renderer_nice.is_empty()
+        !self.saved_bg_renderer_uclamp_tids.is_empty()
+            || !self.saved_bg_renderer_nice.is_empty()
+            || (!self.last_bg_renderer_pids.is_empty() && !self.saved_timerslack_tids.is_empty())
     }
 
     pub fn is_cpu_busy(&self) -> bool {
@@ -5423,6 +5460,26 @@ impl Governor {
         let session_boost_mode = pref_str("govSessionBoost", "auto");
         let rules = mem_rules();
         let scx_on = sched_ext_active();
+        {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            mode.hash(&mut h);
+            (proactive_swp >= 1024).hash(&mut h);
+            reclaim_on.hash(&mut h);
+            app_nap_on.hash(&mut h);
+            lab.io_qos.hash(&mut h);
+            lab.frame_guard.hash(&mut h);
+            lab.focus_boost.hash(&mut h);
+            lab.timerslack.hash(&mut h);
+            session_boost_mode.hash(&mut h);
+            scx_on.hash(&mut h);
+            rules.hash(&mut h);
+            let fp = h.finish();
+            if self.last_prefs_fp != Some(fp) {
+                self.last_prefs_fp = Some(fp);
+                self.force_scan = true;
+            }
+        }
         let p = self.profile.tuned(&mode, swp, proactive_swp);
         // Use the higher of 10 s avg10 and instantaneous PSI stall rate so
         // sudden stalls escalate without waiting for the 10 s moving average.
@@ -5514,9 +5571,7 @@ impl Governor {
             && self.saved_cpu.is_empty()
             && self.saved_cpu_idle.is_empty()
             && self.saved_uclamp.is_empty()
-            && self.saved_timerslack_tids.is_empty()
-            && self.saved_bg_renderer_uclamp_tids.is_empty()
-            && self.saved_bg_renderer_nice.is_empty()
+            && self.only_bg_renderer_timerslack()
             && self.lab.io_qos_count() == 0
             && !self.lab.focus_boost_active;
         if can_skip_calm {
@@ -5930,6 +5985,7 @@ impl Governor {
         self.apply_timerslack(&slack_targets);
         // Rootless per-TID E-core uclamp_max + deepened nice (+5 -> +10) on Chromium
         // background renderers (works both on hybrid P+E and homogeneous x86 CPUs).
+        self.last_bg_renderer_pids = bg_renderer_targets.keys().copied().collect();
         let bg_uclamp = if scx_on || !app_nap_on { None } else { bg_renderer_uclamp_max_units(ecore) };
         self.sync_bg_renderer_uclamp(&bg_renderer_targets, bg_uclamp);
         self.sync_bg_renderer_nice(&bg_renderer_targets, !scx_on && app_nap_on);
@@ -7162,6 +7218,7 @@ impl Governor {
         v["saved_focus_uclamp_tids"] = saved_tids_json(&self.saved_focus_uclamp_tids);
         v["saved_focus_slice_tids"] = saved_slack_json(&self.saved_focus_slice_tids);
         v["saved_bg_renderer_uclamp_tids"] = saved_tids_json(&self.saved_bg_renderer_uclamp_tids);
+        v["saved_bg_renderer_nice"] = saved_nice_json(&self.saved_bg_renderer_nice);
         v["saved_ctrl"] = ctrl_json(&self.saved_ctrl);
         self.lab.write_into(&mut v);
         write_state(&v)
@@ -7244,14 +7301,30 @@ impl Governor {
             *g = Some(live_status);
         }
         // Structural dedup key strips volatile float tails (`io_psi_some10`,
-        // `refault_mb_s`, `stall_ms_5m`) so calm float decay doesn't rewrite
-        // `governor.json` 30 times/min. Flush immediately on structural change
-        // or external file mutation, and at most every 30 s for volatile-only drift.
-        let mut structural = v.clone();
-        structural["io_psi_some10"] = Value::Null;
-        structural["refault_mb_s"] = Value::Null;
-        structural["stall_ms_5m"] = Value::Null;
-        let struct_key = structural.to_string();
+        // `refault_mb_s`, `stall_ms_5m`) in-place (zero deep clone) so calm float
+        // decay doesn't rewrite `governor.json` 30 times/min. Flush immediately on
+        // structural change or external file mutation, and at most every 30 s.
+        let (orig_io_psi, orig_refault, orig_stall) = if let Value::Object(obj) = &mut v {
+            (
+                obj.insert("io_psi_some10".into(), Value::Null),
+                obj.insert("refault_mb_s".into(), Value::Null),
+                obj.insert("stall_ms_5m".into(), Value::Null),
+            )
+        } else {
+            (None, None, None)
+        };
+        let struct_key = v.to_string();
+        if let Value::Object(obj) = &mut v {
+            if let Some(val) = orig_io_psi {
+                obj.insert("io_psi_some10".into(), val);
+            }
+            if let Some(val) = orig_refault {
+                obj.insert("refault_mb_s".into(), val);
+            }
+            if let Some(val) = orig_stall {
+                obj.insert("stall_ms_5m".into(), val);
+            }
+        }
         let struct_changed = struct_key != *self.last_status_json.borrow();
         let rt_dir = runtime();
         let ext_changed = !struct_changed
@@ -9974,5 +10047,26 @@ mod lab_tests {
         assert_eq!(v["root_io_sched"].as_str(), Some(""));
         assert_eq!(v["io_max_count"].as_u64(), Some(4096));
         assert!(v["sched_ext_ops"].is_null() && v["frame_guard_reason"].is_null());
+    }
+
+    #[test]
+    fn calm_skip_allows_bg_renderer_timerslack_only() {
+        let mut g = Governor::new();
+        g.saved_timerslack_tids.clear();
+        g.last_bg_renderer_pids.clear();
+        assert!(g.only_bg_renderer_timerslack());
+
+        // Background Chromium renderer PID in last_bg_renderer_pids -> calm skip allowed.
+        g.last_bg_renderer_pids.insert(4242);
+        g.saved_timerslack_tids.insert("4242:4243:100".into(), (50_000, 100_000_000));
+        assert!(g.only_bg_renderer_timerslack());
+
+        // Adding a non-bg-renderer napped scope PID -> calm skip MUST be blocked.
+        g.saved_timerslack_tids.insert("9999:9999:200".into(), (50_000, 100_000_000));
+        assert!(!g.only_bg_renderer_timerslack());
+
+        // Removing the napped scope PID restores calm skip eligibility.
+        g.saved_timerslack_tids.remove("9999:9999:200");
+        assert!(g.only_bg_renderer_timerslack());
     }
 }

@@ -2823,7 +2823,7 @@ BarWidget {
   }
   Timer {
     id: streamWatchdog
-    interval: 10000
+    interval: 13000
     repeat: false
     onTriggered: root.streamAlive = false
   }
