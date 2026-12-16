@@ -1378,6 +1378,31 @@ BarWidget {
     property bool muted: false
     property int paintTick: root ? root.sparkPaintTick : 0
     property bool _flatZero: true
+    signal clicked()
+
+    Rectangle {
+      anchors.fill: parent
+      anchors.margins: -2
+      radius: 4
+      color: rsMa.containsMouse
+             ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.14)
+             : "transparent"
+      border.color: rsMa.containsMouse
+                    ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.50)
+                    : "transparent"
+      border.width: 1
+    }
+    MouseArea {
+      id: rsMa
+      anchors.fill: parent
+      anchors.margins: -2
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: function(me) {
+        me.accepted = true
+        rs.clicked()
+      }
+    }
 
     onSdChanged: {
       var flat = !!(sd && sd.length >= 24)
@@ -1882,11 +1907,25 @@ BarWidget {
   readonly property int ramColW: 66
   property string filterText: ""
   property string quickFilter: "all"
-  onFilterTextChanged: root.applyView()
+  property var searchBg: []
+  property var searchSys: []
+  property string _lastSearchQ: ""
+  onFilterTextChanged: {
+    var q = root.filterText.trim()
+    if (q === "") {
+      searchDebounce.stop()
+      root.searchBg = []
+      root.searchSys = []
+      root._lastSearchQ = ""
+    } else {
+      searchDebounce.restart()
+    }
+    root.applyView()
+  }
   onQuickFilterChanged: root.applyView()
   function rowMatches(r) {
     var q = root.filterText.trim().toLowerCase()
-    if (q !== "" && (r.name + " " + (r.title || "") + " " + r.pid).toLowerCase().indexOf(q) < 0)
+    if (q !== "" && (r.name + " " + (r.title || "") + " " + (r.unit || "") + " " + (r.cmdline || "") + " " + r.pid).toLowerCase().indexOf(q) < 0)
       return false
     if (root.quickFilter === "paused") return !!r.frozen
     if (root.quickFilter === "cpu") return cpuVal(r.hkey || r.unit, r.pid) >= 5
@@ -1896,12 +1935,222 @@ BarWidget {
   property var allApps: []
   property var allBackground: []
   property var allSystem: []
+  function fmtMemRow(row) {
+    var gpu = Number(row.gpu_mb) || 0
+    var kb = Number(row.rss_kb) || 0
+    if (kb > 0 && gpu === 0 && kb < 10240) {
+      return kb < 1024 ? (Math.round(kb) + "K") : ((kb / 1024).toFixed(1) + "M")
+    }
+    return root.fmtMem((row.rss_mb || 0) + gpu)
+  }
   function applyView() {
     root.apps = root.sortRows(root.allApps.filter(root.rowMatches))
     root.reconcileApps(root.apps)
-    root.background = root.sortRows(root.allBackground.filter(root.rowMatches))
+    var q = root.filterText.trim()
+    var bgPool = root.allBackground
+    var sysPool = root.allSystem
+    if (q !== "") {
+      var seenBg = {}
+      var mergedBg = []
+      for (var i = 0; i < bgPool.length; i++) {
+        seenBg[bgPool[i].name] = true
+        mergedBg.push(bgPool[i])
+      }
+      for (var j = 0; j < root.searchBg.length; j++) {
+        var sb = root.searchBg[j]
+        if (sb && !seenBg[sb.name]) { seenBg[sb.name] = true; mergedBg.push(sb) }
+      }
+      bgPool = mergedBg
+      var seenSys = {}
+      var mergedSys = []
+      for (var k = 0; k < sysPool.length; k++) {
+        seenSys[sysPool[k].name] = true
+        mergedSys.push(sysPool[k])
+      }
+      for (var m = 0; m < root.searchSys.length; m++) {
+        var ss = root.searchSys[m]
+        if (ss && !seenSys[ss.name]) { seenSys[ss.name] = true; mergedSys.push(ss) }
+      }
+      sysPool = mergedSys
+    }
+    root.background = root.sortRows(bgPool.filter(root.rowMatches))
     root.system = root.quickFilter === "all" || root.quickFilter === "ram"
-                  ? root.allSystem.filter(root.rowMatches) : []
+                  ? sysPool.filter(root.rowMatches) : []
+  }
+
+  // Deep process search (finds even tiny <30 MiB or protected processes like omarchy-ambient)
+  Timer {
+    id: searchDebounce
+    interval: 180
+    onTriggered: root.runDeepSearch()
+  }
+  Timer {
+    id: searchRefreshTimer
+    interval: 2000
+    repeat: true
+    running: root.popupOpen && !root.prefsOpen && root.activeTab === "processes"
+             && !root.inspectorOpen && root.filterText.trim() !== ""
+    onTriggered: root.runDeepSearch()
+  }
+  function runDeepSearch() {
+    var q = root.filterText.trim()
+    if (q === "" || !root.engineReady || searchProc.running) return
+    root._lastSearchQ = q
+    searchProc.command = root.capped(262144, 4, [root.binPath, "search", q.slice(0, 128)])
+    searchProc.running = true
+  }
+  Process {
+    id: searchProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root.filterText.trim() !== root._lastSearchQ) return
+        try {
+          var d = JSON.parse(root.clip(text, 262144) || "{}")
+          root.searchBg = Array.isArray(d.background) ? d.background : []
+          root.searchSys = Array.isArray(d.system) ? d.system : []
+          root.applyView()
+        } catch (e) {}
+      }
+    }
+  }
+
+  // --- Detailed live Process Inspector (clicked sparkline / I key) ----------
+  property bool inspectorOpen: false
+  property var inspectTarget: null
+  property var inspectDetail: null
+  property var inspectHistory: []
+  property var inspectMemberCpu: ({})
+  property real inspectLiveCpu: 0
+  property real inspectLiveReadKbs: 0
+  property real inspectLiveWriteKbs: 0
+  property real inspectLiveCtxtRate: 0
+  property bool inspectAlive: true
+  property var _prevInspect: null
+
+  function openInspector(row) {
+    if (!row || !(row.pid > 0)) return
+    var hkey = row.hkey || row.unit || ("pid" + row.pid)
+    root.inspectTarget = {
+      pid: row.pid,
+      start: row.start || 0,
+      name: row.name || "",
+      hkey: hkey,
+      canFocus: !!(row.windows && row.windows > 0)
+    }
+    // Pre-seed history from the daemon's 4-minute ring if available
+    var seed = []
+    var ha = (root.hist && root.hist.apps) ? (root.hist.apps[hkey] || root.hist.apps["pid" + row.pid]) : null
+    if (ha && Array.isArray(ha.cpu) && ha.cpu.length > 0) {
+      var n = ha.cpu.length
+      var startIdx = Math.max(0, n - 90)
+      for (var i = startIdx; i < n; i++) {
+        seed.push({
+          ts: 0,
+          cpu: Number(ha.cpu[i]) || 0,
+          pssMb: (ha.rss && i < ha.rss.length) ? (Number(ha.rss[i]) || 0) : (Number(row.rss_mb) || 0),
+          rssMb: (ha.rss && i < ha.rss.length) ? (Number(ha.rss[i]) || 0) : (Number(row.rss_mb) || 0),
+          gpuMb: Number(row.gpu_mb) || 0,
+          readKbs: 0,
+          writeKbs: 0
+        })
+      }
+    }
+    root.inspectHistory = seed
+    root.inspectDetail = null
+    root.inspectMemberCpu = ({})
+    root.inspectLiveCpu = seed.length > 0 ? seed[seed.length - 1].cpu : root.cpuVal(hkey, row.pid)
+    root.inspectLiveReadKbs = 0
+    root.inspectLiveWriteKbs = 0
+    root.inspectLiveCtxtRate = 0
+    root.inspectAlive = true
+    root._prevInspect = null
+    root.inspectorOpen = true
+    root.pollInspect()
+  }
+  function closeInspector() {
+    root.inspectorOpen = false
+    inspectTimer.stop()
+  }
+  function pollInspect() {
+    if (!root.engineReady || !root.inspectTarget || inspectProc.running) return
+    inspectProc.command = root.capped(262144, 4, [root.binPath, "inspect", root.tok(root.inspectTarget)])
+    inspectProc.running = true
+  }
+  Timer {
+    id: inspectTimer
+    interval: 1000
+    repeat: true
+    running: root.popupOpen && !root.prefsOpen && root.activeTab === "processes"
+             && root.inspectorOpen && root.inspectTarget !== null && root.inspectAlive
+    onTriggered: root.pollInspect()
+  }
+  Process {
+    id: inspectProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (!root.inspectorOpen) return
+        try {
+          var d = JSON.parse(root.clip(text, 262144) || "{}")
+          if (!d || d.ok !== true) {
+            root.inspectAlive = false
+            return
+          }
+          var prev = root._prevInspect
+          var cpuPct = root.inspectLiveCpu
+          var rKbs = 0, wKbs = 0, ctxRate = 0
+          var mCpu = ({})
+          if (prev && prev.pid === d.pid && d.total_jiffies > prev.total_jiffies) {
+            var dSys = d.total_jiffies - prev.total_jiffies
+            var dProc = Math.max(0, (d.cpu_jiffies || 0) - (prev.cpu_jiffies || 0))
+            cpuPct = Math.max(0, Math.min(100, (dProc * 100.0) / dSys))
+            var dtS = Math.max(0.2, ((d.ts_ms || 0) - (prev.ts_ms || 0)) / 1000.0)
+            if (d.io_read_bytes !== null && prev.io_read_bytes !== null) {
+              rKbs = Math.max(0, (d.io_read_bytes - prev.io_read_bytes) / 1024.0 / dtS)
+              wKbs = Math.max(0, (d.io_write_bytes - prev.io_write_bytes) / 1024.0 / dtS)
+            }
+            var prevCtxt = (prev.voluntary_ctxt || 0) + (prev.nonvoluntary_ctxt || 0)
+            var curCtxt = (d.voluntary_ctxt || 0) + (d.nonvoluntary_ctxt || 0)
+            ctxRate = Math.max(0, (curCtxt - prevCtxt) / dtS)
+            if (Array.isArray(d.members) && prev._mJiff) {
+              for (var i = 0; i < d.members.length; i++) {
+                var m = d.members[i]
+                var pj = prev._mJiff[m.pid]
+                if (pj !== undefined) {
+                  var dm = Math.max(0, (m.cpu_jiffies || 0) - pj)
+                  mCpu[m.pid] = Math.max(0, Math.min(100, (dm * 100.0) / dSys))
+                }
+              }
+            }
+          }
+          var mj = ({})
+          if (Array.isArray(d.members)) {
+            for (var k = 0; k < d.members.length; k++) mj[d.members[k].pid] = d.members[k].cpu_jiffies || 0
+          }
+          d._mJiff = mj
+          root._prevInspect = d
+          root.inspectDetail = d
+          root.inspectLiveCpu = cpuPct
+          root.inspectLiveReadKbs = rKbs
+          root.inspectLiveWriteKbs = wKbs
+          root.inspectLiveCtxtRate = ctxRate
+          root.inspectMemberCpu = mCpu
+          var nextHist = root.inspectHistory.slice()
+          nextHist.push({
+            ts: d.ts_ms || 0,
+            cpu: cpuPct,
+            pssMb: (Number(d.pss_kb) || 0) / 1024.0,
+            rssMb: (Number(d.rss_kb) || 0) / 1024.0,
+            gpuMb: Number(d.gpu_mb) || 0,
+            readKbs: rKbs,
+            writeKbs: wKbs
+          })
+          if (nextHist.length > 180) nextHist = nextHist.slice(nextHist.length - 180)
+          root.inspectHistory = nextHist
+        } catch (e) {}
+      }
+    }
   }
 
   // App icons from the desktop entries (window class first, then the
@@ -2431,9 +2680,15 @@ BarWidget {
   function handleCardKey(ev) {
     if (root.isSuperKey(ev.key)) { root.superHeld = true; return }
     if (ev.key === Qt.Key_K) { root.killByClick(); ev.accepted = true; return }
-    if (ev.key === Qt.Key_Slash && !root.prefsOpen && root.activeTab === "processes") { searchField.forceActiveFocus(); ev.accepted = true; return }
+    if (ev.key === Qt.Key_Slash && !root.prefsOpen && !root.inspectorOpen && root.activeTab === "processes") { searchField.forceActiveFocus(); ev.accepted = true; return }
+    if (ev.key === Qt.Key_I && !root.prefsOpen && !root.inspectorOpen && root.activeTab === "processes") {
+      var curRow = root.selIdx >= 0 && root.selIdx < root.apps.length ? root.apps[root.selIdx]
+                 : (root.selIdx >= root.apps.length && (root.selIdx - root.apps.length) < root.background.length ? root.background[root.selIdx - root.apps.length] : null)
+      if (curRow) { root.openInspector(curRow); ev.accepted = true; return }
+    }
     if (ev.key === Qt.Key_Escape) {
       if (root.prefsOpen) { Shared.setPrefsOpen(false) }
+      else if (root.inspectorOpen) { root.closeInspector() }
       else if (root.monitorsDrawerOpen) { root.monitorsDrawerOpen = false; root.selMonIdx = -1 }
       else { root.closePopup() }
       ev.accepted = true; return
@@ -5446,9 +5701,45 @@ BarWidget {
           trFn: function(k) { return root.tr(k) }
         }
 
+        // Detailed live Process Inspector (shown when a row sparkline is clicked).
+        ProcessDetailView {
+          id: procDetailView
+          visible: !root.prefsOpen && root.activeTab === "processes" && root.inspectorOpen
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          detail: root.inspectDetail
+          history: root.inspectHistory
+          memberCpu: root.inspectMemberCpu
+          liveCpuPct: root.inspectLiveCpu
+          liveReadKbs: root.inspectLiveReadKbs
+          liveWriteKbs: root.inspectLiveWriteKbs
+          liveCtxtRate: root.inspectLiveCtxtRate
+          alive: root.inspectAlive
+          canFocus: !!(root.inspectTarget && root.inspectTarget.canFocus)
+          textColor: Color.popups.text
+          accentColor: Color.accent
+          warnColor: Color.warning
+          critColor: Color.urgent
+          bgColor: Color.popups.background
+          borderColor: Color.popups.border
+          fontFamily: Style.font.family
+          iconFamily: root.iconFont
+          cornerRadius: Style.cornerRadius
+          bodySize: Style.font.body
+          captionSize: Style.font.caption
+          trFn: function(k) { return root.tr(k) }
+          fmtMemFn: function(mb) { return root.fmtMem(mb) }
+          onBackRequested: root.closeInspector()
+          onActionRequested: function(verb, obj) {
+            if (!obj) return
+            root.action(verb, obj)
+            Qt.callLater(function() { root.pollInspect() })
+          }
+        }
+
         // Search + segmented quick filters, then the column titles.
         RowLayout {
-          visible: !root.prefsOpen && root.activeTab === "processes"
+          visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen
           Layout.fillWidth: true
           Layout.fillHeight: false
           spacing: Style.space(6)
@@ -5592,7 +5883,7 @@ BarWidget {
           }
         }
         RowLayout {
-          visible: !root.prefsOpen && root.activeTab === "processes"
+          visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen
           Layout.fillWidth: true
           Layout.fillHeight: false
           Layout.leftMargin: Style.space(8)
@@ -5613,7 +5904,7 @@ BarWidget {
         // each 2s poll — and it scrolls natively.
         ListView {
           id: listFlick
-          visible: !root.prefsOpen && root.activeTab === "processes"
+          visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen
           Layout.fillWidth: true
           Layout.fillHeight: true
           Layout.minimumHeight: 110
@@ -5638,7 +5929,7 @@ BarWidget {
             width: listFlick.width
             // An invisible header still takes its height in a ListView.
             height: visible ? implicitHeight + Style.space(6) : 0
-            visible: root.apps.length === 0 && root.engineReady
+            visible: root.apps.length === 0 && root.background.length === 0 && root.system.length === 0 && root.engineReady
             text: root.filterText !== "" || root.quickFilter !== "all" ? root.tr("noMatch") : root.tr("noApps")
             color: Qt.darker(Color.popups.text, 1.4)
             font.family: Style.font.family
@@ -5809,11 +6100,12 @@ BarWidget {
                       }
                     }
 
-                    // Per-row smooth CPU sparkline (shared 2s glide clock).
+                    // Per-row smooth CPU sparkline (click to open deep Process Inspector).
                     RowSparkline {
                       id: sparkCanvas
                       sd: root.sparkFor(app.unit, app.pid, 24 + root.sparkShiftSteps)
                       muted: app.frozen
+                      onClicked: root.openInspector(app)
                     }
 
                     ValueCell {
@@ -5821,6 +6113,11 @@ BarWidget {
                       property real v: root.cpuVal(app.unit, app.pid)
                       text: root.cpuFor(app.unit, app.pid) || "—"
                       color: app.frozen ? root.dimText(0.45) : root.cpuColor(v)
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: function(me) { me.accepted = true; root.openInspector(app) }
+                      }
                     }
                     ValueCell {
                       cellWidth: root.ramColW
@@ -6036,7 +6333,9 @@ BarWidget {
                       width: parent.width
                       visible: text !== ""
                       text: (bg.procs > 1 ? bg.procs + " " + root.tr("procs") : "")
-                            + (bg.procs > 1 && bg.swap_mb > 0 ? "  ·  " : "")
+                            + (bg.procs > 1 && bg.unit ? "  ·  " : "")
+                            + (bg.unit ? bg.unit : "")
+                            + ((bg.procs > 1 || bg.unit) && bg.swap_mb > 0 ? "  ·  " : "")
                             + (bg.swap_mb > 0 ? "swap " + root.fmtMem(bg.swap_mb) : "")
                       color: root.dimText(0.55)
                       font.family: Style.font.family
@@ -6044,33 +6343,46 @@ BarWidget {
                       elide: Text.ElideRight
                     }
                   }
-                  // Same smooth sparkline as the windowed rows.
+                  // Same smooth sparkline as the windowed rows (click to inspect).
                   RowSparkline {
                     sd: root.sparkFor(bg.hkey, bg.pid, 24 + root.sparkShiftSteps)
                     muted: bg.frozen
+                    onClicked: root.openInspector(bg)
                   }
                   ValueCell {
                     cellWidth: root.cpuColW
                     property real v: root.cpuVal(bg.hkey, bg.pid)
                     text: root.cpuFor(bg.hkey, bg.pid) || "—"
                     color: bg.frozen ? root.dimText(0.45) : root.cpuColor(v)
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: function(me) { me.accepted = true; root.openInspector(bg) }
+                    }
                   }
                   ValueCell {
                     cellWidth: root.ramColW
-                    text: root.fmtMem(bg.rss_mb || 0)
-                    color: bg.frozen ? root.dimText(0.45) : root.memColor(bg.rss_mb || 0)
+                    text: root.fmtMemRow(bg)
+                    color: bg.frozen ? root.dimText(0.45) : root.memColor((bg.rss_mb || 0) + (bg.gpu_mb || 0))
                     font.bold: true
                   }
-                  // Pause (scope or signal fallback) + kill, on every row.
+                  // Pause (scope or signal fallback) + kill, hidden on protected daemons found via search.
                   RowBtn {
+                    visible: !bg.protected
                     glyph: bg.frozen ? "\uDB81\uDC0A" : "\uDB80\uDFE4"
                     accent: bg.frozen
                     onClicked: root.action(bg.frozen ? "thaw" : "freeze", bg)
                   }
                   RowBtn {
+                    visible: !bg.protected
                     glyph: "\uDB80\uDD56"
                     danger: true
                     onClicked: root.action("kill", bg)
+                  }
+                  Item {
+                    visible: !!bg.protected
+                    Layout.preferredWidth: 44 + Style.space(8)
+                    height: 1
                   }
                 }
               }
@@ -6133,19 +6445,25 @@ BarWidget {
                     font.pixelSize: Style.font.caption
                     elide: Text.ElideRight
                   }
-                  // Muted smooth sparkline + CPU%: informational, like the row.
+                  // Muted smooth sparkline + CPU%: informational, clickable to inspect.
                   RowSparkline {
                     sd: root.sparkFor(sys.hkey, sys.pid, 24 + root.sparkShiftSteps)
                     muted: true
+                    onClicked: root.openInspector(sys)
                   }
                   ValueCell {
                     cellWidth: root.cpuColW
                     text: root.cpuFor(sys.hkey, sys.pid) || "—"
                     color: Qt.darker(Color.popups.text, 1.6)
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: function(me) { me.accepted = true; root.openInspector(sys) }
+                    }
                   }
                   ValueCell {
                     cellWidth: root.ramColW
-                    text: root.fmtMem(sys.rss_mb || 0)
+                    text: root.fmtMemRow(sys)
                     color: Qt.darker(Color.popups.text, 1.6)
                   }
                   // Same width as the action buttons of the rows above.
@@ -6161,7 +6479,7 @@ BarWidget {
           id: activitySection
           Layout.fillWidth: true
           spacing: Style.space(4)
-          visible: root.pref("showGraphs", true) && !root.prefsOpen && root.activeTab === "processes" && popupWin.height >= 460
+          visible: root.pref("showGraphs", true) && !root.prefsOpen && !root.inspectorOpen && root.activeTab === "processes" && popupWin.height >= 460
 
           RowLayout {
             width: parent.width

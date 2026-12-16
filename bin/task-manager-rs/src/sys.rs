@@ -266,6 +266,18 @@ pub fn page_size() -> u64 {
     }
 }
 
+/// Kernel clock ticks per second (`_SC_CLK_TCK`, typically 100 on Linux).
+pub fn clk_tck() -> u64 {
+    const SC_CLK_TCK: c_int = 2;
+    // SAFETY: sysconf takes no pointers and only reads process constants.
+    let n = unsafe { sysconf(SC_CLK_TCK) };
+    if n > 0 {
+        n as u64
+    } else {
+        100
+    }
+}
+
 pub fn uid() -> u32 {
     unsafe { getuid() }
 }

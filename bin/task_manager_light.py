@@ -3115,6 +3115,447 @@ def cmd_procs(t):
     out(rows)
 
 
+def _read_cmdline_clean(pid, cap=320):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            raw = f.read(4096)
+    except OSError:
+        return ""
+    chars = []
+    prev_sp = True
+    for b in raw:
+        if b in (0, 10, 13, 9):
+            ch = " "
+        elif 0x20 <= b != 0x7F:
+            ch = chr(b)
+        else:
+            continue
+        if ch == " ":
+            if prev_sp:
+                continue
+            prev_sp = True
+        else:
+            prev_sp = False
+        chars.append(ch)
+        if len(chars) >= cap:
+            break
+    return "".join(chars).rstrip()
+
+
+def _parse_stat_detail(text):
+    rp = text.rfind(")")
+    if rp < 0 or rp + 2 > len(text):
+        return None
+    parts = text[rp + 2:].split()
+    if len(parts) < 20:
+        return None
+    st = parts[0][0] if parts[0] and parts[0][0].isalpha() else "?"
+    def _u(idx):
+        try:
+            return int(parts[idx])
+        except ValueError:
+            return 0
+    # parts[0]=state, [1]=ppid, [7]=minflt, [9]=majflt, [11]=utime, [12]=stime,
+    # [16]=nice, [17]=num_threads, [19]=starttime
+    return (st, _u(1), _u(7), _u(9), _u(11), _u(12), _u(16), _u(17), _u(19))
+
+
+def _parse_smaps_detail(text):
+    pss = None
+    pc = pd = sc = sd = sp = 0
+    for line in text.splitlines():
+        for prefix, slot in (("Pss:", 0), ("Private_Clean:", 1), ("Private_Dirty:", 2),
+                             ("Shared_Clean:", 3), ("Shared_Dirty:", 4), ("SwapPss:", 5)):
+            if line.startswith(prefix):
+                toks = line[len(prefix):].split()
+                if toks:
+                    try:
+                        val = int(toks[0])
+                    except ValueError:
+                        val = 0
+                    if slot == 0: pss = val
+                    elif slot == 1: pc = val
+                    elif slot == 2: pd = val
+                    elif slot == 3: sc = val
+                    elif slot == 4: sd = val
+                    elif slot == 5: sp = val
+                break
+    if pss is None:
+        return None
+    return (pss, pc + pd, sc + sd, sp)
+
+
+def _parse_status_detail(text):
+    vals = {"VmRSS:": 0, "VmSwap:": 0, "RssAnon:": 0, "RssFile:": 0, "RssShmem:": 0,
+            "voluntary_ctxt_switches:": 0, "nonvoluntary_ctxt_switches:": 0}
+    for line in text.splitlines():
+        for k in vals:
+            if line.startswith(k):
+                toks = line[len(k):].split()
+                if toks:
+                    try:
+                        vals[k] = int(toks[0])
+                    except ValueError:
+                        pass
+                break
+    return (vals["VmRSS:"], vals["VmSwap:"], vals["RssAnon:"], vals["RssFile:"],
+            vals["RssShmem:"], vals["voluntary_ctxt_switches:"], vals["nonvoluntary_ctxt_switches:"])
+
+
+def _read_io_detail(pid):
+    text = read_trim("/proc/%d/io" % pid, CAP_STATUS)
+    if not text:
+        return None
+    vals = {"rchar:": 0, "wchar:": 0, "syscr:": 0, "syscw:": 0, "read_bytes:": 0, "write_bytes:": 0}
+    for line in text.splitlines():
+        for k in vals:
+            if line.startswith(k):
+                toks = line[len(k):].split()
+                if toks:
+                    try:
+                        vals[k] = int(toks[0])
+                    except ValueError:
+                        pass
+                break
+    return (vals["rchar:"], vals["wchar:"], vals["syscr:"], vals["syscw:"],
+            vals["read_bytes:"], vals["write_bytes:"])
+
+
+def _fd_count(pid):
+    try:
+        it = os.scandir("/proc/%d/fd" % pid)
+    except OSError:
+        return None
+    n = 0
+    with it:
+        for _ in it:
+            n += 1
+            if n >= 8192:
+                break
+    return n
+
+
+def _is_dedicated_unit(unit):
+    return (
+        (unit.endswith(".service") or unit.endswith(".scope"))
+        and not unit.startswith("session-")
+        and not unit.startswith("user@")
+        and unit != "init.scope"
+    )
+
+
+def _is_protected_comm(name):
+    return name in EXCLUDE_COMMS or name in PROTECT_COMMS
+
+
+def cmd_search(raw_query):
+    q = (raw_query or "").strip()[:128].lower()
+    if not q:
+        out({"background": [], "system": []})
+        return
+    uid = os.getuid()
+    self_pid = os.getpid()
+    by_pid = group_by_pid(clients(monitors()))
+    windowed_comms = {comm(p) for p in by_pid if comm(p) not in EXCLUDE_COMMS}
+    marks = marker_pids()
+    our_units = marker_units()
+
+    bg_groups = {}
+    sys_groups = {}
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        out({"background": [], "system": []})
+        return
+    for e in entries:
+        if not e.name.isdigit():
+            continue
+        pid = int(e.name)
+        if pid == self_pid or any(pid == wp for wp in by_pid):
+            continue
+        try:
+            st = os.stat(e.path)
+        except OSError:
+            continue
+        owned = st.st_uid == uid
+        c = comm(pid)
+        if owned and c in windowed_comms:
+            continue
+        matched = (q in c.lower()) or (q in e.name)
+        cg = proc_cgroup(pid)
+        unit = cg[1] if cg else ""
+        if not matched and unit and q in unit.lower():
+            matched = True
+        cmdl = ""
+        if not matched:
+            cmdl = _read_cmdline_clean(pid, 320)
+            if q in cmdl.lower():
+                matched = True
+        if not matched:
+            continue
+        if not cmdl:
+            cmdl = _read_cmdline_clean(pid, 320)
+        txt = read_trim("/proc/%d/status" % pid, CAP_STATUS) or ""
+        r, s, _ = parse_status_kb(txt)
+        target_map = bg_groups if owned else sys_groups
+        g = target_map.get(c)
+        if g is None:
+            g = [0, 0, [], "", ""]
+            target_map[c] = g
+        g[0] += r
+        g[1] += s
+        g[2].append(pid)
+        if not g[3] or len(cmdl) > len(g[3]):
+            g[3] = cmdl
+        if not g[4] and unit:
+            g[4] = unit
+
+    bg_rows = []
+    for name, (rkb, skb, pids, cmdl, unit_hint) in bg_groups.items():
+        biggest = max(pids, key=rss_kb)
+        cg_info = proc_cgroup(biggest)
+        prot = _is_protected_comm(name)
+        if cg_info and not prot and scope_safe_to_freeze(cg_info[0], cg_info[1]):
+            mechanism = "scope"
+            unit = cg_info[1]
+            frozen = scope_frozen(cg_info[0]) or (unit in our_units)
+        else:
+            mechanism = "none" if prot else "signal"
+            unit = cg_info[1] if cg_info else unit_hint
+            frozen = (not prot) and (biggest in marks) and pid_stopped(biggest)
+        drm_kb = drm_family_kb(pids)
+        pss_kb = family_mem_kb(pids, drm_kb)
+        bg_rows.append((pss_kb + drm_kb + skb, {
+            "name": cap_str(name),
+            "hkey": "bg:" + cap_str(name),
+            "rss_mb": pss_kb // 1024,
+            "rss_kb": pss_kb,
+            "swap_mb": skb // 1024,
+            "gpu_mb": drm_kb // 1024,
+            "procs": len(pids),
+            "pid": biggest,
+            "start": start_time(biggest) or 0,
+            "unit": cap_str(unit),
+            "mechanism": mechanism,
+            "frozen": bool(frozen),
+            "protected": bool(prot),
+            "cmdline": cmdl[:240],
+        }))
+    bg_rows.sort(key=lambda x: -x[0])
+
+    sys_rows = []
+    for name, (rkb, skb, pids, cmdl, unit_hint) in sys_groups.items():
+        biggest = max(pids, key=rss_kb)
+        sys_rows.append((rkb + skb, {
+            "name": cap_str(name),
+            "hkey": "sys:" + cap_str(name),
+            "rss_mb": rkb // 1024,
+            "rss_kb": rkb,
+            "swap_mb": skb // 1024,
+            "procs": len(pids),
+            "pid": biggest,
+            "start": start_time(biggest) or 0,
+            "unit": cap_str(unit_hint),
+            "protected": True,
+            "cmdline": cmdl[:240],
+        }))
+    sys_rows.sort(key=lambda x: -x[0])
+    out({"background": [r for _, r in bg_rows[:40]], "system": [r for _, r in sys_rows[:20]]})
+
+
+def cmd_inspect(t):
+    pid, want_start = t
+    try:
+        md = os.stat("/proc/%d" % pid)
+    except OSError:
+        out({"ok": False})
+        return
+    live_start = start_time(pid) or 0
+    if want_start is not None and (live_start == 0 or live_start != want_start):
+        out({"ok": False})
+        return
+    my_uid = os.getuid()
+    proc_uid = md.st_uid
+    owned = proc_uid == my_uid
+    lead_comm = comm(pid)
+    cg_info = proc_cgroup(pid)
+    cgpath, unit = cg_info if cg_info else ("", "")
+
+    member_set = {pid}
+    if unit and _is_dedicated_unit(unit):
+        u_pids = unit_procs_opt(cgpath)
+        if u_pids:
+            for p in u_pids[:512]:
+                member_set.add(p)
+    if owned:
+        for p in comm_family(pid)[:512]:
+            member_set.add(p)
+    else:
+        try:
+            for e in os.scandir("/proc"):
+                if len(member_set) >= 512:
+                    break
+                if not e.name.isdigit():
+                    continue
+                p = int(e.name)
+                try:
+                    if os.stat(e.path).st_uid == proc_uid and comm(p) == lead_comm:
+                        member_set.add(p)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    members = sorted(member_set)
+    drm_by_pid = drm_per_pid_kb(members)
+
+    _, total_jiffies, _ = cpu_times()
+    clk = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    if not clk or clk <= 0:
+        clk = 100
+    ncpu = os.cpu_count() or 1
+    ts_ms = int(time.time() * 1000)
+    up_txt = read_trim("/proc/uptime", 256) or ""
+    try:
+        sys_uptime_s = float(up_txt.split()[0]) if up_txt else 0.0
+    except ValueError:
+        sys_uptime_s = 0.0
+
+    lead_stat_txt = read_trim("/proc/%d/stat" % pid, CAP_STATUS) or ""
+    lead_sd = _parse_stat_detail(lead_stat_txt)
+    lead_state = lead_sd[0] if lead_sd else "?"
+    lead_ppid = lead_sd[1] if lead_sd else 0
+    lead_nice = lead_sd[6] if lead_sd else 0
+    uptime_s = int(max(0.0, sys_uptime_s - (live_start / float(clk)))) if live_start > 0 else 0
+
+    try:
+        exe = os.readlink("/proc/%d/exe" % pid)[:256]
+    except OSError:
+        exe = ""
+    lead_cmdline = _read_cmdline_clean(pid, 480)
+
+    def _opt_int(path):
+        txt = (read_trim(path, 64) or "").strip()
+        try:
+            return int(txt) if txt else None
+        except ValueError:
+            return None
+
+    oom_score = _opt_int("/proc/%d/oom_score" % pid)
+    oom_score_adj = _opt_int("/proc/%d/oom_score_adj" % pid)
+    timerslack_ns = _opt_int("/proc/%d/timerslack_ns" % pid)
+    mem_high_mb = None
+    if cgpath and cg_path_ok(cgpath):
+        mh = _opt_int(CGROOT + cgpath + "/memory.high")
+        if mh is not None:
+            mem_high_mb = mh // (1024 * 1024)
+
+    prot = (not owned) or _is_protected_comm(lead_comm)
+    marks = marker_pids() if owned else set()
+    our_units = marker_units() if owned else set()
+    if prot:
+        mechanism, frozen = "none", False
+    elif cgpath and scope_safe_to_freeze(cgpath, unit):
+        mechanism = "scope"
+        frozen = scope_frozen(cgpath) or (unit in our_units)
+    else:
+        mechanism = "signal"
+        frozen = (pid in marks) and pid_stopped(pid)
+
+    sum_threads = sum_utime = sum_stime = sum_minflt = sum_majflt = 0
+    sum_rss = sum_pss = sum_uss = sum_shared = sum_anon = sum_file = sum_shmem = 0
+    sum_swap = sum_swap_pss = sum_vctxt = sum_nvctxt = sum_gpu_kb = 0
+    any_io = False
+    sum_rchar = sum_wchar = sum_syscr = sum_syscw = sum_rbytes = sum_wbytes = 0
+    any_fd = False
+    sum_fd = 0
+    mrows = []
+
+    for p in members:
+        sd = _parse_stat_detail(read_trim("/proc/%d/stat" % p, CAP_STATUS) or "")
+        if sd:
+            st, ppid, minf, majf, ut, stm, ni, th, pstart = sd
+        else:
+            st, ppid, minf, majf, ut, stm, ni, th, pstart = "?", 0, 0, 0, 0, 0, 0, 1, (start_time(p) or 0)
+        sum_threads += th
+        sum_utime += ut
+        sum_stime += stm
+        sum_minflt += minf
+        sum_majflt += majf
+
+        rss, swp, anon, fl, shmem, vctx, nvctx = _parse_status_detail(
+            read_trim("/proc/%d/status" % p, CAP_STATUS) or ""
+        )
+        smaps = _parse_smaps_detail(read_trim("/proc/%d/smaps_rollup" % p, CAP_STATUS) or "")
+        pss, uss, shared, swp_pss = smaps if smaps else (rss, max(0, rss - shmem), shmem, swp)
+        pid_gpu_kb = drm_by_pid.get(p, 0)
+
+        sum_rss += rss
+        sum_pss += pss
+        sum_uss += uss
+        sum_shared += shared
+        sum_anon += anon
+        sum_file += fl
+        sum_shmem += shmem
+        sum_swap += swp
+        sum_swap_pss += swp_pss
+        sum_vctxt += vctx
+        sum_nvctxt += nvctx
+        sum_gpu_kb += pid_gpu_kb
+
+        io_d = _read_io_detail(p)
+        if io_d is not None:
+            any_io = True
+            sum_rchar += io_d[0]
+            sum_wchar += io_d[1]
+            sum_syscr += io_d[2]
+            sum_syscw += io_d[3]
+            sum_rbytes += io_d[4]
+            sum_wbytes += io_d[5]
+        fdc = _fd_count(p)
+        if fdc is not None:
+            any_fd = True
+            sum_fd += fdc
+        mrows.append({
+            "pid": p, "ppid": ppid, "start": pstart,
+            "comm": cap_str(comm(p)), "role": cap_str(proc_role(p)),
+            "state": st, "threads": th, "nice": ni,
+            "rss_kb": rss, "pss_kb": pss, "swap_kb": swp,
+            "gpu_mb": pid_gpu_kb // 1024, "cpu_jiffies": ut + stm,
+            "fd_count": fdc, "cmdline": _read_cmdline_clean(p, 200),
+        })
+
+    mrows.sort(key=lambda m: (0 if m["pid"] == pid else 1, -(m["pss_kb"] + m["gpu_mb"] * 1024)))
+    mrows = mrows[:48]
+    hkey = (unit if unit else ("bg:" + lead_comm)) if owned else ("sys:" + lead_comm)
+    out({
+        "ok": True, "ts_ms": ts_ms, "total_jiffies": total_jiffies, "clk_tck": clk, "ncpu": ncpu,
+        "pid": pid, "ppid": lead_ppid, "start": live_start, "uid": proc_uid,
+        "name": cap_str(lead_comm), "hkey": cap_str(hkey), "exe": exe, "cmdline": lead_cmdline,
+        "unit": cap_str(unit), "cgroup": cgpath[:256], "state": lead_state,
+        "frozen": bool(frozen), "protected": bool(prot), "owned": bool(owned),
+        "mechanism": mechanism, "uptime_s": uptime_s, "nice": lead_nice,
+        "threads": sum_threads, "procs": len(members),
+        "cpu_jiffies": sum_utime + sum_stime,
+        "utime_s": round(sum_utime / float(clk), 2),
+        "stime_s": round(sum_stime / float(clk), 2),
+        "voluntary_ctxt": sum_vctxt, "nonvoluntary_ctxt": sum_nvctxt,
+        "timerslack_ns": timerslack_ns,
+        "rss_kb": sum_rss, "pss_kb": sum_pss, "uss_kb": sum_uss, "shared_kb": sum_shared,
+        "anon_kb": sum_anon, "file_kb": sum_file, "shmem_kb": sum_shmem,
+        "swap_kb": sum_swap, "swap_pss_kb": sum_swap_pss, "gpu_mb": sum_gpu_kb // 1024,
+        "minflt": sum_minflt, "majflt": sum_majflt,
+        "oom_score": oom_score, "oom_score_adj": oom_score_adj, "mem_high_mb": mem_high_mb,
+        "io_read_bytes": sum_rbytes if any_io else None,
+        "io_write_bytes": sum_wbytes if any_io else None,
+        "io_rchar": sum_rchar if any_io else None,
+        "io_wchar": sum_wchar if any_io else None,
+        "io_syscr": sum_syscr if any_io else None,
+        "io_syscw": sum_syscw if any_io else None,
+        "fd_count": sum_fd if any_fd else None,
+        "members": mrows,
+    })
+
+
 def cmd_pref(key, value):
     kind = PREF_KEYS.get(key)
     val = pref_value(kind, value) if kind else None
@@ -9822,11 +10263,14 @@ def main(args):
         "freeze": cmd_freeze, "thaw": cmd_thaw,
         "focus": cmd_focus, "kill": cmd_kill, "freeze-pid": cmd_freeze_pid,
         "thaw-pid": cmd_thaw_pid, "kill-pid": cmd_kill_pid, "procs": cmd_procs,
+        "inspect": cmd_inspect,
     }
     if cmd == "state" and args[1:] in ([], ["--brief"]):
         cmd_state(args[1:] == ["--brief"])
     elif cmd in targeted:
         targeted[cmd](one())
+    elif cmd == "search" and len(args) == 2:
+        cmd_search(args[1])
     elif cmd == "governor-release":
         print("released %d" % governor_release())
     elif cmd == "governor-explain":

@@ -4316,6 +4316,624 @@ fn cmd_procs(t: Target) {
     println!("[{}]", json.join(","));
 }
 
+/// Read `/proc/PID/cmdline` as a clean single-line string (NUL -> space,
+/// control characters stripped, length-capped).
+fn read_cmdline_clean(pid: u64, cap: usize) -> String {
+    let Some(bytes) = safefs::read_kernel(&format!("/proc/{pid}/cmdline"), CAP_CMDLINE.min(4096)) else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(bytes.len().min(cap));
+    let mut prev_sp = true;
+    for b in bytes {
+        let ch = if b == 0 || b == b'\n' || b == b'\r' || b == b'\t' {
+            ' '
+        } else if b >= 0x20 && b != 0x7f {
+            b as char
+        } else {
+            continue;
+        };
+        if ch == ' ' {
+            if prev_sp {
+                continue;
+            }
+            prev_sp = true;
+        } else {
+            prev_sp = false;
+        }
+        out.push(ch);
+        if out.len() >= cap {
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Parse detailed `/proc/PID/stat` fields:
+/// `(state, ppid, minflt, majflt, utime, stime, nice, threads, starttime)`.
+fn parse_proc_stat_detail(text: &str) -> Option<(String, u64, u64, u64, u64, u64, i64, u64, u64)> {
+    let rp = text.rfind(')')?;
+    let rest = text.get(rp + 2..)?;
+    let mut it = rest.split_whitespace();
+    let state = it
+        .next()
+        .and_then(|s| s.chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "?".into());
+    let f: Vec<&str> = it.collect();
+    // After state (field 3): f[0]=ppid(4), f[6]=minflt(10), f[8]=majflt(12),
+    // f[10]=utime(14), f[11]=stime(15), f[15]=nice(19), f[16]=num_threads(20), f[18]=starttime(22).
+    if f.len() < 19 {
+        return None;
+    }
+    let u = |i: usize| f[i].parse::<u64>().unwrap_or(0);
+    let nice = f[15].parse::<i64>().unwrap_or(0);
+    Some((state, u(0), u(6), u(8), u(10), u(11), nice, u(16), u(18)))
+}
+
+/// Parse `/proc/PID/smaps_rollup` detailed memory breakdown (kB):
+/// `(pss, uss, shared, swap_pss)`.
+fn parse_smaps_rollup_detail(text: &str) -> Option<(u64, u64, u64, u64)> {
+    let mut pss = None;
+    let mut priv_c = 0u64;
+    let mut priv_d = 0u64;
+    let mut sh_c = 0u64;
+    let mut sh_d = 0u64;
+    let mut swap_pss = 0u64;
+    for l in text.lines() {
+        let num = |prefix: &str| -> Option<u64> {
+            l.strip_prefix(prefix)?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        };
+        if let Some(v) = num("Pss:") {
+            pss = Some(v);
+        } else if let Some(v) = num("Private_Clean:") {
+            priv_c = v;
+        } else if let Some(v) = num("Private_Dirty:") {
+            priv_d = v;
+        } else if let Some(v) = num("Shared_Clean:") {
+            sh_c = v;
+        } else if let Some(v) = num("Shared_Dirty:") {
+            sh_d = v;
+        } else if let Some(v) = num("SwapPss:") {
+            swap_pss = v;
+        }
+    }
+    pss.map(|p| (p, priv_c.saturating_add(priv_d), sh_c.saturating_add(sh_d), swap_pss))
+}
+
+/// Parse detailed `/proc/PID/status` fields:
+/// `(rss_kb, swap_kb, anon_kb, file_kb, shmem_kb, vol_ctxt, nonvol_ctxt)`.
+fn parse_status_detail(text: &str) -> (u64, u64, u64, u64, u64, u64, u64) {
+    let field = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (
+        field("VmRSS:"),
+        field("VmSwap:"),
+        field("RssAnon:"),
+        field("RssFile:"),
+        field("RssShmem:"),
+        field("voluntary_ctxt_switches:"),
+        field("nonvoluntary_ctxt_switches:"),
+    )
+}
+
+/// Parse `/proc/PID/io`: `(rchar, wchar, syscr, syscw, read_bytes, write_bytes)`.
+fn read_proc_io_detail(pid: u64) -> Option<(u64, u64, u64, u64, u64, u64)> {
+    let text = read_capped(&format!("/proc/{pid}/io"), CAP_STATUS)?;
+    let field = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    Some((
+        field("rchar:"),
+        field("wchar:"),
+        field("syscr:"),
+        field("syscw:"),
+        field("read_bytes:"),
+        field("write_bytes:"),
+    ))
+}
+
+fn proc_fd_count(pid: u64) -> Option<u64> {
+    let rd = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    Some(rd.take(8192).count() as u64)
+}
+
+fn is_dedicated_unit(unit: &str) -> bool {
+    (unit.ends_with(".service") || unit.ends_with(".scope"))
+        && !unit.starts_with("session-")
+        && !unit.starts_with("user@")
+        && unit != "init.scope"
+}
+
+fn is_protected_comm(name: &str) -> bool {
+    EXCLUDE_COMMS.contains(&name) || governor::PROTECT_COMMS.contains(&name)
+}
+
+/// Search ALL processes without the 30 MiB floor or EXCLUDE_COMMS hiding so
+/// small/helper daemons (like `omarchy-ambient`) are always discoverable and
+/// inspectable by comm, unit, cmdline, or PID.
+fn cmd_search(raw_query: &str) {
+    use std::os::unix::fs::MetadataExt;
+    let q: String = raw_query.trim().chars().take(128).collect::<String>().to_lowercase();
+    if q.is_empty() {
+        println!("{{\"background\":[],\"system\":[]}}");
+        return;
+    }
+    let uid = current_uid();
+    let self_pid = std::process::id() as u64;
+    let mons = monitors();
+    let mut by_pid: BTreeMap<u64, Vec<Win>> = BTreeMap::new();
+    for w in clients(&mons) {
+        by_pid.entry(w.pid).or_default().push(w);
+    }
+    let windowed_comms: Vec<String> = by_pid
+        .keys()
+        .map(|p| comm(*p))
+        .filter(|c| !EXCLUDE_COMMS.contains(&c.as_str()))
+        .collect();
+    let marks = marker_pids();
+    let our_units = marker_units();
+
+    let Ok(entries) = fs::read_dir("/proc") else {
+        println!("{{\"background\":[],\"system\":[]}}");
+        return;
+    };
+    // key -> (rkb, skb, pids, matched_cmdline, matched_unit)
+    let mut bg_groups: BTreeMap<String, (u64, u64, Vec<u64>, String, String)> = BTreeMap::new();
+    let mut sys_groups: BTreeMap<String, (u64, u64, Vec<u64>, String, String)> = BTreeMap::new();
+
+    for e in entries.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if pid == self_pid || windowed_set_contains(&by_pid, pid) {
+            continue;
+        }
+        let Ok(md) = fs::metadata(e.path()) else {
+            continue;
+        };
+        let owned = md.uid() == uid;
+        let c = comm(pid);
+        if owned && windowed_comms.contains(&c) {
+            continue;
+        }
+        let c_low = c.to_lowercase();
+        let pid_str = pid.to_string();
+        let mut matched = c_low.contains(&q) || pid_str.contains(&q);
+        let unit = proc_cgroup(pid).map(|(_, u)| u).unwrap_or_default();
+        if !matched && !unit.is_empty() && unit.to_lowercase().contains(&q) {
+            matched = true;
+        }
+        let mut cmdl = String::new();
+        if !matched {
+            cmdl = read_cmdline_clean(pid, 320);
+            if cmdl.to_lowercase().contains(&q) {
+                matched = true;
+            }
+        }
+        if !matched {
+            continue;
+        }
+        if cmdl.is_empty() {
+            cmdl = read_cmdline_clean(pid, 320);
+        }
+        let (r, s, _) = status_kb(pid);
+        let map = if owned { &mut bg_groups } else { &mut sys_groups };
+        let g = map
+            .entry(c)
+            .or_insert_with(|| (0, 0, Vec::new(), String::new(), String::new()));
+        g.0 = g.0.saturating_add(r);
+        g.1 = g.1.saturating_add(s);
+        g.2.push(pid);
+        if g.3.is_empty() || cmdl.len() > g.3.len() {
+            g.3 = cmdl;
+        }
+        if g.4.is_empty() && !unit.is_empty() {
+            g.4 = unit;
+        }
+    }
+
+    let mut bg_rows: Vec<(u64, String)> = Vec::new();
+    for (name, (_rkb, skb, pids, cmdl, unit_hint)) in bg_groups {
+        let biggest = pids
+            .iter()
+            .max_by_key(|p| rss_kb(**p))
+            .copied()
+            .unwrap_or(0);
+        let cg_info = proc_cgroup(biggest);
+        let prot = is_protected_comm(&name);
+        let (mechanism, unit, frozen) = match cg_info {
+            Some((cg, u)) if !prot && scope_safe_to_freeze(&cg, &u) => {
+                let f = scope_frozen(&cg) || our_units.contains(&u);
+                ("scope", u, f)
+            }
+            Some((_, u)) => (
+                if prot { "none" } else { "signal" },
+                u,
+                !prot && marks.contains(&biggest) && pid_stopped(biggest),
+            ),
+            None => (
+                if prot { "none" } else { "signal" },
+                unit_hint,
+                !prot && marks.contains(&biggest) && pid_stopped(biggest),
+            ),
+        };
+        let drm_kb = drm_family_kb(&pids);
+        let pss_kb = family_mem_kb(&pids, drm_kb);
+        let st = start_time(biggest).unwrap_or(0);
+        let sort_key = pss_kb.saturating_add(drm_kb).saturating_add(skb);
+        bg_rows.push((
+            sort_key,
+            format!(
+                "{{\"name\":\"{}\",\"hkey\":\"bg:{}\",\"rss_mb\":{},\"rss_kb\":{},\"swap_mb\":{},\"gpu_mb\":{},\"procs\":{},\"pid\":{},\"start\":{},\"unit\":\"{}\",\"mechanism\":\"{}\",\"frozen\":{},\"protected\":{},\"cmdline\":\"{}\"}}",
+                json_escape(&name),
+                json_escape(&name),
+                pss_kb / 1024,
+                pss_kb,
+                skb / 1024,
+                drm_kb / 1024,
+                pids.len(),
+                biggest,
+                st,
+                json_escape(&unit),
+                mechanism,
+                frozen,
+                prot,
+                json_escape(&cap_str(&cmdl))
+            ),
+        ));
+    }
+    bg_rows.sort_by(|a, b| b.0.cmp(&a.0));
+    bg_rows.truncate(40);
+
+    let mut sys_rows: Vec<(u64, String)> = Vec::new();
+    for (name, (rkb, skb, pids, cmdl, unit_hint)) in sys_groups {
+        let biggest = pids
+            .iter()
+            .max_by_key(|p| rss_kb(**p))
+            .copied()
+            .unwrap_or(0);
+        let st = start_time(biggest).unwrap_or(0);
+        sys_rows.push((
+            rkb.saturating_add(skb),
+            format!(
+                "{{\"name\":\"{}\",\"hkey\":\"sys:{}\",\"rss_mb\":{},\"rss_kb\":{},\"swap_mb\":{},\"procs\":{},\"pid\":{},\"start\":{},\"unit\":\"{}\",\"protected\":true,\"cmdline\":\"{}\"}}",
+                json_escape(&name),
+                json_escape(&name),
+                rkb / 1024,
+                rkb,
+                skb / 1024,
+                pids.len(),
+                biggest,
+                st,
+                json_escape(&unit_hint),
+                json_escape(&cap_str(&cmdl))
+            ),
+        ));
+    }
+    sys_rows.sort_by(|a, b| b.0.cmp(&a.0));
+    sys_rows.truncate(20);
+
+    let bg_j: Vec<String> = bg_rows.into_iter().map(|(_, s)| s).collect();
+    let sys_j: Vec<String> = sys_rows.into_iter().map(|(_, s)| s).collect();
+    println!("{{\"background\":[{}],\"system\":[{}]}}", bg_j.join(","), sys_j.join(","));
+}
+
+/// Deep live telemetry for a single process/family/service (used by the
+/// clickable sparkline Process Inspector & large historical graph).
+fn cmd_inspect(t: Target) {
+    use std::os::unix::fs::MetadataExt;
+    let pid = t.pid;
+    let Ok(md) = fs::metadata(format!("/proc/{pid}")) else {
+        println!("{{\"ok\":false}}");
+        return;
+    };
+    let live_start = start_time(pid).unwrap_or(0);
+    if let Some(want_start) = t.start {
+        if live_start == 0 || live_start != want_start {
+            println!("{{\"ok\":false}}");
+            return;
+        }
+    }
+    let my_uid = current_uid();
+    let proc_uid = md.uid();
+    let owned = proc_uid == my_uid;
+    let lead_comm = comm(pid);
+    let cg_info = proc_cgroup(pid);
+    let (cgpath, unit) = cg_info.clone().unwrap_or_default();
+
+    // Collect full member set: if inside a dedicated systemd service/scope
+    // (like `omarchy-ambient.service`), include every PID in that unit so
+    // helper children (`bash`, `inotifywait`, `omarchy-ambient-vdirect`) are
+    // all accounted for together; union with `comm_family` for multi-scope apps.
+    let mut member_set = std::collections::BTreeSet::new();
+    member_set.insert(pid);
+    if !unit.is_empty() && is_dedicated_unit(&unit) {
+        if let Some(u_pids) = unit_procs_opt(&cgpath) {
+            for p in u_pids.into_iter().take(512) {
+                member_set.insert(p);
+            }
+        }
+    }
+    if owned {
+        for p in comm_family(pid).into_iter().take(512) {
+            member_set.insert(p);
+        }
+    } else if let Ok(entries) = fs::read_dir("/proc") {
+        for e in entries.flatten() {
+            let Some(p) = e.file_name().to_str().and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            if member_set.len() >= 512 {
+                break;
+            }
+            if let Ok(m) = fs::metadata(e.path()) {
+                if m.uid() == proc_uid && comm(p) == lead_comm {
+                    member_set.insert(p);
+                }
+            }
+        }
+    }
+    let members: Vec<u64> = member_set.into_iter().collect();
+    let drm_by_pid = drm_per_pid_kb(&members);
+
+    let (_, total_jiffies, _) = cpu_times();
+    let clk = sys::clk_tck();
+    let ncpu = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let sys_uptime_s = read_trim("/proc/uptime")
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    let lead_stat = read_capped(&format!("/proc/{pid}/stat"), CAP_STATUS)
+        .and_then(|s| parse_proc_stat_detail(&s));
+    let (lead_state, lead_ppid, lead_nice) = lead_stat
+        .as_ref()
+        .map(|s| (s.0.clone(), s.1, s.6))
+        .unwrap_or_else(|| ("?".into(), 0, 0));
+    let uptime_s = if live_start > 0 && clk > 0 {
+        (sys_uptime_s - (live_start as f64 / clk as f64)).max(0.0) as u64
+    } else {
+        0
+    };
+
+    let exe = fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .map(|s| cap_str(&s))
+        .unwrap_or_default();
+    let lead_cmdline = read_cmdline_clean(pid, 480);
+    let oom_score = read_trim(&format!("/proc/{pid}/oom_score"))
+        .and_then(|s| s.parse::<i64>().ok());
+    let oom_score_adj = read_trim(&format!("/proc/{pid}/oom_score_adj"))
+        .and_then(|s| s.parse::<i64>().ok());
+    let timerslack_ns = read_trim(&format!("/proc/{pid}/timerslack_ns"))
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let mem_high_mb: Option<u64> = if !cgpath.is_empty() && cg_path_ok(&cgpath) {
+        read_trim(&format!("{CGROOT}{cgpath}/memory.high"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|b| b / (1024 * 1024))
+    } else {
+        None
+    };
+
+    let prot = !owned || is_protected_comm(&lead_comm);
+    let marks = if owned { marker_pids() } else { Vec::new() };
+    let our_units = if owned { marker_units() } else { Vec::new() };
+    let (mechanism, frozen) = if prot {
+        ("none", false)
+    } else if !cgpath.is_empty() && scope_safe_to_freeze(&cgpath, &unit) {
+        ("scope", scope_frozen(&cgpath) || our_units.contains(&unit))
+    } else {
+        ("signal", marks.contains(&pid) && pid_stopped(pid))
+    };
+
+    // Aggregate across all members.
+    let mut sum_threads = 0u64;
+    let mut sum_utime = 0u64;
+    let mut sum_stime = 0u64;
+    let mut sum_minflt = 0u64;
+    let mut sum_majflt = 0u64;
+    let mut sum_rss = 0u64;
+    let mut sum_pss = 0u64;
+    let mut sum_uss = 0u64;
+    let mut sum_shared = 0u64;
+    let mut sum_anon = 0u64;
+    let mut sum_file = 0u64;
+    let mut sum_shmem = 0u64;
+    let mut sum_swap = 0u64;
+    let mut sum_swap_pss = 0u64;
+    let mut sum_vctxt = 0u64;
+    let mut sum_nvctxt = 0u64;
+    let mut sum_gpu_kb = 0u64;
+    let mut any_io = false;
+    let mut sum_rchar = 0u64;
+    let mut sum_wchar = 0u64;
+    let mut sum_syscr = 0u64;
+    let mut sum_syscw = 0u64;
+    let mut sum_rbytes = 0u64;
+    let mut sum_wbytes = 0u64;
+    let mut any_fd = false;
+    let mut sum_fd = 0u64;
+
+    struct MRow {
+        pid: u64,
+        ppid: u64,
+        start: u64,
+        comm: String,
+        role: String,
+        state: String,
+        threads: u64,
+        nice: i64,
+        rss_kb: u64,
+        pss_kb: u64,
+        swap_kb: u64,
+        gpu_mb: u64,
+        cpu_jiffies: u64,
+        fd_count: Option<u64>,
+        cmdline: String,
+    }
+    let mut mrows: Vec<MRow> = Vec::with_capacity(members.len());
+
+    for &p in &members {
+        let st_d = read_capped(&format!("/proc/{p}/stat"), CAP_STATUS)
+            .and_then(|s| parse_proc_stat_detail(&s));
+        let (st, ppid, minf, majf, ut, stime, ni, th, pstart) = st_d
+            .unwrap_or_else(|| ("?".into(), 0, 0, 0, 0, 0, 0, 1, start_time(p).unwrap_or(0)));
+        sum_threads = sum_threads.saturating_add(th);
+        sum_utime = sum_utime.saturating_add(ut);
+        sum_stime = sum_stime.saturating_add(stime);
+        sum_minflt = sum_minflt.saturating_add(minf);
+        sum_majflt = sum_majflt.saturating_add(majf);
+
+        let (rss, swp, anon, file, shmem, vctx, nvctx) = read_capped(&format!("/proc/{p}/status"), CAP_STATUS)
+            .map(|s| parse_status_detail(&s))
+            .unwrap_or((0, 0, 0, 0, 0, 0, 0));
+        let smaps = read_capped(&format!("/proc/{p}/smaps_rollup"), CAP_STATUS)
+            .and_then(|s| parse_smaps_rollup_detail(&s));
+        let (pss, uss, shared, swp_pss) = smaps.unwrap_or((rss, rss.saturating_sub(shmem), shmem, swp));
+        let pid_gpu_kb = drm_by_pid.get(&p).copied().unwrap_or(0);
+
+        sum_rss = sum_rss.saturating_add(rss);
+        sum_pss = sum_pss.saturating_add(pss);
+        sum_uss = sum_uss.saturating_add(uss);
+        sum_shared = sum_shared.saturating_add(shared);
+        sum_anon = sum_anon.saturating_add(anon);
+        sum_file = sum_file.saturating_add(file);
+        sum_shmem = sum_shmem.saturating_add(shmem);
+        sum_swap = sum_swap.saturating_add(swp);
+        sum_swap_pss = sum_swap_pss.saturating_add(swp_pss);
+        sum_vctxt = sum_vctxt.saturating_add(vctx);
+        sum_nvctxt = sum_nvctxt.saturating_add(nvctx);
+        sum_gpu_kb = sum_gpu_kb.saturating_add(pid_gpu_kb);
+
+        if let Some((rc, wc, sr, sw, rb, wb)) = read_proc_io_detail(p) {
+            any_io = true;
+            sum_rchar = sum_rchar.saturating_add(rc);
+            sum_wchar = sum_wchar.saturating_add(wc);
+            sum_syscr = sum_syscr.saturating_add(sr);
+            sum_syscw = sum_syscw.saturating_add(sw);
+            sum_rbytes = sum_rbytes.saturating_add(rb);
+            sum_wbytes = sum_wbytes.saturating_add(wb);
+        }
+        let fdc = proc_fd_count(p);
+        if let Some(n) = fdc {
+            any_fd = true;
+            sum_fd = sum_fd.saturating_add(n);
+        }
+        let role = proc_role(p);
+        mrows.push(MRow {
+            pid: p,
+            ppid,
+            start: pstart,
+            comm: comm(p),
+            role,
+            state: st,
+            threads: th,
+            nice: ni,
+            rss_kb: rss,
+            pss_kb: pss,
+            swap_kb: swp,
+            gpu_mb: pid_gpu_kb / 1024,
+            cpu_jiffies: ut.saturating_add(stime),
+            fd_count: fdc,
+            cmdline: read_cmdline_clean(p, 200),
+        });
+    }
+
+    mrows.sort_by(|a, b| {
+        let ap = if a.pid == pid { 0u8 } else { 1 };
+        let bp = if b.pid == pid { 0u8 } else { 1 };
+        ap.cmp(&bp)
+            .then((b.pss_kb + b.gpu_mb * 1024).cmp(&(a.pss_kb + a.gpu_mb * 1024)))
+    });
+    mrows.truncate(48);
+
+    let hkey = if owned {
+        if !unit.is_empty() {
+            unit.clone()
+        } else {
+            format!("bg:{lead_comm}")
+        }
+    } else {
+        format!("sys:{lead_comm}")
+    };
+
+    let opt_u64 = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+    let opt_i64 = |v: Option<i64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
+
+    let members_json: Vec<String> = mrows
+        .iter()
+        .map(|m| {
+            format!(
+                "{{\"pid\":{},\"ppid\":{},\"start\":{},\"comm\":\"{}\",\"role\":\"{}\",\"state\":\"{}\",\"threads\":{},\"nice\":{},\"rss_kb\":{},\"pss_kb\":{},\"swap_kb\":{},\"gpu_mb\":{},\"cpu_jiffies\":{},\"fd_count\":{},\"cmdline\":\"{}\"}}",
+                m.pid,
+                m.ppid,
+                m.start,
+                json_escape(&m.comm),
+                json_escape(&m.role),
+                json_escape(&m.state),
+                m.threads,
+                m.nice,
+                m.rss_kb,
+                m.pss_kb,
+                m.swap_kb,
+                m.gpu_mb,
+                m.cpu_jiffies,
+                opt_u64(m.fd_count),
+                json_escape(&m.cmdline)
+            )
+        })
+        .collect();
+
+    let utime_s = sum_utime as f64 / clk.max(1) as f64;
+    let stime_s = sum_stime as f64 / clk.max(1) as f64;
+    println!(
+        "{{\"ok\":true,\"ts_ms\":{ts_ms},\"total_jiffies\":{total_jiffies},\"clk_tck\":{clk},\"ncpu\":{ncpu},\"pid\":{pid},\"ppid\":{lead_ppid},\"start\":{live_start},\"uid\":{proc_uid},\"name\":\"{}\",\"hkey\":\"{}\",\"exe\":\"{}\",\"cmdline\":\"{}\",\"unit\":\"{}\",\"cgroup\":\"{}\",\"state\":\"{}\",\"frozen\":{frozen},\"protected\":{prot},\"owned\":{owned},\"mechanism\":\"{mechanism}\",\"uptime_s\":{uptime_s},\"nice\":{lead_nice},\"threads\":{sum_threads},\"procs\":{},\"cpu_jiffies\":{},\"utime_s\":{utime_s:.2},\"stime_s\":{stime_s:.2},\"voluntary_ctxt\":{sum_vctxt},\"nonvoluntary_ctxt\":{sum_nvctxt},\"timerslack_ns\":{},\"rss_kb\":{sum_rss},\"pss_kb\":{sum_pss},\"uss_kb\":{sum_uss},\"shared_kb\":{sum_shared},\"anon_kb\":{sum_anon},\"file_kb\":{sum_file},\"shmem_kb\":{sum_shmem},\"swap_kb\":{sum_swap},\"swap_pss_kb\":{sum_swap_pss},\"gpu_mb\":{},\"minflt\":{sum_minflt},\"majflt\":{sum_majflt},\"oom_score\":{},\"oom_score_adj\":{},\"mem_high_mb\":{},\"io_read_bytes\":{},\"io_write_bytes\":{},\"io_rchar\":{},\"io_wchar\":{},\"io_syscr\":{},\"io_syscw\":{},\"fd_count\":{},\"members\":[{}]}}",
+        json_escape(&lead_comm),
+        json_escape(&hkey),
+        json_escape(&exe),
+        json_escape(&lead_cmdline),
+        json_escape(&unit),
+        json_escape(&cap_str(&cgpath)),
+        json_escape(&lead_state),
+        members.len(),
+        sum_utime.saturating_add(sum_stime),
+        opt_u64(timerslack_ns),
+        sum_gpu_kb / 1024,
+        opt_i64(oom_score),
+        opt_i64(oom_score_adj),
+        opt_u64(mem_high_mb),
+        opt_u64(any_io.then_some(sum_rbytes)),
+        opt_u64(any_io.then_some(sum_wbytes)),
+        opt_u64(any_io.then_some(sum_rchar)),
+        opt_u64(any_io.then_some(sum_wchar)),
+        opt_u64(any_io.then_some(sum_syscr)),
+        opt_u64(any_io.then_some(sum_syscw)),
+        opt_u64(any_fd.then_some(sum_fd)),
+        members_json.join(",")
+    );
+}
+
 /// Set a UI preference (persisted, read back via state.prefs).
 fn cmd_pref(key: &str, value: &str) {
     let Some((_, kind)) = PREF_KEYS.iter().find(|(k, _)| *k == key) else {
@@ -6507,6 +7125,8 @@ fn main() {
         "thaw-pid" => cmd_thaw_pid(one()),
         "kill-pid" => cmd_kill_pid(one()),
         "procs" => cmd_procs(one()),
+        "inspect" => cmd_inspect(one()),
+        "search" if args.len() == 3 => cmd_search(&args[2]),
         "governor-explain" => governor::cmd_explain(),
         "governor-release" => {
             let n = governor::release_all();
