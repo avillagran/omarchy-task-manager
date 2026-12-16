@@ -219,18 +219,123 @@ FloatingWindow {
   }
 
   Rectangle {
+    id: frame
     anchors.fill: parent
     radius: win.cornerRadius
-    color: Qt.rgba(win.bgColor.r, win.bgColor.g, win.bgColor.b, 0.94)
+    color: Qt.rgba(win.bgColor.r, win.bgColor.g, win.bgColor.b, 0.95)
     border.color: win.borderColor
     border.width: 1
     focus: true
     Keys.onEscapePressed: win.closeRequested(win.winKey)
 
+    // Draggable Wayland titlebar (move window by grabbing anywhere on the bar)
+    Rectangle {
+      id: titleBar
+      anchors.top: parent.top
+      anchors.left: parent.left
+      anchors.right: parent.right
+      height: 32
+      radius: win.cornerRadius
+      color: Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.05)
+
+      // Square off bottom corners so titlebar meets content cleanly
+      Rectangle {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: Math.min(parent.radius, 8)
+        color: parent.color
+      }
+      Rectangle {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: 1
+        color: Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.12)
+      }
+
+      Item {
+        id: dragArea
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.right: closeBtn.left
+        anchors.leftMargin: 10
+        anchors.rightMargin: 6
+        HoverHandler { cursorShape: Qt.SizeAllCursor }
+        DragHandler {
+          target: null
+          onActiveChanged: if (active) win.startSystemMove()
+        }
+        Row {
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: 7
+          Text {
+            textFormat: Text.PlainText
+            anchors.verticalCenter: parent.verticalCenter
+            text: "⋮⋮"
+            color: Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.45)
+            font.family: win.fontFamily
+            font.pixelSize: win.captionSize
+            font.bold: true
+          }
+          Rectangle {
+            anchors.verticalCenter: parent.verticalCenter
+            width: 7; height: 7; radius: 3.5
+            color: win.waiting ? win.warnColor : (win.alive ? win.accentColor : win.critColor)
+          }
+          Text {
+            textFormat: Text.PlainText
+            anchors.verticalCenter: parent.verticalCenter
+            text: win.title
+            color: Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.88)
+            font.family: win.fontFamily
+            font.pixelSize: win.captionSize
+            font.bold: true
+            elide: Text.ElideRight
+            width: Math.max(80, dragArea.width - 32)
+          }
+        }
+      }
+
+      Rectangle {
+        id: closeBtn
+        anchors.right: parent.right
+        anchors.rightMargin: 6
+        anchors.verticalCenter: parent.verticalCenter
+        width: 22
+        height: 22
+        radius: Math.max(0, win.cornerRadius - 3)
+        color: closeMa.containsMouse
+               ? Qt.rgba(win.critColor.r, win.critColor.g, win.critColor.b, 0.24)
+               : "transparent"
+        Text {
+          textFormat: Text.PlainText
+          anchors.centerIn: parent
+          text: "×"
+          color: closeMa.containsMouse ? win.critColor : Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.72)
+          font.family: win.fontFamily
+          font.pixelSize: 14
+          font.bold: true
+        }
+        MouseArea {
+          id: closeMa
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: win.closeRequested(win.winKey)
+        }
+      }
+    }
+
     ProcessDetailView {
       id: detailView
-      anchors.fill: parent
+      anchors.top: titleBar.bottom
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
       anchors.margins: 12
+      anchors.topMargin: 10
       poppedOut: true
       detail: win.detail
       history: win.history
@@ -283,6 +388,39 @@ FloatingWindow {
         if (!obj) return
         win.actionRequested(verb, obj)
         Qt.callLater(function() { win.poll() })
+      }
+    }
+
+    // Bottom-right native Wayland resize grip
+    Item {
+      z: 10
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
+      width: 16
+      height: 16
+      Text {
+        textFormat: Text.PlainText
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.rightMargin: 2
+        anchors.bottomMargin: 1
+        text: "◢"
+        color: resizeMa.containsMouse
+               ? win.textColor
+               : Qt.rgba(win.textColor.r, win.textColor.g, win.textColor.b, 0.35)
+        font.family: win.fontFamily
+        font.pixelSize: 10
+      }
+      MouseArea {
+        id: resizeMa
+        anchors.fill: parent
+        hoverEnabled: true
+        acceptedButtons: Qt.NoButton
+        cursorShape: Qt.SizeFDiagCursor
+      }
+      DragHandler {
+        target: null
+        onActiveChanged: if (active) win.startSystemResize(Qt.RightEdge | Qt.BottomEdge)
       }
     }
   }

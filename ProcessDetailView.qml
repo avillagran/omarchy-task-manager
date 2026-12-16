@@ -477,27 +477,6 @@ Item {
           }
         }
       }
-
-      // Close button when popped out into a standalone floating window
-      Rectangle {
-        visible: view.poppedOut
-        implicitWidth: 24; implicitHeight: 24
-        radius: Math.max(0, view.cornerRadius - 2)
-        color: clsMa.containsMouse ? Qt.rgba(view.critColor.r, view.critColor.g, view.critColor.b, 0.22) : view.dim(0.06)
-        Text {
-          textFormat: Text.PlainText
-          anchors.centerIn: parent
-          text: "×"
-          color: clsMa.containsMouse ? view.critColor : view.textColor
-          font.family: view.fontFamily
-          font.pixelSize: 14
-          font.bold: true
-        }
-        MouseArea {
-          id: clsMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-          onClicked: view.closeRequested()
-        }
-      }
     }
 
     // --- Compact Follow-by-Name bar (toggled by magnifying glass button) ---
