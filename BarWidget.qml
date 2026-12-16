@@ -5292,27 +5292,6 @@ BarWidget {
                   wrapMode: Text.WordWrap
                 }
               }
-
-              PrefCard {
-                RowLayout {
-                  width: parent.width
-                  spacing: Style.space(8)
-                  Text {
-                    textFormat: Text.PlainText
-                    Layout.fillWidth: true
-                    text: root.tr("changelogAuthor")
-                    color: root.dimText(0.72)
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption - 1
-                    elide: Text.ElideRight
-                  }
-                  Chip {
-                    label: "𝕏 @avillagran"
-                    active: true
-                    onClicked: Qt.openUrlExternally("https://x.com/avillagran")
-                  }
-                }
-              }
             }
           }
 
@@ -5324,6 +5303,37 @@ BarWidget {
             y: prefsFlick.visibleArea.yPosition * prefsFlick.height
             height: Math.max(24, prefsFlick.visibleArea.heightRatio * prefsFlick.height)
             color: root.dimText(0.28)
+          }
+        }
+
+        // Fixed author footer pinned at the bottom of the Changelog tab only.
+        Rectangle {
+          visible: root.prefsOpen && root.prefsTab === "changelog"
+          Layout.fillWidth: true
+          implicitHeight: changelogFooterRow.implicitHeight + Style.space(12)
+          radius: Math.max(0, Style.cornerRadius - 2)
+          color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
+          border.color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.14)
+          border.width: 1
+          RowLayout {
+            id: changelogFooterRow
+            width: parent.width - Style.space(16)
+            anchors.centerIn: parent
+            spacing: Style.space(8)
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.tr("changelogAuthor")
+              color: root.dimText(0.75)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption - 1
+              elide: Text.ElideRight
+            }
+            Chip {
+              label: "𝕏 @avillagran"
+              active: true
+              onClicked: Qt.openUrlExternally("https://x.com/avillagran")
+            }
           }
         }
 
