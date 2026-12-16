@@ -6,20 +6,26 @@
 pragma ComponentBehavior: Bound
 import QtQuick 6.11
 import QtQuick.Layouts
+import "UiSafety.js" as UiSafety
 
 Item {
   id: view
 
   property var detail: null          // latest JSON from `task-manager inspect`
-  property var history: []           // [{ts, cpu, pssMb, rssMb, gpuMb, readKbs, writeKbs}]
+  property var history: []           // [{ts, cpu, pssMb, rssMb, gpuMb, readKbs, writeKbs, restart, waiting}]
   property var memberCpu: ({})       // pid -> live cpu% delta
   property real liveCpuPct: 0
   property real liveReadKbs: 0
   property real liveWriteKbs: 0
   property real liveCtxtRate: 0
   property bool alive: true
+  property bool waiting: false
   property bool loading: false
   property bool canFocus: false
+  property bool poppedOut: false
+  property bool followByName: false
+  property string followName: ""
+  property int runCount: 1
 
   property color textColor: "#c0caf5"
   property color accentColor: "#9ece6a"
@@ -38,8 +44,12 @@ Item {
   // Graph mode: "cpuram" | "memgpu" | "io"
   property string graphMode: "cpuram"
   property int hoverIdx: -1
+  property bool nameInputOpen: false
 
   signal backRequested()
+  signal popOutRequested()
+  signal closeRequested()
+  signal toggleFollowName(bool on, string nameQuery)
   signal actionRequested(string verb, var targetObj)
   signal pidActionRequested(string verb, var memberObj)
 
@@ -200,12 +210,13 @@ Item {
     anchors.fill: parent
     spacing: 8
 
-    // --- Header: Back + Process identity + live actions ---
+    // --- Header: Back + Process identity + Follow-by-name + Pop-out + actions ---
     RowLayout {
       Layout.fillWidth: true
       spacing: 6
 
       Rectangle {
+        visible: !view.poppedOut
         implicitWidth: backLbl.implicitWidth + 14
         implicitHeight: 24
         radius: Math.max(0, view.cornerRadius - 2)
@@ -241,7 +252,9 @@ Item {
             textFormat: Text.PlainText
             Layout.fillWidth: true
             Layout.maximumWidth: Math.ceil(implicitWidth)
-            text: (view.detail && view.detail.name) ? String(view.detail.name) : "…"
+            text: (view.detail && view.detail.name)
+                  ? String(view.detail.name)
+                  : (view.followName !== "" ? view.followName : "…")
             color: view.textColor
             font.family: view.fontFamily
             font.pixelSize: view.bodySize
@@ -249,7 +262,7 @@ Item {
             elide: Text.ElideRight
           }
           Rectangle {
-            visible: !!view.detail && view.detail.pid > 0
+            visible: !!view.detail && view.detail.pid > 0 && !view.waiting
             implicitWidth: pidTxt.implicitWidth + 10
             implicitHeight: 16
             radius: 4
@@ -265,10 +278,12 @@ Item {
             }
           }
           Rectangle {
-            visible: !!view.detail
-            readonly property color sc: view.alive
-              ? view.stateTint(view.detail ? view.detail.state : "", view.detail ? !!view.detail.frozen : false)
-              : view.critColor
+            visible: !!view.detail || view.waiting
+            readonly property color sc: view.waiting
+              ? view.accentColor
+              : (view.alive
+                 ? view.stateTint(view.detail ? view.detail.state : "", view.detail ? !!view.detail.frozen : false)
+                 : view.critColor)
             implicitWidth: stTxt.implicitWidth + 10
             implicitHeight: 16
             radius: 4
@@ -279,10 +294,31 @@ Item {
               id: stTxt
               textFormat: Text.PlainText
               anchors.centerIn: parent
-              text: view.alive
-                ? view.stateLabel(view.detail ? view.detail.state : "", view.detail ? !!view.detail.frozen : false)
-                : view.tr("inspectExited")
+              text: view.waiting
+                ? view.tr("inspectWaiting")
+                : (view.alive
+                   ? view.stateLabel(view.detail ? view.detail.state : "", view.detail ? !!view.detail.frozen : false)
+                   : view.tr("inspectExited"))
               color: parent.sc
+              font.family: view.fontFamily
+              font.pixelSize: view.captionSize - 2
+              font.bold: true
+            }
+          }
+          Rectangle {
+            visible: view.followByName && view.runCount > 1
+            implicitWidth: runsTxt.implicitWidth + 10
+            implicitHeight: 16
+            radius: 4
+            color: Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.12)
+            border.color: Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.35)
+            border.width: 1
+            Text {
+              id: runsTxt
+              textFormat: Text.PlainText
+              anchors.centerIn: parent
+              text: "↻ " + view.runCount + " " + view.tr("inspectRuns")
+              color: view.accentColor
               font.family: view.fontFamily
               font.pixelSize: view.captionSize - 2
               font.bold: true
@@ -294,12 +330,14 @@ Item {
           textFormat: Text.PlainText
           width: parent.width
           visible: text !== ""
-          text: view.detail
-                ? ((view.detail.unit ? view.detail.unit + "  ·  " : "")
-                   + (view.detail.procs || 1) + " " + view.tr("procs")
-                   + "  ·  " + (view.detail.threads || 1) + " " + view.tr("inspectThreads")
-                   + "  ·  " + view.fmtUptime(view.detail.uptime_s))
-                : ""
+          text: view.waiting
+                ? (view.tr("inspectFollowName") + ": " + view.followName)
+                : (view.detail
+                   ? ((view.detail.unit ? view.detail.unit + "  ·  " : "")
+                      + (view.detail.procs || 1) + " " + view.tr("procs")
+                      + "  ·  " + (view.detail.threads || 1) + " " + view.tr("inspectThreads")
+                      + "  ·  " + view.fmtUptime(view.detail.uptime_s))
+                   : "")
           color: view.dim(0.58)
           font.family: view.fontFamily
           font.pixelSize: view.captionSize - 1
@@ -307,9 +345,83 @@ Item {
         }
       }
 
+      // Magnifying glass button: follow process continuously by NAME across restarts
+      Rectangle {
+        id: followBtn
+        implicitWidth: 26; implicitHeight: 24
+        radius: Math.max(0, view.cornerRadius - 2)
+        color: view.followByName
+               ? Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.22)
+               : (followMa.containsMouse ? view.dim(0.12) : view.dim(0.06))
+        border.color: view.followByName
+                      ? Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.65)
+                      : view.dim(0.16)
+        border.width: 1
+        Text {
+          textFormat: Text.PlainText
+          anchors.centerIn: parent
+          text: "\uDB80\uDF49"
+          color: view.followByName ? view.accentColor : view.textColor
+          font.family: view.iconFamily
+          font.pixelSize: 13
+        }
+        MouseArea {
+          id: followMa
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: {
+            if (!view.followByName) {
+              var defName = view.followName !== ""
+                ? view.followName
+                : (view.detail && view.detail.name ? String(view.detail.name) : "")
+              view.nameInputOpen = true
+              followEdit.text = defName
+              view.toggleFollowName(true, defName)
+              followEdit.forceActiveFocus()
+            } else {
+              view.nameInputOpen = !view.nameInputOpen
+              if (view.nameInputOpen) {
+                followEdit.text = view.followName
+                followEdit.forceActiveFocus()
+              }
+            }
+          }
+        }
+      }
+
+      // Pop-out / Share button ("sacar" to separate floating window)
+      Rectangle {
+        visible: !view.poppedOut
+        implicitWidth: 26; implicitHeight: 24
+        radius: Math.max(0, view.cornerRadius - 2)
+        color: popMa.containsMouse
+               ? Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.22)
+               : view.dim(0.06)
+        border.color: popMa.containsMouse
+                      ? Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.55)
+                      : view.dim(0.16)
+        border.width: 1
+        Text {
+          textFormat: Text.PlainText
+          anchors.centerIn: parent
+          text: "\uDB80\uDFCC"
+          color: popMa.containsMouse ? view.accentColor : view.textColor
+          font.family: view.iconFamily
+          font.pixelSize: 13
+        }
+        MouseArea {
+          id: popMa
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: view.popOutRequested()
+        }
+      }
+
       // Live action buttons for owned non-protected processes
       Row {
-        visible: !!view.detail && view.alive && !!view.detail.owned && !view.detail.protected
+        visible: !!view.detail && view.alive && !view.waiting && !!view.detail.owned && !view.detail.protected
         spacing: 4
         Rectangle {
           visible: view.canFocus
@@ -362,6 +474,134 @@ Item {
           MouseArea {
             id: klMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
             onClicked: view.actionRequested("kill", view.detail)
+          }
+        }
+      }
+
+      // Close button when popped out into a standalone floating window
+      Rectangle {
+        visible: view.poppedOut
+        implicitWidth: 24; implicitHeight: 24
+        radius: Math.max(0, view.cornerRadius - 2)
+        color: clsMa.containsMouse ? Qt.rgba(view.critColor.r, view.critColor.g, view.critColor.b, 0.22) : view.dim(0.06)
+        Text {
+          textFormat: Text.PlainText
+          anchors.centerIn: parent
+          text: "×"
+          color: clsMa.containsMouse ? view.critColor : view.textColor
+          font.family: view.fontFamily
+          font.pixelSize: 14
+          font.bold: true
+        }
+        MouseArea {
+          id: clsMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+          onClicked: view.closeRequested()
+        }
+      }
+    }
+
+    // --- Compact Follow-by-Name bar (toggled by magnifying glass button) ---
+    Rectangle {
+      visible: view.nameInputOpen
+      Layout.fillWidth: true
+      implicitHeight: 30
+      radius: Math.max(0, view.cornerRadius - 2)
+      color: Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.08)
+      border.color: Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.42)
+      border.width: 1
+      RowLayout {
+        anchors.fill: parent
+        anchors.leftMargin: 8
+        anchors.rightMargin: 6
+        spacing: 6
+        Text {
+          textFormat: Text.PlainText
+          text: "\uDB80\uDF49"
+          color: view.accentColor
+          font.family: view.iconFamily
+          font.pixelSize: 12
+        }
+        TextInput {
+          id: followEdit
+          Layout.fillWidth: true
+          color: view.textColor
+          font.family: view.fontFamily
+          font.pixelSize: view.captionSize
+          clip: true
+          maximumLength: 128
+          selectByMouse: true
+          Text {
+            textFormat: Text.PlainText
+            anchors.fill: parent
+            verticalAlignment: Text.AlignVCenter
+            visible: followEdit.text.length === 0
+            text: view.tr("inspectFollowPlaceholder")
+            color: view.dim(0.45)
+            font.family: view.fontFamily
+            font.pixelSize: view.captionSize - 1
+            elide: Text.ElideRight
+          }
+          Keys.onReturnPressed: {
+            var q = followEdit.text.trim()
+            if (q !== "") {
+              view.toggleFollowName(true, q)
+              view.nameInputOpen = false
+            }
+          }
+          Keys.onEscapePressed: view.nameInputOpen = false
+        }
+        Rectangle {
+          implicitWidth: applyFollowLbl.implicitWidth + 12
+          implicitHeight: 20
+          radius: 4
+          color: Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.22)
+          border.color: Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.55)
+          border.width: 1
+          Text {
+            id: applyFollowLbl
+            textFormat: Text.PlainText
+            anchors.centerIn: parent
+            text: view.tr("inspectApply")
+            color: view.accentColor
+            font.family: view.fontFamily
+            font.pixelSize: view.captionSize - 2
+            font.bold: true
+          }
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              var q = followEdit.text.trim()
+              if (q !== "") {
+                view.toggleFollowName(true, q)
+                view.nameInputOpen = false
+              }
+            }
+          }
+        }
+        Rectangle {
+          visible: view.followByName
+          implicitWidth: 20; implicitHeight: 20
+          radius: 4
+          color: stopFMa.containsMouse ? Qt.rgba(view.critColor.r, view.critColor.g, view.critColor.b, 0.22) : "transparent"
+          Text {
+            textFormat: Text.PlainText
+            anchors.centerIn: parent
+            text: "×"
+            color: view.dim(0.75)
+            font.family: view.fontFamily
+            font.pixelSize: 12
+            font.bold: true
+          }
+          MouseArea {
+            id: stopFMa
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              view.toggleFollowName(false, "")
+              view.nameInputOpen = false
+            }
           }
         }
       }
@@ -611,6 +851,26 @@ Item {
 
                   drawCurve(ctx, s2, x0, y0, pw, ph, max2, col2, 0.08, true)
                   drawCurve(ctx, s1, x0, y0, pw, ph, max1, col1, 0.24, false)
+
+                  // Draw subtle vertical dashed markers where the process restarted (Follow-by-Name)
+                  if (n > 1) {
+                    var rSlots = Math.max(n, 30)
+                    var rStep = pw / Math.max(1, rSlots - 1)
+                    ctx.save()
+                    if (ctx.setLineDash) ctx.setLineDash([3, 3])
+                    ctx.strokeStyle = Qt.rgba(view.accentColor.r, view.accentColor.g, view.accentColor.b, 0.55)
+                    ctx.lineWidth = 1
+                    for (var ri = 0; ri < n; ri++) {
+                      if (h[ri] && h[ri].restart) {
+                        var rx = Math.round(x0 + (rSlots - n + ri) * rStep) + 0.5
+                        ctx.beginPath()
+                        ctx.moveTo(rx, y0)
+                        ctx.lineTo(rx, y0 + ph)
+                        ctx.stroke()
+                      }
+                    }
+                    ctx.restore()
+                  }
 
                   // Right axis labels
                   ctx.font = (view.captionSize - 2) + "px " + view.fontFamily

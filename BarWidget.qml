@@ -1379,15 +1379,18 @@ BarWidget {
     property int paintTick: root ? root.sparkPaintTick : 0
     property bool _flatZero: true
     signal clicked()
+    signal popOutClicked()
+
+    HoverHandler { id: rsHover }
 
     Rectangle {
       anchors.fill: parent
       anchors.margins: -2
       radius: 4
-      color: rsMa.containsMouse
+      color: rsHover.hovered
              ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.14)
              : "transparent"
-      border.color: rsMa.containsMouse
+      border.color: rsHover.hovered
                     ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.50)
                     : "transparent"
       border.width: 1
@@ -1401,6 +1404,40 @@ BarWidget {
       onClicked: function(me) {
         me.accepted = true
         rs.clicked()
+      }
+    }
+    // Pop-out ("sacar") button shown over the right edge of the sparkline on hover
+    Rectangle {
+      visible: rsHover.hovered || rsPopMa.containsMouse
+      z: 2
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.rightMargin: -2
+      width: 18
+      height: 18
+      radius: 4
+      color: rsPopMa.containsMouse
+             ? Color.accent
+             : Qt.rgba(Color.popups.background.r, Color.popups.background.g, Color.popups.background.b, 0.92)
+      border.color: Color.accent
+      border.width: 1
+      Text {
+        textFormat: Text.PlainText
+        anchors.centerIn: parent
+        text: "\uDB80\uDFCC"
+        color: rsPopMa.containsMouse ? Color.popups.background : Color.accent
+        font.family: root.iconFont
+        font.pixelSize: 11
+      }
+      MouseArea {
+        id: rsPopMa
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: function(me) {
+          me.accepted = true
+          rs.popOutClicked()
+        }
       }
     }
 
@@ -1923,10 +1960,25 @@ BarWidget {
     root.applyView()
   }
   onQuickFilterChanged: root.applyView()
+  function searchTerms() {
+    var parts = root.filterText.split("+")
+    var out = []
+    for (var i = 0; i < parts.length && out.length < 8; i++) {
+      var t = parts[i].trim().toLowerCase()
+      if (t !== "") out.push(t)
+    }
+    return out
+  }
   function rowMatches(r) {
-    var q = root.filterText.trim().toLowerCase()
-    if (q !== "" && (r.name + " " + (r.title || "") + " " + (r.unit || "") + " " + (r.cmdline || "") + " " + r.pid).toLowerCase().indexOf(q) < 0)
-      return false
+    var terms = root.searchTerms()
+    if (terms.length > 0) {
+      var hay = (r.name + " " + (r.title || "") + " " + (r.unit || "") + " " + (r.cmdline || "") + " " + r.pid).toLowerCase()
+      var hit = false
+      for (var i = 0; i < terms.length; i++) {
+        if (hay.indexOf(terms[i]) >= 0) { hit = true; break }
+      }
+      if (!hit) return false
+    }
     if (root.quickFilter === "paused") return !!r.frozen
     if (root.quickFilter === "cpu") return cpuVal(r.hkey || r.unit, r.pid) >= 5
     if (root.quickFilter === "ram") return ((r.rss_mb || 0) + (r.gpu_mb || 0)) >= 500
@@ -1996,7 +2048,7 @@ BarWidget {
     var q = root.filterText.trim()
     if (q === "" || !root.engineReady || searchProc.running) return
     root._lastSearchQ = q
-    searchProc.command = root.capped(262144, 4, [root.binPath, "search", q.slice(0, 128)])
+    searchProc.command = root.capped(262144, 4, [root.binPath, "search", q.slice(0, 256)])
     searchProc.running = true
   }
   Process {
@@ -2030,19 +2082,21 @@ BarWidget {
   property real inspectLiveWriteKbs: 0
   property real inspectLiveCtxtRate: 0
   property bool inspectAlive: true
+  property bool inspectWaiting: false
+  property bool inspectFollowByName: false
+  property string inspectFollowName: ""
+  property int inspectRunCount: 1
   property var _prevInspect: null
+  property int _inspectLastPid: 0
 
-  function openInspector(row) {
-    if (!row || !(row.pid > 0)) return
+  // Detached floating ProcessDetailWindow pool (keyed by string ID so adding
+  // or closing one window never recreates sibling live windows).
+  property var detachedKeys: []
+  property var detachedSpecs: ({})
+  property int _detachedSeq: 0
+
+  function buildHistorySeed(row) {
     var hkey = row.hkey || row.unit || ("pid" + row.pid)
-    root.inspectTarget = {
-      pid: row.pid,
-      start: row.start || 0,
-      name: row.name || "",
-      hkey: hkey,
-      canFocus: !!(row.windows && row.windows > 0)
-    }
-    // Pre-seed history from the daemon's 4-minute ring if available
     var seed = []
     var ha = (root.hist && root.hist.apps) ? (root.hist.apps[hkey] || root.hist.apps["pid" + row.pid]) : null
     if (ha && Array.isArray(ha.cpu) && ha.cpu.length > 0) {
@@ -2056,10 +2110,26 @@ BarWidget {
           rssMb: (ha.rss && i < ha.rss.length) ? (Number(ha.rss[i]) || 0) : (Number(row.rss_mb) || 0),
           gpuMb: Number(row.gpu_mb) || 0,
           readKbs: 0,
-          writeKbs: 0
+          writeKbs: 0,
+          waiting: false,
+          restart: false
         })
       }
     }
+    return seed
+  }
+
+  function openInspector(row) {
+    if (!row || !(row.pid > 0)) return
+    var hkey = row.hkey || row.unit || ("pid" + row.pid)
+    root.inspectTarget = {
+      pid: row.pid,
+      start: row.start || 0,
+      name: row.name || "",
+      hkey: hkey,
+      canFocus: !!(row.windows && row.windows > 0)
+    }
+    var seed = root.buildHistorySeed(row)
     root.inspectHistory = seed
     root.inspectDetail = null
     root.inspectMemberCpu = ({})
@@ -2068,7 +2138,12 @@ BarWidget {
     root.inspectLiveWriteKbs = 0
     root.inspectLiveCtxtRate = 0
     root.inspectAlive = true
+    root.inspectWaiting = false
+    root.inspectFollowByName = false
+    root.inspectFollowName = row.name ? String(row.name) : ""
+    root.inspectRunCount = 1
     root._prevInspect = null
+    root._inspectLastPid = row.pid
     root.inspectorOpen = true
     root.pollInspect()
   }
@@ -2076,17 +2151,90 @@ BarWidget {
     root.inspectorOpen = false
     inspectTimer.stop()
   }
+  function setInlineFollowName(on, nameQuery) {
+    if (on && nameQuery.trim() !== "") {
+      var changed = nameQuery.trim().toLowerCase() !== root.inspectFollowName.trim().toLowerCase()
+      root.inspectFollowByName = true
+      root.inspectFollowName = nameQuery.trim()
+      if (changed) {
+        root.inspectHistory = []
+        root.inspectDetail = null
+        root._prevInspect = null
+        root._inspectLastPid = 0
+        root.inspectRunCount = 1
+        root.inspectWaiting = false
+      }
+      root.inspectAlive = true
+      root.pollInspect()
+    } else {
+      root.inspectFollowByName = false
+      root.inspectWaiting = false
+    }
+  }
+  function spawnDetached(spec) {
+    if (!root.veilOwner || !root.engineReady) return
+    // Cap simultaneous detached windows at 6 to stay lean
+    var keys = root.detachedKeys.slice()
+    var specs = Object.assign({}, root.detachedSpecs)
+    while (keys.length >= 6) {
+      var old = keys.shift()
+      delete specs[old]
+    }
+    var key = "det-" + (++root._detachedSeq)
+    specs[key] = spec
+    keys.push(key)
+    root.detachedSpecs = specs
+    root.detachedKeys = keys
+  }
+  function popOutRow(row) {
+    if (!row || !(row.pid > 0)) return
+    var hkey = row.hkey || row.unit || ("pid" + row.pid)
+    root.spawnDetached({
+      target: { pid: row.pid, start: row.start || 0, name: row.name || "", hkey: hkey, canFocus: !!(row.windows && row.windows > 0) },
+      history: root.buildHistorySeed(row),
+      detail: null,
+      followByName: false,
+      followName: row.name ? String(row.name) : "",
+      runCount: 1,
+      graphMode: "cpuram"
+    })
+  }
+  function popOutCurrentInspector() {
+    if (!root.inspectorOpen) return
+    root.spawnDetached({
+      target: root.inspectTarget,
+      history: root.inspectHistory.slice(),
+      detail: root.inspectDetail,
+      followByName: root.inspectFollowByName,
+      followName: root.inspectFollowName,
+      runCount: root.inspectRunCount,
+      graphMode: procDetailView.graphMode || "cpuram"
+    })
+    root.closeInspector()
+  }
+  function closeDetachedInspector(winKey) {
+    var keys = root.detachedKeys.filter(function(k) { return k !== winKey })
+    var specs = Object.assign({}, root.detachedSpecs)
+    delete specs[winKey]
+    root.detachedSpecs = specs
+    root.detachedKeys = keys
+  }
   function pollInspect() {
-    if (!root.engineReady || !root.inspectTarget || inspectProc.running) return
-    inspectProc.command = root.capped(262144, 4, [root.binPath, "inspect", root.tok(root.inspectTarget)])
-    inspectProc.running = true
+    if (!root.engineReady || inspectProc.running) return
+    if (root.inspectFollowByName && root.inspectFollowName.trim() !== "") {
+      inspectProc.command = root.capped(262144, 4, [root.binPath, "inspect", "--name", root.inspectFollowName.trim().slice(0, 128)])
+      inspectProc.running = true
+    } else if (root.inspectTarget && root.inspectTarget.pid > 0 && root.inspectAlive) {
+      inspectProc.command = root.capped(262144, 4, [root.binPath, "inspect", root.tok(root.inspectTarget)])
+      inspectProc.running = true
+    }
   }
   Timer {
     id: inspectTimer
     interval: 1000
     repeat: true
     running: root.popupOpen && !root.prefsOpen && root.activeTab === "processes"
-             && root.inspectorOpen && root.inspectTarget !== null && root.inspectAlive
+             && root.inspectorOpen && (root.inspectFollowByName || (root.inspectTarget !== null && root.inspectAlive))
     onTriggered: root.pollInspect()
   }
   Process {
@@ -2098,11 +2246,42 @@ BarWidget {
         try {
           var d = JSON.parse(root.clip(text, 262144) || "{}")
           if (!d || d.ok !== true) {
-            root.inspectAlive = false
+            if (root.inspectFollowByName && d && d.waiting) {
+              root.inspectWaiting = true
+              root.inspectAlive = true
+              root._prevInspect = null
+              root.inspectLiveCpu = 0
+              root.inspectLiveReadKbs = 0
+              root.inspectLiveWriteKbs = 0
+              root.inspectLiveCtxtRate = 0
+              root.inspectMemberCpu = ({})
+              var wh = root.inspectHistory.slice()
+              wh.push({ ts: Date.now(), cpu: 0, pssMb: 0, rssMb: 0, gpuMb: 0, readKbs: 0, writeKbs: 0, waiting: true, restart: false })
+              if (wh.length > 180) wh = wh.slice(wh.length - 180)
+              root.inspectHistory = wh
+            } else {
+              root.inspectAlive = false
+              root.inspectWaiting = false
+            }
             return
           }
+          var wasWaiting = root.inspectWaiting
+          var pidChanged = (root._inspectLastPid > 0 && d.pid !== root._inspectLastPid)
+          var restarted = root.inspectFollowByName && (wasWaiting || pidChanged)
+          if (restarted) {
+            root.inspectRunCount = root.inspectRunCount + 1
+            root._prevInspect = null
+          }
+          root.inspectWaiting = false
+          root.inspectAlive = true
+          root._inspectLastPid = d.pid
+          root.inspectTarget = {
+            pid: d.pid, start: d.start || 0, name: d.name || "", hkey: d.hkey || "",
+            canFocus: !!(root.inspectTarget && root.inspectTarget.canFocus)
+          }
+
           var prev = root._prevInspect
-          var cpuPct = root.inspectLiveCpu
+          var cpuPct = 0
           var rKbs = 0, wKbs = 0, ctxRate = 0
           var mCpu = ({})
           if (prev && prev.pid === d.pid && d.total_jiffies > prev.total_jiffies) {
@@ -2148,7 +2327,9 @@ BarWidget {
             rssMb: (Number(d.rss_kb) || 0) / 1024.0,
             gpuMb: Number(d.gpu_mb) || 0,
             readKbs: rKbs,
-            writeKbs: wKbs
+            writeKbs: wKbs,
+            waiting: false,
+            restart: restarted
           })
           if (nextHist.length > 180) nextHist = nextHist.slice(nextHist.length - 180)
           root.inspectHistory = nextHist
@@ -3619,6 +3800,40 @@ BarWidget {
       onCloseRequested: root.closeMonitor(modelData)
       onSurfaceCycled: function(nextSurface) { root.setPref("monitorSurface", nextSurface) }
       onLabelsToggled: function(nextLabels) { root.setPref("monitorLabels", nextLabels) }
+    }
+  }
+
+  // Detached standalone Process Inspector windows (popped out from sparklines
+  // or the inline detail header; stay live even when the main popup closes).
+  Variants {
+    model: root.veilOwner ? root.detachedKeys : []
+    delegate: ProcessDetailWindow {
+      required property string modelData
+      readonly property var spec: root.detachedSpecs[modelData] || ({})
+      winKey: modelData
+      binPath: root.binPath
+      initTarget: spec.target || null
+      initHistory: spec.history || []
+      initDetail: spec.detail || null
+      initFollowByName: !!spec.followByName
+      initFollowName: spec.followName || ""
+      initRunCount: spec.runCount || 1
+      initGraphMode: spec.graphMode || "cpuram"
+      bgColor: Color.popups.background
+      textColor: Color.popups.text
+      accentColor: Color.accent
+      warnColor: Color.warning
+      critColor: Color.urgent
+      borderColor: Color.popups.border
+      fontFamily: Style.font.family
+      iconFamily: root.iconFont
+      cornerRadius: Style.cornerRadius
+      bodySize: Style.font.body
+      captionSize: Style.font.caption
+      trFn: function(k) { return root.tr(k) }
+      fmtMemFn: function(mb) { return root.fmtMem(mb) }
+      onCloseRequested: function(k) { root.closeDetachedInspector(k) }
+      onActionRequested: function(verb, obj) { if (obj) root.action(verb, obj) }
     }
   }
 
@@ -5719,7 +5934,11 @@ BarWidget {
           liveWriteKbs: root.inspectLiveWriteKbs
           liveCtxtRate: root.inspectLiveCtxtRate
           alive: root.inspectAlive
+          waiting: root.inspectWaiting
           canFocus: !!(root.inspectTarget && root.inspectTarget.canFocus)
+          followByName: root.inspectFollowByName
+          followName: root.inspectFollowName
+          runCount: root.inspectRunCount
           textColor: Color.popups.text
           accentColor: Color.accent
           warnColor: Color.warning
@@ -5734,6 +5953,8 @@ BarWidget {
           trFn: function(k) { return root.tr(k) }
           fmtMemFn: function(mb) { return root.fmtMem(mb) }
           onBackRequested: root.closeInspector()
+          onPopOutRequested: root.popOutCurrentInspector()
+          onToggleFollowName: function(on, q) { root.setInlineFollowName(on, q) }
           onActionRequested: function(verb, obj) {
             if (!obj) return
             root.action(verb, obj)
@@ -6104,12 +6325,13 @@ BarWidget {
                       }
                     }
 
-                    // Per-row smooth CPU sparkline (click to open deep Process Inspector).
+                    // Per-row smooth CPU sparkline (click to inspect; hover ↗ to pop out).
                     RowSparkline {
                       id: sparkCanvas
                       sd: root.sparkFor(app.unit, app.pid, 24 + root.sparkShiftSteps)
                       muted: !!app.frozen
                       onClicked: root.openInspector(app)
+                      onPopOutClicked: root.popOutRow(app)
                     }
 
                     ValueCell {
@@ -6347,11 +6569,12 @@ BarWidget {
                       elide: Text.ElideRight
                     }
                   }
-                  // Same smooth sparkline as the windowed rows (click to inspect).
+                  // Same smooth sparkline as the windowed rows (click to inspect; hover ↗ to pop out).
                   RowSparkline {
                     sd: root.sparkFor(bg.hkey, bg.pid, 24 + root.sparkShiftSteps)
                     muted: !!bg.frozen
                     onClicked: root.openInspector(bg)
+                    onPopOutClicked: root.popOutRow(bg)
                   }
                   ValueCell {
                     cellWidth: root.cpuColW
@@ -6449,11 +6672,12 @@ BarWidget {
                     font.pixelSize: Style.font.caption
                     elide: Text.ElideRight
                   }
-                  // Muted smooth sparkline + CPU%: informational, clickable to inspect.
+                  // Muted smooth sparkline + CPU%: informational, clickable to inspect / pop out.
                   RowSparkline {
                     sd: root.sparkFor(sys.hkey, sys.pid, 24 + root.sparkShiftSteps)
                     muted: true
                     onClicked: root.openInspector(sys)
+                    onPopOutClicked: root.popOutRow(sys)
                   }
                   ValueCell {
                     cellWidth: root.cpuColW

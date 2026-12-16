@@ -3248,13 +3248,35 @@ def _is_protected_comm(name):
     return name in EXCLUDE_COMMS or name in PROTECT_COMMS
 
 
+def _parse_search_terms(raw_query):
+    raw = (raw_query or "")[:256]
+    terms = [s.strip().lower() for s in raw.split("+")]
+    return [t for t in terms if t][:8]
+
+
+def _self_wrapper_pids():
+    skip = {os.getpid()}
+    cur = os.getpid()
+    for _ in range(4):
+        sd = _parse_stat_detail(read_trim("/proc/%d/stat" % cur, CAP_STATUS) or "")
+        ppid = sd[1] if sd else 0
+        if ppid <= 1 or ppid in skip:
+            break
+        cmdl = _read_cmdline_clean(ppid, 256)
+        if "task-manager" not in cmdl:
+            break
+        skip.add(ppid)
+        cur = ppid
+    return skip
+
+
 def cmd_search(raw_query):
-    q = (raw_query or "").strip()[:128].lower()
-    if not q:
+    terms = _parse_search_terms(raw_query)
+    if not terms:
         out({"background": [], "system": []})
         return
     uid = os.getuid()
-    self_pid = os.getpid()
+    skip_pids = _self_wrapper_pids()
     by_pid = group_by_pid(clients(monitors()))
     windowed_comms = {comm(p) for p in by_pid if comm(p) not in EXCLUDE_COMMS}
     marks = marker_pids()
@@ -3271,7 +3293,7 @@ def cmd_search(raw_query):
         if not e.name.isdigit():
             continue
         pid = int(e.name)
-        if pid == self_pid or any(pid == wp for wp in by_pid):
+        if pid in skip_pids or any(pid == wp for wp in by_pid):
             continue
         try:
             st = os.stat(e.path)
@@ -3281,16 +3303,18 @@ def cmd_search(raw_query):
         c = comm(pid)
         if owned and c in windowed_comms:
             continue
-        matched = (q in c.lower()) or (q in e.name)
+        c_low = c.lower()
+        matched = any((t in c_low) or (t in e.name) for t in terms)
         cg = proc_cgroup(pid)
         unit = cg[1] if cg else ""
-        if not matched and unit and q in unit.lower():
-            matched = True
+        if not matched and unit:
+            u_low = unit.lower()
+            matched = any(t in u_low for t in terms)
         cmdl = ""
         if not matched:
             cmdl = _read_cmdline_clean(pid, 320)
-            if q in cmdl.lower():
-                matched = True
+            cmd_low = cmdl.lower()
+            matched = any(t in cmd_low for t in terms)
         if not matched:
             continue
         if not cmdl:
@@ -3554,6 +3578,55 @@ def cmd_inspect(t):
         "fd_count": sum_fd if any_fd else None,
         "members": mrows,
     })
+
+
+def cmd_inspect_by_name(raw_name):
+    q = (raw_name or "").strip()[:128].lower()
+    if not q:
+        out({"ok": False, "waiting": True, "query": ""})
+        return
+    uid = os.getuid()
+    skip_pids = _self_wrapper_pids()
+    q_svc = q + ".service"
+    q_scp = q + ".scope"
+    best = None  # (rank, rss_kb, pid)
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        entries = []
+    for e in entries:
+        if not e.name.isdigit():
+            continue
+        pid = int(e.name)
+        if pid in skip_pids:
+            continue
+        try:
+            st = os.stat(e.path)
+        except OSError:
+            continue
+        owned = st.st_uid == uid
+        c_low = comm(pid).lower()
+        cg = proc_cgroup(pid)
+        unit_low = cg[1].lower() if cg else ""
+        if c_low == q:
+            br = 4
+        elif unit_low and unit_low in (q, q_svc, q_scp):
+            br = 3
+        elif q in c_low:
+            br = 2
+        elif (unit_low and q in unit_low) or (q in _read_cmdline_clean(pid, 320).lower()):
+            br = 1
+        else:
+            continue
+        rank = br + 4 if owned else br
+        rkb = rss_kb(pid)
+        cand = (rank, rkb, pid)
+        if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+            best = cand
+    if best is not None:
+        cmd_inspect((best[2], None))
+    else:
+        out({"ok": False, "waiting": True, "query": q})
 
 
 def cmd_pref(key, value):
@@ -10267,6 +10340,8 @@ def main(args):
     }
     if cmd == "state" and args[1:] in ([], ["--brief"]):
         cmd_state(args[1:] == ["--brief"])
+    elif cmd == "inspect" and len(args) == 3 and args[1] == "--name":
+        cmd_inspect_by_name(args[2])
     elif cmd in targeted:
         targeted[cmd](one())
     elif cmd == "search" and len(args) == 2:

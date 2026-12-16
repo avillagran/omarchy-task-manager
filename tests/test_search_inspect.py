@@ -77,6 +77,39 @@ class SearchAndInspectTest(unittest.TestCase):
             rs_gone = json.loads(subprocess.check_output([rb, 'inspect', '999999999']).decode())
             self.assertEqual(rs_gone, {'ok': False})
 
+    def test_multi_term_plus_search_and_inspect_by_name(self):
+        tok_a = f'tm_alpha_{os.getpid()}'
+        tok_b = f'tm_beta_{os.getpid()}'
+        pa = subprocess.Popen(
+            [sys.executable, '-c', f'import time; _="{tok_a}"; time.sleep(30)'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        pb = subprocess.Popen(
+            [sys.executable, '-c', f'import time; _="{tok_b}"; time.sleep(30)'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            q = f'{tok_a} + {tok_b}'
+            bins = [LIGHT] + ([_rust_bin()] if _rust_bin() else [])
+            for b in bins:
+                res = json.loads(subprocess.check_output([b, 'search', q]).decode())
+                # Both distinct processes (or grouped python3 with >=2 procs) must be found
+                total_procs = sum(r.get('procs', 0) for r in res['background'])
+                self.assertGreaterEqual(total_procs, 2, f'multi-term search failed on {b}: {res}')
+
+                # inspect --name finds live tok_a
+                ins = json.loads(subprocess.check_output([b, 'inspect', '--name', tok_a]).decode())
+                self.assertTrue(ins['ok'], f'inspect --name missed live process on {b}: {ins}')
+                self.assertIn(pa.pid, [m['pid'] for m in ins['members']])
+
+                # inspect --name returns waiting=true for absent process
+                miss = json.loads(subprocess.check_output([b, 'inspect', '--name', 'tm_no_such_proc_xyz987']).decode())
+                self.assertEqual(miss, {'ok': False, 'waiting': True, 'query': 'tm_no_such_proc_xyz987'})
+        finally:
+            for p in (pa, pb):
+                p.terminate()
+                p.wait(timeout=5)
+
 
 if __name__ == '__main__':
     unittest.main()

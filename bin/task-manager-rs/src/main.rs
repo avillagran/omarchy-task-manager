@@ -4462,18 +4462,55 @@ fn is_protected_comm(name: &str) -> bool {
     EXCLUDE_COMMS.contains(&name) || governor::PROTECT_COMMS.contains(&name)
 }
 
+fn parse_search_terms(raw: &str) -> Vec<String> {
+    raw.chars()
+        .take(256)
+        .collect::<String>()
+        .split('+')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect()
+}
+
+/// PIDs of our own process plus any immediate wrapper ancestors (`sh`, `timeout`,
+/// `task-manager-launch.sh`) whose cmdline invokes `task-manager`, so search and
+/// `inspect --name` never match their own CLI arguments.
+fn self_wrapper_pids() -> std::collections::BTreeSet<u64> {
+    let mut skip = std::collections::BTreeSet::new();
+    let mut cur = std::process::id() as u64;
+    skip.insert(cur);
+    for _ in 0..4 {
+        let ppid = read_capped(&format!("/proc/{cur}/stat"), CAP_STATUS)
+            .and_then(|s| parse_proc_stat_detail(&s))
+            .map(|d| d.1)
+            .unwrap_or(0);
+        if ppid <= 1 || !skip.insert(ppid) {
+            break;
+        }
+        let cmdl = read_cmdline_clean(ppid, 256);
+        if !cmdl.contains("task-manager") {
+            skip.remove(&ppid);
+            break;
+        }
+        cur = ppid;
+    }
+    skip
+}
+
 /// Search ALL processes without the 30 MiB floor or EXCLUDE_COMMS hiding so
 /// small/helper daemons (like `omarchy-ambient`) are always discoverable and
-/// inspectable by comm, unit, cmdline, or PID.
+/// inspectable by comm, unit, cmdline, or PID. Supports `+`-separated multi-term
+/// OR queries (e.g. `ambient + ttfx`).
 fn cmd_search(raw_query: &str) {
     use std::os::unix::fs::MetadataExt;
-    let q: String = raw_query.trim().chars().take(128).collect::<String>().to_lowercase();
-    if q.is_empty() {
+    let terms = parse_search_terms(raw_query);
+    if terms.is_empty() {
         println!("{{\"background\":[],\"system\":[]}}");
         return;
     }
     let uid = current_uid();
-    let self_pid = std::process::id() as u64;
+    let skip_pids = self_wrapper_pids();
     let mons = monitors();
     let mut by_pid: BTreeMap<u64, Vec<Win>> = BTreeMap::new();
     for w in clients(&mons) {
@@ -4499,7 +4536,7 @@ fn cmd_search(raw_query: &str) {
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
-        if pid == self_pid || windowed_set_contains(&by_pid, pid) {
+        if skip_pids.contains(&pid) || windowed_set_contains(&by_pid, pid) {
             continue;
         }
         let Ok(md) = fs::metadata(e.path()) else {
@@ -4512,17 +4549,17 @@ fn cmd_search(raw_query: &str) {
         }
         let c_low = c.to_lowercase();
         let pid_str = pid.to_string();
-        let mut matched = c_low.contains(&q) || pid_str.contains(&q);
+        let mut matched = terms.iter().any(|t| c_low.contains(t) || pid_str.contains(t));
         let unit = proc_cgroup(pid).map(|(_, u)| u).unwrap_or_default();
-        if !matched && !unit.is_empty() && unit.to_lowercase().contains(&q) {
-            matched = true;
+        if !matched && !unit.is_empty() {
+            let u_low = unit.to_lowercase();
+            matched = terms.iter().any(|t| u_low.contains(t));
         }
         let mut cmdl = String::new();
         if !matched {
             cmdl = read_cmdline_clean(pid, 320);
-            if cmdl.to_lowercase().contains(&q) {
-                matched = true;
-            }
+            let cmd_low = cmdl.to_lowercase();
+            matched = terms.iter().any(|t| cmd_low.contains(t));
         }
         if !matched {
             continue;
@@ -4932,6 +4969,72 @@ fn cmd_inspect(t: Target) {
         opt_u64(any_fd.then_some(sum_fd)),
         members_json.join(",")
     );
+}
+
+/// Follow-by-name inspect: resolves the best live PID matching `raw_name`
+/// (exact comm > exact unit > comm substring > unit/cmdline substring, owned
+/// preferred, highest RSS tiebreak) and runs `cmd_inspect`. When no matching
+/// process is currently alive, emits `{"ok":false,"waiting":true,"query":...}`
+/// so the inspector preserves history across restarts and re-attaches seamlessly.
+fn cmd_inspect_by_name(raw_name: &str) {
+    use std::os::unix::fs::MetadataExt;
+    let q: String = raw_name.trim().chars().take(128).collect::<String>().to_lowercase();
+    if q.is_empty() {
+        println!("{{\"ok\":false,\"waiting\":true,\"query\":\"\"}}");
+        return;
+    }
+    let uid = current_uid();
+    let skip_pids = self_wrapper_pids();
+    let q_svc = format!("{q}.service");
+    let q_scp = format!("{q}.scope");
+
+    let mut best: Option<(u8, u64, u64)> = None; // (rank, rss_kb, pid)
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for e in entries.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            if skip_pids.contains(&pid) {
+                continue;
+            }
+            let Ok(md) = fs::metadata(e.path()) else {
+                continue;
+            };
+            let owned = md.uid() == uid;
+            let c_low = comm(pid).to_lowercase();
+            let unit_low = proc_cgroup(pid)
+                .map(|(_, u)| u.to_lowercase())
+                .unwrap_or_default();
+            let base_rank: Option<u8> = if c_low == q {
+                Some(4)
+            } else if !unit_low.is_empty() && (unit_low == q || unit_low == q_svc || unit_low == q_scp) {
+                Some(3)
+            } else if c_low.contains(&q) {
+                Some(2)
+            } else if (!unit_low.is_empty() && unit_low.contains(&q))
+                || read_cmdline_clean(pid, 320).to_lowercase().contains(&q)
+            {
+                Some(1)
+            } else {
+                None
+            };
+            let Some(br) = base_rank else { continue };
+            let rank = if owned { br + 4 } else { br };
+            let rkb = rss_kb(pid);
+            let cand = (rank, rkb, pid);
+            if best.is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
+                best = Some(cand);
+            }
+        }
+    }
+    if let Some((_, _, pid)) = best {
+        cmd_inspect(Target { pid, start: None });
+    } else {
+        println!(
+            "{{\"ok\":false,\"waiting\":true,\"query\":\"{}\"}}",
+            json_escape(&q)
+        );
+    }
 }
 
 /// Set a UI preference (persisted, read back via state.prefs).
@@ -7125,6 +7228,7 @@ fn main() {
         "thaw-pid" => cmd_thaw_pid(one()),
         "kill-pid" => cmd_kill_pid(one()),
         "procs" => cmd_procs(one()),
+        "inspect" if args.len() == 4 && args[2] == "--name" => cmd_inspect_by_name(&args[3]),
         "inspect" => cmd_inspect(one()),
         "search" if args.len() == 3 => cmd_search(&args[2]),
         "governor-explain" => governor::cmd_explain(),
