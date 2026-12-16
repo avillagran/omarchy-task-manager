@@ -2013,6 +2013,10 @@ BarWidget {
         } catch (e) {}
       }
     }
+    onExited: {
+      var cur = root.filterText.trim()
+      if (cur !== "" && cur !== root._lastSearchQ) Qt.callLater(root.runDeepSearch)
+    }
   }
 
   // --- Detailed live Process Inspector (clicked sparkline / I key) ----------
