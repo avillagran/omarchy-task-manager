@@ -6104,7 +6104,7 @@ BarWidget {
                     RowSparkline {
                       id: sparkCanvas
                       sd: root.sparkFor(app.unit, app.pid, 24 + root.sparkShiftSteps)
-                      muted: app.frozen
+                      muted: !!app.frozen
                       onClicked: root.openInspector(app)
                     }
 
@@ -6346,7 +6346,7 @@ BarWidget {
                   // Same smooth sparkline as the windowed rows (click to inspect).
                   RowSparkline {
                     sd: root.sparkFor(bg.hkey, bg.pid, 24 + root.sparkShiftSteps)
-                    muted: bg.frozen
+                    muted: !!bg.frozen
                     onClicked: root.openInspector(bg)
                   }
                   ValueCell {
