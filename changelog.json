@@ -4,36 +4,46 @@
     "date": "2026-12-15",
     "title": {
       "en": "Compositor-accurate veil Z-order & in-app Changelog",
-      "es": "Orden Z exacto para velos y pestaña de Cambios",
-      "pt": "Ordem Z exata dos véus e aba de Novidades",
-      "fr": "Ordre Z exact des voiles et onglet Journal",
-      "de": "Exakte Z-Reihenfolge der Schleier & Changelog-Tab"
+      "es": "Orden Z exacto para velos y pestaña de Cambios integrada",
+      "pt": "Ordem Z exata dos véus e aba de Novidades integrada",
+      "fr": "Ordre Z exact des voiles et onglet Journal intégré",
+      "de": "Exakte Z-Reihenfolge der Schleier & integrierter Changelog"
     },
     "items": {
       "en": [
-        "Fixed frozen-app veil Z-order on Hyprland 0.57+: preserves real compositor stacking instead of focusHistoryID so a buried paused app's veil never paints over the front window.",
-        "Veils now self-heal Z-order on normal syncs and wait for confirmed Z-order before fading in.",
-        "Added this Changelog tab in Settings (after Hyprland, shortcuts 1–5 and Tab)."
+        "Compositor Z-order for frozen veils (Hyprland 0.57+): preserves Hyprland's real bottom-to-top m_windows stacking instead of sorting by focusHistoryID, fixing cases where follow_mouse or hl.dsp.focus raised a buried paused app's veil over the active front window.",
+        "Separate floating planes & automatic self-healing: stacks unpinned and pinned floating windows independently, checks every veil's real compositor index directly so misplaced veils fix themselves on normal syncs (no --force-z needed), and emits 0 commands once settled.",
+        "Z-order-gated fade-in: placed_veils now requires confirmed compositor Z-order in addition to matching rect, workspace, and pin state before fading a new veil in, eliminating misplaced flash frames.",
+        "100% Rust + Python parity & regressions: mirrored the new planner and regression tests across bin/task-manager-rs/src/veil.rs and bin/task_manager_light.py, verified live on Apple Silicon (M2 Pro) and Intel Macs.",
+        "In-app Changelog tab: added a lazy-loaded, 5-language Changelog tab right after Hyprland in Settings (shortcuts 1–5 and Tab) with zero shell startup overhead."
       ],
       "es": [
-        "Corregido el eje Z de los velos en Hyprland 0.57+: conserva el apilamiento real del compositor en vez de focusHistoryID, evitando que un velo de fondo tape la ventana activa.",
-        "Los velos ahora se autocorrigen en sincronizaciones normales y esperan confirmación de eje Z antes de aparecer.",
-        "Agregada esta pestaña de Cambios en Preferencias (después de Hyprland, atajos 1–5 y Tab)."
+        "Orden Z real del compositor para velos (Hyprland 0.57+): conserva el apilamiento real m_windows de Hyprland en lugar de ordenar por focusHistoryID, corrigiendo los casos donde follow_mouse o hl.dsp.focus pintaban el velo de una app pausada detrás encima de la ventana activa.",
+        "Planos flotantes separados y autocorrección: apila ventanas flotantes fijadas (pinned) y normales por separado, verifica el índice real de cada velo en clients para autocorregirse en sincronizaciones normales (sin --force-z) y emite 0 comandos cuando ya está estable.",
+        "Fade-in validado por eje Z: placed_veils ahora exige confirmación de orden Z además de rectángulo, workspace y estado de pin antes de mostrar un velo nuevo, evitando parpadeos sobre otras ventanas.",
+        "Paridad 100% Rust + Python y tests de regresión: misma lógica y pruebas en bin/task-manager-rs/src/veil.rs y bin/task_manager_light.py, verificado en vivo en Apple Silicon (M2 Pro) y Macs Intel.",
+        "Pestaña de Cambios integrada: nueva pestaña en Preferencias justo después de Hyprland (atajos 1–5 y Tab), localizada en 5 idiomas y con carga perezosa (0 costo al iniciar el shell)."
       ],
       "pt": [
-        "Corrigida a ordem Z dos véus no Hyprland 0.57+: preserva o empilhamento real do compositor em vez de focusHistoryID, evitando que um véu em segundo plano cubra a janela ativa.",
-        "Os véus agora corrigem a ordem Z automaticamente em sincronizações normais e aguardam confirmação antes de aparecer.",
-        "Adicionada esta aba de Novidades nas Preferências (após Hyprland, atalhos 1–5 e Tab)."
+        "Ordem Z real do compositor para véus (Hyprland 0.57+): preserva o empilhamento real m_windows em vez de ordenar por focusHistoryID, corrigindo casos em que follow_mouse ou hl.dsp.focus desenhavam o véu de um app pausado em segundo plano sobre a janela ativa.",
+        "Planos flutuantes separados e autocorreção: empilha janelas flutuantes fixadas (pinned) e normais separadamente, verifica o índice real de cada véu para autocorrigir em sincronizações normais e emite 0 comandos quando estabilizado.",
+        "Fade-in validado por ordem Z: placed_veils agora exige confirmação de ordem Z além de geometria, workspace e pin antes de exibir um novo véu.",
+        "Paridade 100% Rust + Python e regressões: mesma lógica e testes em veil.rs e task_manager_light.py, validados ao vivo em Apple Silicon (M2 Pro) e Macs Intel.",
+        "Aba de Novidades integrada: nova aba nas Preferências logo após Hyprland (atalhos 1–5 e Tab), traduzida em 5 idiomas e carregada sob demanda (zero custo na inicialização)."
       ],
       "fr": [
-        "Correction de l'ordre Z des voiles sous Hyprland 0.57+ : conserve l'empilement réel du compositeur au lieu de focusHistoryID pour éviter qu'un voile en arrière-plan ne recouvre la fenêtre active.",
-        "Les voiles se corrigent désormais automatiquement lors des synchronisations normales et attendent la confirmation de l'ordre Z avant d'apparaître.",
-        "Ajout de cet onglet Journal dans les Préférences (après Hyprland, raccourcis 1–5 et Tab)."
+        "Ordre Z réel du compositeur pour les voiles (Hyprland 0.57+) : conserve l'empilement m_windows au lieu de trier par focusHistoryID, corrigeant les cas où follow_mouse ou hl.dsp.focus affichaient le voile d'une app pausée par-dessus la fenêtre active.",
+        "Plans flottants séparés et auto-réparation : empile séparément les fenêtres épinglées et normales, vérifie directement la position réelle de chaque voile pour se corriger lors des syncs normaux et n'émet 0 commande une fois stabilisé.",
+        "Apparition filtrée par l'ordre Z : placed_veils exige désormais un ordre Z confirmé en plus de la géométrie, de l'espace de travail et de l'état épinglé avant d'afficher un nouveau voile.",
+        "Parité 100 % Rust + Python et tests de régression : logique identique dans veil.rs et task_manager_light.py, vérifiée en direct sur Apple Silicon (M2 Pro) et Mac Intel.",
+        "Onglet Journal intégré : nouvel onglet dans les Préférences juste après Hyprland (raccourcis 1–5 et Tab), traduit en 5 langues et chargé à la demande (coût nul au démarrage)."
       ],
       "de": [
-        "Z-Reihenfolge der Schleier unter Hyprland 0.57+ korrigiert: nutzt das echte Compositor-Stacking statt focusHistoryID, sodass ein pausierter Hintergrund-Schleier nie das aktive Fenster überdeckt.",
-        "Schleier korrigieren ihre Z-Reihenfolge nun automatisch bei normalen Syncs und blenden erst nach bestätigter Position ein.",
-        "Neuer Changelog-Tab in den Einstellungen (nach Hyprland, Kürzel 1–5 und Tab)."
+        "Echte Compositor-Z-Reihenfolge für Schleier (Hyprland 0.57+): nutzt das echte m_windows-Stacking statt focusHistoryID, sodass follow_mouse oder hl.dsp.focus keinen Hintergrund-Schleier über das aktive Fenster ziehen.",
+        "Getrennte Floating-Ebenen & Selbstheilung: stapelt angeheftete und normale Floating-Fenster getrennt, prüft den echten Compositor-Index jedes Schleiers für automatische Korrektur bei normalen Syncs und sendet 0 Befehle im Ruhezustand.",
+        "Z-geprüftes Einblenden: placed_veils verlangt vor dem Fade-in nun neben Geometrie, Workspace und Pin-Status auch eine bestätigte Z-Position.",
+        "100 % Rust- + Python-Parität & Regressionstests: identische Logik in veil.rs und task_manager_light.py, live verifiziert auf Apple Silicon (M2 Pro) und Intel-Macs.",
+        "Integrierter Changelog-Tab: neuer 5-sprachiger Tab in den Einstellungen direkt nach Hyprland (Tasten 1–5 und Tab), lazy geladen ohne Startkosten."
       ]
     }
   },
@@ -41,37 +51,47 @@
     "version": "0.9.5",
     "date": "2026-12-15",
     "title": {
-      "en": "Deterministic Hardware Auto-Probe & upstream-clean OS setup",
-      "es": "Auto-Probe determinista de hardware y parches alineados con upstream",
-      "pt": "Auto-Probe determinístico de hardware e patches alinhados ao upstream",
-      "fr": "Auto-Probe matériel déterministe et correctifs alignés upstream",
-      "de": "Deterministischer Hardware-Auto-Probe & sauberes OS-Setup"
+      "en": "Deterministic Hardware Auto-Probe, procfs timerslack fix & clean OS drop-ins",
+      "es": "Hardware Auto-Probe determinista, fix timerslack procfs y parches limpios",
+      "pt": "Hardware Auto-Probe determinístico, fix timerslack procfs e patches limpos",
+      "fr": "Hardware Auto-Probe déterministe, correctif timerslack procfs et drop-ins propres",
+      "de": "Deterministischer Hardware-Auto-Probe, timerslack-Fix & saubere OS-Drop-ins"
     },
     "items": {
       "en": [
-        "Added Hardware Auto-Probe in Performance Lab to recommend and apply safe rootless toggles for your machine with 1-click Undo.",
-        "Purged retired OS proposals from setup, keeping only upstream-merged +cpu and +nice drop-ins with automatic legacy cleanup.",
-        "Fixed procfs timerslack handling and guarded Focus Slice to CPUs with at least 4 P-cores."
+        "Hardware Check & Auto-Configure (task-manager probe): instant (~3 ms Rust / ~28 ms Python), 100% rootless card in Settings → Lab that inspects hardware invariants (RAM tier, zram, CPU P/E topology, sched_ext, root disk scheduler, HDD/SSD, Btrfs, D3cold GPU class) and tests live syscall capabilities on a temporary self-thread.",
+        "Transparent preview & atomic 1-click Undo: shows Current → Recommended + reason for every Lab toggle, respects manual overrides, and applies or reverts changes atomically via prefs-batch (with __unset__ support).",
+        "Linux timerslack_ns procfs fix: corrected path lookup from /proc/<pid>/task/<tid>/timerslack_ns (ENOENT) to /proc/<tid>/timerslack_ns, restoring real timer coalescing on Chromium/Electron UserNS renderers.",
+        "Hybrid CPU Focus Slice guard: restricts 2.0 ms EEVDF focus slicing to CPUs with >= 4 P-cores so fanless 2P+4E laptops never suffer scheduling overhead.",
+        "Upstream-aligned OS setup: purged retired/rejected upstream proposals (+io/io.max, two-tier zram, mTHP, MGLRU) and kept only the two merged Omarchy drop-ins (+cpu #22607 and +nice #23096), plus a 1-click Remove retired cleanup for upgraders."
       ],
       "es": [
-        "Agregado Hardware Auto-Probe en Lab para recomendar y aplicar ajustes sin root según tu equipo, con deshacer en 1 clic.",
-        "Limpiados los parches de sistema retirados: se mantienen solo los drop-ins +cpu y +nice aceptados en upstream con limpieza automática.",
-        "Corregido el manejo de timerslack en procfs y protegido Focus Slice a CPUs con al menos 4 P-cores."
+        "Chequeo de hardware y Auto-configurar (task-manager probe): tarjeta instantánea (~3 ms Rust / ~28 ms Python) y 100% sin root en Preferencias → Lab que analiza RAM, zram, topología P/E de CPU, sched_ext, planificador de disco, HDD/SSD, Btrfs y GPU D3cold, además de probar syscalls reales en un hilo efímero.",
+        "Vista previa transparente y Deshacer atómico en 1 clic: muestra Actual → Recomendado + motivo por cada ajuste de Lab, respeta cambios manuales y aplica o revierte todo atómicamente con prefs-batch.",
+        "Corrección de timerslack_ns en procfs: cambiado de /proc/<pid>/task/<tid>/timerslack_ns (ENOENT) a /proc/<tid>/timerslack_ns, restaurando la coalescencia real de timers en renderers UserNS de Chromium/Electron.",
+        "Protección Focus Slice en CPUs híbridas: limita el slice EEVDF de 2,0 ms a CPUs con >= 4 P-cores para proteger portátiles sin ventilador (2P+4E).",
+        "Parches de sistema alineados con upstream: eliminadas las propuestas retiradas (+io/io.max, zram de 2 niveles, mTHP, MGLRU) manteniendo solo los dos drop-ins aceptados (+cpu #22607 y +nice #23096), con botón de limpieza automática de archivos heredados."
       ],
       "pt": [
-        "Adicionado Hardware Auto-Probe no Lab para recomendar e aplicar ajustes sem root para a sua máquina, com Desfazer em 1 clique.",
-        "Removidos patches de sistema aposentados, mantendo apenas os drop-ins +cpu e +nice aceitos no upstream com limpeza automática.",
-        "Corrigido o tratamento de timerslack no procfs e limitado o Focus Slice a CPUs com pelo menos 4 P-cores."
+        "Hardware Check & Auto-Configure (task-manager probe): cartão instantâneo (~3 ms Rust / ~28 ms Python) e 100% sem root em Preferências → Lab que inspeciona RAM, zram, topologia P/E, sched_ext, agendador de disco, HDD/SSD, Btrfs e GPU D3cold e valida syscalls ao vivo.",
+        "Prévia transparente e Desfazer atômico em 1 clique: exibe Atual → Recomendado + motivo para cada opção do Lab, respeita escolhas manuais e aplica ou reverte atomicamente via prefs-batch.",
+        "Correção de timerslack_ns no procfs: ajustado de /proc/<pid>/task/<tid>/timerslack_ns (ENOENT) para /proc/<tid>/timerslack_ns, restaurando a coalescência de timers em renderizadores UserNS.",
+        "Proteção Focus Slice em CPUs híbridas: limita o slice EEVDF de 2,0 ms a CPUs com >= 4 P-cores para proteger notebooks sem ventoinha (2P+4E).",
+        "Patches de sistema alinhados ao upstream: removidas propostas aposentadas (+io/io.max, zram em 2 camadas, mTHP, MGLRU), mantendo apenas os drop-ins aceitos (+cpu #22607 e +nice #23096) com limpeza em 1 clique."
       ],
       "fr": [
-        "Ajout du Hardware Auto-Probe dans Labo pour recommander et appliquer les réglages sans root adaptés à votre machine avec Annuler en 1 clic.",
-        "Suppression des correctifs système retirés : seuls les drop-ins +cpu et +nice fusionnés en amont sont conservés, avec nettoyage automatique.",
-        "Correction de la gestion timerslack via procfs et limitation de Focus Slice aux CPU ayant au moins 4 P-cores."
+        "Hardware Check & Auto-Configure (task-manager probe) : carte instantanée (~3 ms Rust / ~28 ms Python) 100 % sans root dans Préférences → Labo inspectant RAM, zram, topologie P/E, sched_ext, ordonnanceur disque, HDD/SSD, Btrfs et GPU D3cold avec test réel des syscalls.",
+        "Aperçu transparent et Annuler atomique en 1 clic : affiche Actuel → Recommandé + raison pour chaque option Labo, respecte les réglages manuels et applique ou annule atomiquement via prefs-batch.",
+        "Correctif timerslack_ns procfs : chemin corrigé de /proc/<pid>/task/<tid>/timerslack_ns (ENOENT) vers /proc/<tid>/timerslack_ns, rétablissant la coalescence des timers sur Chromium/Electron UserNS.",
+        "Garde Focus Slice sur CPU hybrides : limite le slice EEVDF 2,0 ms aux CPU dotés d'au moins 4 P-cores pour préserver les machines sans ventilateur (2P+4E).",
+        "Correctifs système alignés upstream : suppression des propositions retirées (+io/io.max, zram 2 niveaux, mTHP, MGLRU) pour ne garder que +cpu (#22607) et +nice (#23096) avec nettoyage en 1 clic."
       ],
       "de": [
-        "Hardware-Auto-Probe im Labor hinzugefügt, um passende Rootless-Optionen für dein Gerät mit 1-Klick-Rückgängig vorzuschlagen.",
-        "Verworfene OS-Patches entfernt; nur die upstream gemergten +cpu- und +nice-Drop-ins bleiben mit automatischer Bereinigung erhalten.",
-        "procfs-Timerslack-Handling korrigiert und Focus Slice auf CPUs mit mindestens 4 P-Cores beschränkt."
+        "Hardware Check & Auto-Configure (task-manager probe): sofortige (~3 ms Rust / ~28 ms Python), 100 % rootlose Karte in Einstellungen → Labor zur Prüfung von RAM, zram, P/E-Topologie, sched_ext, Disk-Scheduler, HDD/SSD, Btrfs, D3cold-GPU und Live-Syscalls.",
+        "Transparente Vorschau & atomares 1-Klick-Rückgängig: zeigt Aktuell → Empfohlen + Grund je Lab-Schalter, respektiert manuelle Einstellungen und wendet Änderungen atomar per prefs-batch an oder macht sie rückgängig.",
+        "Linux-timerslack_ns-procfs-Fix: Pfad von /proc/<pid>/task/<tid>/timerslack_ns (ENOENT) auf /proc/<tid>/timerslack_ns korrigiert, wodurch Timer-Coalescing bei Chromium/Electron-UserNS-Renderern wieder greift.",
+        "Focus-Slice-Schutz für Hybrid-CPUs: beschränkt 2,0-ms-EEVDF-Slices auf CPUs mit >= 4 P-Cores zum Schutz lüfterloser 2P+4E-Geräte.",
+        "Upstream-sauberes OS-Setup: verworfene Vorschläge (+io/io.max, 2-Tier-zram, mTHP, MGLRU) entfernt; nur die gemergten Drop-ins (+cpu #22607, +nice #23096) bleiben samt 1-Klick-Bereinigung erhalten."
       ]
     }
   },
@@ -79,37 +99,52 @@
     "version": "0.9.4",
     "date": "2026-12-15",
     "title": {
-      "en": "Isolated NVML gpu-stream, Hyprland batch FPS & Apple M4 GPU",
-      "es": "gpu-stream NVML aislado, FPS por lotes en Hyprland y GPU Apple M4",
-      "pt": "gpu-stream NVML isolado, FPS em lote no Hyprland e GPU Apple M4",
-      "fr": "gpu-stream NVML isolé, FPS par lot Hyprland et GPU Apple M4",
-      "de": "Isolierter NVML gpu-stream, Hyprland-Batch-FPS & Apple-M4-GPU"
+      "en": "Isolated NVML gpu-stream, [[BATCH]] FPS, <=16 GB ANR cache & Apple M4 GPU",
+      "es": "gpu-stream NVML aislado, FPS [[BATCH]], caché ANR <=16 GB y GPU Apple M4",
+      "pt": "gpu-stream NVML isolado, FPS [[BATCH]], cache ANR <=16 GB e GPU Apple M4",
+      "fr": "gpu-stream NVML isolé, FPS [[BATCH]], cache ANR <=16 Go et GPU Apple M4",
+      "de": "Isolierter NVML gpu-stream, [[BATCH]]-FPS, <=16-GB-ANR-Cache & Apple-M4-GPU"
     },
     "items": {
       "en": [
-        "Isolated NVIDIA NVML telemetry into a short-lived gpu-stream child to reclaim ~27 MB idle RSS.",
-        "Switched FPS snapshots to Hyprland [[BATCH]], added <=16 GB ANR tolerance cache, background-tab calm-skip, and 4 s harmonic cadence.",
-        "Added Apple Silicon aurora-g16 (M4) GPU attribution and shared multi-monitor QML streaming."
+        "Isolated NVIDIA NVML gpu-stream child: replaces 600/min nvidia-smi forks with 0 forks/min steady-state, 14.2× faster GPU polling (174.6 → 12.3 ms p50), and 100% reclaim of the ~27–31 MB NVML mmap on close so watch stays at ~4.3–5.2 MB RSS.",
+        "Zero-fork Hyprland [[BATCH]] FPS streaming: replaces 16-fork hyprctl polling with a single JSON socket batch (0 forks/min, 0.13–1.54 ms p95 across 7 machines, 263× faster on desktop).",
+        "<=16 GB ANR tolerance cache: cuts calm Hyprland ANR IPCs from 60 → 0.0 /min on 8–16 GB Macs and Intel Mac mini while keeping instant invalidation on config reloads or freeze events.",
+        "Background browser tab calm-skip & fast promotion restore: keeps calm-skip active even with throttled background tabs (8.05× lower daemon CPU: 1,058 → 131 ms/min, 0.0 idle tmpfs writes/min) and restores promoted tabs in 255–502 ms.",
+        "Apple M4 aurora-g16 & cross-arch DRM streaming: fixes Apple M4 GPU process attribution (0 → 16 procs) alongside 0.43–3.99 ms in-process aurora and Intel i915 DRM streaming with zero child processes.",
+        "4.00 s harmonic cadence & multi-monitor QML sync: aligns closed-card streaming to a unified 4.00 s grid, shares active tab/prefs/GPU history across monitors via Shared.js, and localizes D3cold GPU cards across all 5 languages."
       ],
       "es": [
-        "Telemetría NVML aislada en un subproceso gpu-stream efímero para recuperar ~27 MB de RSS en reposo.",
-        "FPS por [[BATCH]] de Hyprland, caché de tolerancia ANR en <=16 GB, calm-skip con pestañas en segundo plano y cadencia armónica de 4 s.",
-        "Atribución de GPU Apple Silicon aurora-g16 (M4) y streaming QML compartido entre monitores."
+        "Subproceso gpu-stream NVML aislado: reemplaza 600 forks/min de nvidia-smi por 0 forks/min en régimen, polling GPU 14,2× más rápido (174,6 → 12,3 ms p50) y recuperación del 100% del mmap NVML (~27–31 MB) al cerrar, manteniendo watch en ~4,3–5,2 MB RSS.",
+        "Streaming FPS por [[BATCH]] de Hyprland sin forks: reemplaza 16 forks de hyprctl por un único batch JSON por socket (0 forks/min, 0,13–1,54 ms p95 en 7 equipos, hasta 263× más rápido).",
+        "Caché de tolerancia ANR en <=16 GB: reduce los IPCs ANR en reposo de 60 → 0,0 /min en equipos de 8–16 GB con invalidación inmediata ante recargas de configuración o congelamiento.",
+        "Calm-skip con pestañas en segundo plano y restauración rápida: mantiene el ahorro en reposo aun con pestañas limitadas (8,05× menos CPU del demonio: 1.058 → 131 ms/min, 0,0 escrituras tmpfs/min) y restaura pestañas activadas en 255–502 ms.",
+        "Atribución GPU Apple M4 aurora-g16 y DRM multi-arquitectura: corrige procesos GPU en Apple M4 (0 → 16 procesos) y suma streaming in-process aurora e Intel i915 en 0,43–3,99 ms sin subprocesos.",
+        "Cadencia armónica de 4,00 s y sincronización QML multi-monitor: unifica frames cerrados cada 4,00 s, comparte pestaña/preferencias/historial GPU entre monitores vía Shared.js y localiza estados D3cold en 5 idiomas."
       ],
       "pt": [
-        "Telemetria NVML isolada em um processo gpu-stream efêmero para recuperar ~27 MB de RSS em repouso.",
-        "Snapshots de FPS via [[BATCH]] do Hyprland, cache de tolerância ANR em <=16 GB, calm-skip para abas em segundo plano e cadência harmônica de 4 s.",
-        "Atribuição de GPU Apple Silicon aurora-g16 (M4) e streaming QML compartilhado entre monitores."
+        "Processo gpu-stream NVML isolado: substitui 600 forks/min de nvidia-smi por 0 forks/min, polling 14,2× mais rápido (174,6 → 12,3 ms p50) e devolução de 100% do mmap NVML (~27–31 MB) ao fechar, mantendo watch em ~4,3–5,2 MB RSS.",
+        "Streaming FPS via [[BATCH]] do Hyprland sem forks: substitui 16 forks de hyprctl por um único batch JSON via socket (0 forks/min, 0,13–1,54 ms p95 em 7 máquinas, até 263× mais rápido).",
+        "Cache de tolerância ANR em <=16 GB: reduz IPCs ANR ociosos de 60 → 0,0 /min em Macs de 8–16 GB com invalidação imediata em recargas de configuração.",
+        "Calm-skip com abas em segundo plano e restauração rápida: mantém o calm-skip ativo (8,05× menos CPU do daemon: 1.058 → 131 ms/min, 0,0 escritas tmpfs/min) e restaura abas promovidas em 255–502 ms.",
+        "Apple M4 aurora-g16 e DRM multi-arquitetura: corrige a atribuição de processos GPU no M4 (0 → 16 processos) junto ao streaming in-process aurora e Intel i915 (0,43–3,99 ms).",
+        "Cadência harmônica de 4,00 s e sincronização QML multi-monitor: alinha frames fechados a cada 4,00 s, sincroniza abas/preferências/histórico GPU via Shared.js e traduz o estado D3cold nos 5 idiomas."
       ],
       "fr": [
-        "Télémétrie NVML isolée dans un sous-processus gpu-stream éphémère pour libérer ~27 Mo de RSS au repos.",
-        "Snapshots FPS en [[BATCH]] Hyprland, cache de tolérance ANR <=16 Go, calm-skip des onglets en arrière-plan et cadence harmonique de 4 s.",
-        "Attribution GPU Apple Silicon aurora-g16 (M4) et flux QML partagé multi-écrans."
+        "Processus gpu-stream NVML isolé : remplace 600 forks/min de nvidia-smi par 0 fork/min, sondage GPU 14,2× plus rapide (174,6 → 12,3 ms p50) et libération de 100 % du mmap NVML (~27–31 Mo) à la fermeture (watch reste à ~4,3–5,2 Mo RSS).",
+        "Streaming FPS Hyprland [[BATCH]] sans fork : remplace 16 forks hyprctl par un seul lot JSON sur socket (0 fork/min, 0,13–1,54 ms p95 sur 7 machines, jusqu'à 263× plus rapide).",
+        "Cache de tolérance ANR <=16 Go : réduit les IPC ANR au repos de 60 → 0,0 /min sur les machines 8–16 Go avec invalidation instantanée lors d'un rechargement.",
+        "Calm-skip avec onglets en arrière-plan et reprise rapide : 8,05× moins de CPU démon (1 058 → 131 ms/min, 0,0 écriture tmpfs/min) et restauration d'onglet en 255–502 ms.",
+        "Apple M4 aurora-g16 et streaming DRM multi-arch : corrige l'attribution des processus GPU sur M4 (0 → 16 processus) avec streaming in-process aurora et Intel i915 en 0,43–3,99 ms.",
+        "Cadence harmonique 4,00 s et synchro QML multi-écrans : aligne les trames fermées sur 4,00 s, partage onglets/préférences/historique GPU via Shared.js et localise les cartes D3cold en 5 langues."
       ],
       "de": [
-        "NVIDIA-NVML-Telemetrie in einen kurzlebigen gpu-stream-Prozess isoliert (~27 MB weniger Idle-RSS).",
-        "FPS-Snapshots per Hyprland-[[BATCH]], <=16-GB-ANR-Cache, Background-Tab-Calm-Skip und harmonischer 4-s-Takt.",
-        "Apple-Silicon-aurora-g16-(M4)-GPU-Zuordnung und geteiltes Multi-Monitor-QML-Streaming."
+        "Isolierter NVIDIA-NVML-gpu-stream-Prozess: ersetzt 600/min nvidia-smi-Forks durch 0 Forks/min, 14,2× schnelleres GPU-Polling (174,6 → 12,3 ms p50) und 100 % Freigabe der ~27–31 MB NVML-mmap beim Schließen (~4,3–5,2 MB watch-RSS).",
+        "Zero-Fork-Hyprland-[[BATCH]]-FPS-Streaming: ersetzt 16 hyprctl-Forks durch einen einzigen JSON-Socket-Batch (0 Forks/min, 0,13–1,54 ms p95 auf 7 Geräten, bis zu 263× schneller).",
+        "<=16-GB-ANR-Toleranz-Cache: senkt ruhige Hyprland-ANR-IPCs von 60 → 0,0 /min auf 8–16-GB-Geräten bei sofortiger Invalidierung bei Reloads oder Freeze-Ereignissen.",
+        "Background-Tab-Calm-Skip & schnelles Wiederherstellen: hält Calm-Skip trotz Hintergrund-Tabs aktiv (8,05× weniger Daemon-CPU: 1.058 → 131 ms/min, 0,0 Idle-tmpfs-Writes/min) und stellt aktivierte Tabs in 255–502 ms wieder her.",
+        "Apple-M4-aurora-g16- & Multi-Arch-DRM-Streaming: behebt M4-GPU-Prozesszuordnung (0 → 16 Prozesse) samt 0,43–3,99 ms In-Process-Streaming für aurora und Intel i915.",
+        "4,00-s-Harmoniktakt & Multi-Monitor-QML-Sync: einheitlicher 4,00-s-Takt bei geschlossener Karte, geteilter Tab-/Prefs-/GPU-Verlauf über Shared.js und lokalisierte D3cold-Karten in 5 Sprachen."
       ]
     }
   },
@@ -117,32 +152,42 @@
     "version": "0.9.2",
     "date": "2026-12-14",
     "title": {
-      "en": "Peak graph colors, full keyboard nav & S/M/L widgets",
-      "es": "Colores de pico en gráficos, navegación por teclado y widgets S/M/L",
-      "pt": "Cores de pico nos gráficos, navegação por teclado e widgets S/M/L",
-      "fr": "Couleurs de pic, navigation clavier complète et widgets S/M/L",
-      "de": "Peak-Farben, vollständige Tastaturnavigation & S/M/L-Widgets"
+      "en": "Peak graph colors, real bar sparklines, full keyboard nav & S/M/L widgets",
+      "es": "Colores de pico en gráficos, sparklines reales, teclado completo y widgets S/M/L",
+      "pt": "Cores de pico nos gráficos, sparklines reais, teclado completo e widgets S/M/L",
+      "fr": "Couleurs de pic, sparklines réelles, navigation clavier et widgets S/M/L",
+      "de": "Peak-Farben, echte Bar-Sparklines, volle Tastaturnavigation & S/M/L-Widgets"
     },
     "items": {
       "en": [
-        "Added mid/high peak graph colors, real 0–100% bar sparklines, and selectable graphStyle modes.",
-        "Added full keyboard navigation across tabs and lists, plus S / M / L desktop widget sizes."
+        "Mid & high peak graph coloring: Activity, GPU, and bar graphs shift smoothly into warning/urgent accents during load spikes.",
+        "Real 0–100% bar sparklines & graphStyle modes: switches cleanly between filled area, crisp line, and stepped bar graphs with true 0–100% scale.",
+        "Full keyboard navigation: navigate Processes, GPUs, FPS, Settings tabs, and action rows cleanly with 1–4, Tab, arrows, Enter, Slash search, and Esc.",
+        "Desktop Monitor widgets in S / M / L sizes: resize floating monitor widgets cleanly and cycle Glass / Solid / Clear surfaces."
       ],
       "es": [
-        "Agregados colores de pico medio/alto, sparklines reales 0–100% en la barra y estilos de gráfico seleccionables.",
-        "Navegación completa por teclado en pestañas y listas, además de tamaños S / M / L para los widgets de escritorio."
+        "Colores de pico medio y alto en gráficos: los gráficos de Actividad, GPU y barra transicionan a tonos de aviso/urgente durante picos de carga.",
+        "Sparklines reales 0–100% en la barra y estilos graphStyle: alterna entre área rellena, línea limpia y barras en escala real 0–100%.",
+        "Navegación completa por teclado: recorre Procesos, GPUs, FPS, pestañas de Preferencias y filas de apps con 1–4, Tab, flechas, Enter, / para buscar y Esc.",
+        "Widgets de monitor en tamaños S / M / L: ajusta el tamaño de los widgets flotantes y alterna superficies Glass / Sólido / Transparente."
       ],
       "pt": [
-        "Adicionadas cores de pico médio/alto, sparklines reais de 0–100% na barra e modos de estilo de gráfico.",
-        "Navegação completa por teclado em abas e listas, além dos tamanhos S / M / L para widgets de área de trabalho."
+        "Cores de pico médio e alto nos gráficos: gráficos de Atividade, GPU e barra mudam suavemente para tons de alerta/urgente durante picos.",
+        "Sparklines reais de 0–100% na barra e modos graphStyle: alterne entre área preenchida, linha nítida e barras em escala real 0–100%.",
+        "Navegação completa por teclado: navegue por Processos, GPUs, FPS, abas de Preferências e listas com 1–4, Tab, setas, Enter, / e Esc.",
+        "Widgets de monitor nos tamanhos S / M / L: redimensione widgets flutuantes e alterne superfícies Glass / Sólido / Transparente."
       ],
       "fr": [
-        "Ajout des couleurs de pic moyen/élevé, sparklines réelles 0–100 % dans la barre et styles de graphique.",
-        "Navigation clavier complète dans les onglets et listes, ainsi que les tailles S / M / L pour les widgets."
+        "Coloration des pics moyens et élevés : les graphiques Activité, GPU et barre passent en teintes avertissement/urgent lors des pics de charge.",
+        "Sparklines réelles 0–100 % et modes graphStyle : bascule entre aire remplie, ligne nette et barres à l'échelle réelle 0–100 %.",
+        "Navigation clavier complète : parcourez Processus, GPU, FPS, onglets Préférences et lignes via 1–4, Tab, flèches, Entrée, / et Échap.",
+        "Widgets de bureau en tailles S / M / L : redimensionnez les widgets flottants et basculez entre les surfaces Verre / Solide / Clair."
       ],
       "de": [
-        "Mittel-/Hochlast-Peak-Farben, echte 0–100%-Bar-Sparklines und wählbare graphStyle-Modi hinzugefügt.",
-        "Vollständige Tastaturnavigation für Tabs und Listen sowie S / M / L-Größen für Desktop-Widgets."
+        "Mittel- und Hochlast-Peak-Farben: Aktivitäts-, GPU- und Bar-Graphen wechseln bei Lastspitzen fließend in Warn-/Alarmfarben.",
+        "Echte 0–100-%-Bar-Sparklines & graphStyle-Modi: Wechsel zwischen gefüllter Fläche, klarer Linie und Balken in echter 0–100-%-Skala.",
+        "Vollständige Tastaturnavigation: steuere Prozesse, GPUs, FPS, Einstellungs-Tabs und Listen per 1–4, Tab, Pfeilen, Enter, / und Esc.",
+        "Desktop-Monitor-Widgets in S / M / L: wähle zwischen drei Widget-Größen und Glass-/Solid-/Clear-Oberflächen."
       ]
     }
   },
@@ -150,32 +195,37 @@
     "version": "0.9.1",
     "date": "2026-12-13",
     "title": {
-      "en": "Optical UI alignment & 500 ms live RAM bar",
-      "es": "Alineación óptica de interfaz y barra de RAM en vivo (500 ms)",
-      "pt": "Alinhamento óptico de interface e barra de RAM ao vivo (500 ms)",
-      "fr": "Alignement optique de l'interface et barre RAM temps réel (500 ms)",
-      "de": "Optische UI-Ausrichtung & 500-ms-Live-RAM-Balken"
+      "en": "Optical UI alignment, soft-glow sliding tabs & 500 ms live RAM bar",
+      "es": "Alineación óptica, pestañas deslizantes suaves y barra de RAM en vivo (500 ms)",
+      "pt": "Alinhamento óptico, abas deslizantes suaves e barra de RAM ao vivo (500 ms)",
+      "fr": "Alignement optique, onglets coulissants doux et barre RAM temps réel (500 ms)",
+      "de": "Optische UI-Ausrichtung, sanfte Gleit-Tabs & 500-ms-Live-RAM-Balken"
     },
     "items": {
       "en": [
-        "Refined optical text alignment across pills, badges, and tabs with soft-glow sliding indicators.",
-        "Added smooth 500 ms live RAM bar updates while the popup card is open."
+        "Optical typography & cap-height centering: aligned pills, chips, buttons, and segmented controls using shared Typo.qml metrics across all DPIs.",
+        "Soft-glow sliding tab indicator: smooth animated tab selection across main views and Settings.",
+        "500 ms live RAM bar updates: streams fast memory-only frames while the popup card is open so zram/reclaim changes appear immediately."
       ],
       "es": [
-        "Refinada la alineación óptica en píldoras, insignias y pestañas con indicadores deslizantes suaves.",
-        "Actualizaciones en vivo cada 500 ms para la barra de RAM mientras la tarjeta está abierta."
+        "Alineación óptica tipográfica: centrados exactos por altura de mayúsculas en píldoras, chips, botones y pestañas usando Typo.qml en todos los DPI.",
+        "Indicador deslizante suave con brillo sutil: transición animada en las pestañas principales y de Preferencias.",
+        "Barra de RAM en vivo cada 500 ms: envía frames livianos de memoria mientras la tarjeta está abierta para ver cambios de zram y reclaim al instante."
       ],
       "pt": [
-        "Alinhamento óptico refinado em pílulas, emblemas e abas com indicadores deslizantes suaves.",
-        "Atualizações ao vivo a cada 500 ms na barra de RAM enquanto o cartão está aberto."
+        "Alinhamento óptico tipográfico: centralização exata por altura de maiúsculas em pílulas, chips, botões e abas via Typo.qml em todos os DPIs.",
+        "Indicador deslizante suave com brilho sutil: transição animada nas abas principais e de Preferências.",
+        "Barra de RAM ao vivo a cada 500 ms: transmite frames leves de memória com o cartão aberto para mostrar mudanças de zram/reclaim na hora."
       ],
       "fr": [
-        "Alignement optique affiné des pastilles, badges et onglets avec indicateurs coulissants doux.",
-        "Mises à jour en direct toutes les 500 ms de la barre RAM lorsque la carte est ouverte."
+        "Alignement optique typographique : centrage exact sur la hauteur des capitales pour pastilles, boutons et onglets via Typo.qml sur tous les DPI.",
+        "Indicateur d'onglet coulissant doux : transition animée fluide dans les vues principales et les Préférences.",
+        "Barre RAM en direct toutes les 500 ms : flux mémoire léger lorsque la carte est ouverte pour voir immédiatement les variations zram/reclaim."
       ],
       "de": [
-        "Optische Textausrichtung in Pills, Badges und Tabs mit sanften Gleitindikatoren verfeinert.",
-        "Flüssige 500-ms-Live-Updates für den RAM-Balken bei geöffneter Karte."
+        "Optische Typografie-Ausrichtung: exakte Versalhöhen-Zentrierung in Pills, Chips, Buttons und Tabs über Typo.qml bei jedem DPI.",
+        "Sanft gleitender Tab-Indikator: flüssige Animation in Haupt- und Einstellungs-Tabs.",
+        "500-ms-Live-RAM-Balken: streamt bei geöffneter Karte schnelle Speicher-Frames für sofortiges Feedback bei zram/Reclaim."
       ]
     }
   },
@@ -183,32 +233,52 @@
     "version": "0.9.0",
     "date": "2026-12-13",
     "title": {
-      "en": "Zero-fork NDJSON stream & multi-browser governor",
-      "es": "Stream NDJSON sin forks y gobernador multi-navegador",
-      "pt": "Stream NDJSON sem forks e governador multi-navegador",
-      "fr": "Flux NDJSON sans fork et gouverneur multi-navigateurs",
-      "de": "Zero-Fork-NDJSON-Stream & Multi-Browser-Governor"
+      "en": "Zero-fork NDJSON stream, multi-browser governor & ZRAM pre-thaw",
+      "es": "Stream NDJSON sin forks, gobernador multi-navegador y pre-thaw ZRAM",
+      "pt": "Stream NDJSON sem forks, governador multi-navegador e pré-thaw ZRAM",
+      "fr": "Flux NDJSON sans fork, gouverneur multi-navigateurs et pré-dégel ZRAM",
+      "de": "Zero-Fork-NDJSON-Stream, Multi-Browser-Governor & ZRAM-Pre-Thaw"
     },
     "items": {
       "en": [
-        "Replaced polling forks with a persistent zero-fork NDJSON engine stream and FUSE/ZRAM-aware watchdog.",
-        "Added multi-browser background renderer containment (nice +10), smart ZRAM pre-thaw, and +nice OS patch."
+        "Zero-fork NDJSON engine stream: eliminated ~9 subprocess forks every 2 s from Quickshell by streaming state, history, and memory frames directly from watch --lifeline --stream.",
+        "Multi-browser saturation governor: scope-level focus isolation for multi-instance Chrome/WebApp/Electron setups, weight-only Calm + cpu_busy yielding, and live media/call exemptions (Spotify, Discord, Zoom, OBS, mpv).",
+        "Background tab renderer containment & fast tab-switch unclamp: deepens idle Chromium background renderers to nice +10 + E-core uclamp_max (strictly gated on reversible RLIMIT_NICE >= 20) with 250 ms active-tab promotion.",
+        "Active browser Focus Lane: automatically boosts active CrRendererMain and CrGpuMain threads under CPU contention (2.1–3.7× faster heavy SPA loads, 3–8.9× faster clickJS p95, 0% jank across 7 Apple Silicon models).",
+        "ZRAM-only pause drain & ownership-safe pre-thaw: manual pause drains strictly to zram (zero SSD swap spill), restores timerslack_ns safely before thaw (21–39 ms deep thaw with 0 file refaults), and adds FUSE/AppImage freeze safety + SwapPss accounting.",
+        "In-app +nice OS drop-in (#23096): detects and installs LimitNICE=20 on user@.service with a home-screen Lab badge when optional patches are missing."
       ],
       "es": [
-        "Reemplazados los forks periódicos por un stream NDJSON persistente y watchdog consciente de FUSE/ZRAM.",
-        "Contención de renderers en segundo plano (nice +10), pre-thaw inteligente en ZRAM y parche +nice."
+        "Stream NDJSON sin forks: elimina ~9 forks cada 2 s desde Quickshell transmitiendo estado, historial y memoria directo desde watch --lifeline --stream.",
+        "Gobernador multi-navegador bajo saturación: aislamiento de foco por scope (Chrome/WebApps/Electron), cesión por peso en Calm + cpu_busy y exención automática para audio/llamadas (Spotify, Discord, Zoom, OBS, mpv).",
+        "Contención de pestañas en segundo plano y desbloqueo rápido: lleva renderers inactivos de Chromium a nice +10 + uclamp_max en E-cores (solo si RLIMIT_NICE >= 20 es reversible) con promoción en 250 ms al cambiar de pestaña.",
+        "Carril Focus para el navegador activo: prioriza automáticamente CrRendererMain y CrGpuMain bajo contención de CPU (cargas SPA 2,1–3,7× más rápidas, clickJS p95 3–8,9× más rápido, 0% jank en 7 modelos Apple Silicon).",
+        "Drenado solo a ZRAM y pre-thaw seguro: pausar apps drena únicamente a zram (sin desgaste SSD), restaura timerslack_ns antes de reanudar (21–39 ms con 0 refaults) y protege congelamientos FUSE/AppImage + contabilidad SwapPss.",
+        "Drop-in +nice integrado (#23096): detecta e instala LimitNICE=20 en user@.service con insignia en portada cuando faltan parches recomendados."
       ],
       "pt": [
-        "Substituídos forks periódicos por um stream NDJSON persistente e watchdog ciente de FUSE/ZRAM.",
-        "Contenção de renderizadores em segundo plano (nice +10), pré-thaw inteligente em ZRAM e patch +nice."
+        "Stream NDJSON sem forks: eliminou ~9 forks a cada 2 s no Quickshell transmitindo estado, histórico e memória direto de watch --lifeline --stream.",
+        "Governador multi-navegador sob saturação: isolamento de foco por scope (Chrome/WebApps/Electron), cedência por peso em Calm + cpu_busy e isenção para áudio/chamadas (Spotify, Discord, Zoom, OBS, mpv).",
+        "Contenção de abas em segundo plano e retorno rápido: aplica nice +10 + uclamp_max em E-cores nos renderizadores ociosos (apenas com RLIMIT_NICE >= 20 reversível) com promoção em 250 ms ao trocar de aba.",
+        "Faixa Focus para navegador ativo: prioriza automaticamente CrRendererMain e CrGpuMain sob contenção de CPU (cargas SPA 2,1–3,7× mais rápidas, clickJS p95 3–8,9× mais rápido, 0% jank em 7 Apple Silicon).",
+        "Dreno apenas para ZRAM e pré-thaw seguro: pausa drena somente para zram (sem desgaste em SSD), restaura timerslack_ns antes do thaw (21–39 ms, 0 refaults) e protege FUSE/AppImage + SwapPss.",
+        "Drop-in +nice integrado (#23096): detecta e aplica LimitNICE=20 em user@.service com aviso na tela inicial quando faltam patches."
       ],
       "fr": [
-        "Remplacement des forks périodiques par un flux NDJSON persistant et un watchdog adapté à FUSE/ZRAM.",
-        "Containment des renderers d'arrière-plan (nice +10), pré-dégel ZRAM intelligent et correctif +nice."
+        "Flux NDJSON sans fork : supprime ~9 forks toutes les 2 s depuis Quickshell en diffusant état, historique et mémoire depuis watch --lifeline --stream.",
+        "Gouverneur multi-navigateurs sous saturation : isolation du focus par scope (Chrome/WebApps/Electron), priorité adaptative Calm + cpu_busy et exemptions audio/appels (Spotify, Discord, Zoom, OBS, mpv).",
+        "Containment des onglets en arrière-plan : abaisse les renderers Chromium inactifs à nice +10 + uclamp_max E-cores (uniquement si RLIMIT_NICE >= 20 réversible) avec promotion en 250 ms au changement d'onglet.",
+        "Voie Focus navigateur actif : booste CrRendererMain et CrGpuMain sous contention CPU (SPA 2,1–3,7× plus rapides, clickJS p95 3–8,9× plus rapide, 0 % jank sur 7 modèles Apple Silicon).",
+        "Drain ZRAM uniquement et pré-dégel sûr : la pause draine uniquement vers zram (zéro écriture SSD), restaure timerslack_ns avant dégel (21–39 ms, 0 refault) et sécurise FUSE/AppImage + SwapPss.",
+        "Drop-in +nice intégré (#23096) : détecte et installe LimitNICE=20 sur user@.service avec badge Labo sur l'accueil."
       ],
       "de": [
-        "Periodische Forks durch einen dauerhaften Zero-Fork-NDJSON-Stream mit FUSE/ZRAM-Watchdog ersetzt.",
-        "Multi-Browser-Hintergrund-Containment (nice +10), intelligentes ZRAM-Pre-Thaw und +nice-OS-Patch."
+        "Zero-Fork-NDJSON-Stream: spart ~9 Subprozess-Forks alle 2 s in Quickshell durch direktes Streaming aus watch --lifeline --stream.",
+        "Multi-Browser-Sättigungs-Governor: Scope-Fokusisolation (Chrome/WebApps/Electron), gewichtsbasierte Calm+cpu_busy-Drosselung und Ausnahmen für Audio/Calls (Spotify, Discord, Zoom, OBS, mpv).",
+        "Hintergrund-Tab-Containment & schneller Tab-Wechsel: setzt inaktive Chromium-Renderer auf nice +10 + E-Core-uclamp_max (nur bei reversiblem RLIMIT_NICE >= 20) mit 250-ms-Wiederherstellung.",
+        "Aktive Browser-Focus-Lane: priorisiert CrRendererMain und CrGpuMain bei CPU-Last (2,1–3,7× schnellere SPA-Loads, 3–8,9× schnelleres clickJS p95, 0 % Jank auf 7 Apple-Silicon-Modellen).",
+        "Reiner ZRAM-Pause-Drain & sicheres Pre-Thaw: manuelles Pausieren nutzt nur zram (kein SSD-Swap), stellt timerslack_ns vor dem Aufwecken wieder her (21–39 ms, 0 Refaults) und sichert FUSE/AppImage + SwapPss.",
+        "Integriertes +nice-OS-Drop-in (#23096): erkennt und installiert LimitNICE=20 für user@.service samt Lab-Badge auf der Startseite."
       ]
     }
   },
@@ -217,31 +287,208 @@
     "date": "2026-12-12",
     "title": {
       "en": "2–2.8× lower daemon CPU, tabbed Settings & 1-click updates",
-      "es": "2–2,8× menos CPU, Preferencias por pestañas y updates en 1 clic",
+      "es": "2–2,8× menos CPU, Preferencias en pestañas y actualizaciones en 1 clic",
       "pt": "2–2,8× menos CPU, Preferências em abas e atualizações em 1 clique",
-      "fr": "CPU divisé par 2–2,8, Préférences par onglets et MAJ en 1 clic",
+      "fr": "CPU divisé par 2–2,8, Préférences par onglets et mises à jour en 1 clic",
       "de": "2–2,8× weniger CPU, Tab-Einstellungen & 1-Klick-Updates"
     },
     "items": {
       "en": [
-        "Cut daemon CPU 2–2.8× and state latency 3–14×, with opt-in Focus EEVDF/uclamp priority lane.",
-        "Redesigned Settings into tabbed pages and added 4-hour release checks with 1-click Omarchy updates."
+        "2.1–2.8× lower watch daemon CPU & 4.3–5.1× fewer wakeups via explicit Instant deadlines.",
+        "3.2–13.9× faster state snapshots with lockless statm + CoW-safe PssCache (eliminating mmap_read_lock stalls) and fixed uma_gpu_mb in --brief.",
+        "Opt-in Focus Boost EEVDF 2.0 ms slice + hybrid UI uclamp_min validated across 14 bare-metal Linux/Mac systems.",
+        "4-tab Settings redesign (General, Memory, Lab, Hyprland) with in-app System Patches card.",
+        "4-hour ETag/304 release update checker with at-most-once desktop notifications and 1-click non-interactive upgrades (omarchy plugin update --yes)."
       ],
       "es": [
-        "Reducido el consumo de CPU del demonio en 2–2,8× y la latencia en 3–14×, con carril Focus EEVDF/uclamp.",
-        "Rediseño de Preferencias en pestañas y verificación de actualizaciones cada 4 h con actualización en 1 clic."
+        "Reducción de 2,1–2,8× en CPU del demonio watch y 4,3–5,1× menos despertares gracias a deadlines explícitos Instant.",
+        "Lecturas de estado 3,2–13,9× más rápidas con statm sin bloqueos + PssCache seguro ante CoW y fix de uma_gpu_mb en --brief.",
+        "Carril opcional Focus Boost con slice EEVDF de 2,0 ms + uclamp_min híbrido validado en 14 equipos bare-metal Linux/Mac.",
+        "Rediseño de Preferencias en 4 pestañas (General, Memoria, Lab, Hyprland) con tarjeta integrada de Parches de sistema.",
+        "Verificador de versiones cada 4 h (ETag/304) con notificación única por release y actualización en 1 clic sin interacción."
       ],
       "pt": [
-        "Reduzido o uso de CPU do daemon em 2–2,8× e a latência em 3–14×, com faixa Focus EEVDF/uclamp.",
-        "Preferências redesenhadas em abas e verificação de atualizações a cada 4 h com atualização em 1 clique."
+        "Redução de 2,1–2,8× na CPU do daemon watch e 4,3–5,1× menos wakeups com deadlines explícitos Instant.",
+        "Snapshots de estado 3,2–13,9× mais rápidos com statm sem travas + PssCache seguro contra CoW e correção de uma_gpu_mb em --brief.",
+        "Focus Boost opcional com slice EEVDF de 2,0 ms + uclamp_min híbrido validado em 14 máquinas Linux/Mac.",
+        "Preferências redesenhadas em 4 abas (Geral, Memória, Lab, Hyprland) com cartão de Patches de sistema.",
+        "Verificador de atualizações a cada 4 h (ETag/304) com notificação única e atualização em 1 clique."
       ],
       "fr": [
-        "Réduction du CPU du démon de 2–2,8× et de la latence de 3–14×, avec voie prioritaire Focus EEVDF/uclamp.",
-        "Refonte des Préférences en onglets et vérification des versions toutes les 4 h avec mise à jour en 1 clic."
+        "CPU du démon watch réduit de 2,1–2,8× et 4,3–5,1× moins de réveils grâce à des échéances Instant explicites.",
+        "Instantanés d'état 3,2–13,9× plus rapides via statm sans verrou + PssCache sûr CoW et correctif uma_gpu_mb dans --brief.",
+        "Focus Boost optionnel avec slice EEVDF 2,0 ms + uclamp_min hybride validé sur 14 machines Linux/Mac.",
+        "Refonte des Préférences en 4 onglets (Général, Mémoire, Labo, Hyprland) avec carte Correctifs système.",
+        "Vérification des versions toutes les 4 h (ETag/304) avec notification unique et mise à jour en 1 clic."
       ],
       "de": [
-        "Daemon-CPU um das 2–2,8-Fache und State-Latenz um das 3–14-Fache gesenkt, plus Focus-EEVDF/uclamp-Lane.",
-        "Einstellungen als Tabs neu gestaltet und 4-Stunden-Updateprüfung mit 1-Klick-Updates hinzugefügt."
+        "2,1–2,8× weniger watch-Daemon-CPU und 4,3–5,1× weniger Wakeups durch explizite Instant-Deadlines.",
+        "3,2–13,9× schnellere State-Snapshots mit lockfreiem statm + CoW-sicherem PssCache und Fix für uma_gpu_mb in --brief.",
+        "Optionaler Focus Boost mit 2,0-ms-EEVDF-Slice + hybridem UI-uclamp_min, validiert auf 14 Linux/Mac-Geräten.",
+        "Neugestaltete 4-Tab-Einstellungen (Allgemein, Speicher, Labor, Hyprland) mit integrierter System-Patches-Karte.",
+        "4-Stunden-Updateprüfung (ETag/304) mit einmaliger Benachrichtigung und 1-Klick-Upgrade."
+      ]
+    }
+  },
+  {
+    "version": "0.7.0",
+    "date": "2026-12-11",
+    "title": {
+      "en": "smaps_rollup PSS accuracy, sched_ext awareness & CPU/GPU Frame-Guard",
+      "es": "Precisión PSS con smaps_rollup, detección sched_ext y Frame-Guard CPU/GPU",
+      "pt": "Precisão PSS com smaps_rollup, detecção sched_ext e Frame-Guard CPU/GPU",
+      "fr": "Précision PSS via smaps_rollup, détection sched_ext et Frame-Guard CPU/GPU",
+      "de": "smaps_rollup-PSS-Genauigkeit, sched_ext-Erkennung & CPU/GPU-Frame-Guard"
+    },
+    "items": {
+      "en": [
+        "Accurate PSS memory accounting via smaps_rollup (eliminating shared-binary and UMA GPU double-counting), skipped automatically during closed-card --brief polls.",
+        "Automatic sched_ext detection (sched_ext_ops): defers CPU priority knobs cleanly when an external BPF scheduler is active.",
+        "CPU + GPU Auto Frame-Guard: enables Hyprland direct_scanout and temporarily relieves blur/shadows under sustained load with exact restore.",
+        "Hardened rollback persistence and Python/Rust parity across governor, memory, and UI layers."
+      ],
+      "es": [
+        "Contabilidad PSS exacta vía smaps_rollup (evita doble conteo de binarios compartidos y GPU unificada UMA), omitida automáticamente en consultas --brief con tarjeta cerrada.",
+        "Detección automática de sched_ext (sched_ext_ops): cede los ajustes de CPU limpiamente cuando hay un planificador BPF activo.",
+        "Auto Frame-Guard CPU + GPU: activa direct_scanout en Hyprland y alivia temporalmente blur/sombras bajo carga sostenida con restauración exacta.",
+        "Persistencia endurecida de rollback y paridad estricta entre motores Rust y Python."
+      ],
+      "pt": [
+        "Contabilidade PSS exata via smaps_rollup (evita contagem dupla de binários compartilhados e GPU UMA), ignorada em consultas --brief fechadas.",
+        "Detecção automática de sched_ext (sched_ext_ops): cede os ajustes de CPU quando um agendador BPF está ativo.",
+        "Auto Frame-Guard CPU + GPU: ativa direct_scanout no Hyprland e alivia temporariamente blur/sombras sob carga com restauração exata.",
+        "Persistência reforçada de rollback e paridade entre os motores Rust e Python."
+      ],
+      "fr": [
+        "Comptabilité mémoire PSS exacte via smaps_rollup (sans double comptage des binaires partagés ni du GPU UMA), ignorée lors des sondages --brief fermés.",
+        "Détection automatique de sched_ext : désactive proprement les réglages CPU lorsqu'un ordonnanceur BPF est actif.",
+        "Auto Frame-Guard CPU + GPU : active direct_scanout sous Hyprland et allège temporairement flou/ombres sous forte charge avec restauration exacte.",
+        "Persistance de rollback renforcée et parité Rust/Python sur tout le gouverneur."
+      ],
+      "de": [
+        "Präzise PSS-Speicherzählung per smaps_rollup (ohne Doppelzählung geteilter Binaries und UMA-GPU), bei geschlossenen --brief-Polls automatisch übersprungen.",
+        "Automatische sched_ext-Erkennung: deaktiviert CPU-Eingriffe sauber, sobald ein externer BPF-Scheduler aktiv ist.",
+        "CPU- + GPU-Auto-Frame-Guard: aktiviert Hyprland direct_scanout und reduziert Blur/Schatten unter Dauerlast mit exakter Wiederherstellung.",
+        "Gehärtete Rollback-Persistenz und volle Rust-/Python-Parität."
+      ]
+    }
+  },
+  {
+    "version": "0.6.0",
+    "date": "2026-12-10",
+    "title": {
+      "en": "Performance Lab live A/B toggles & Runtime Stack strip",
+      "es": "Toggles A/B en vivo de Performance Lab y barra Runtime Stack",
+      "pt": "Alternadores A/B ao vivo no Performance Lab e barra Runtime Stack",
+      "fr": "Options A/B en direct Performance Lab et bandeau Runtime Stack",
+      "de": "Performance-Lab-Live-A/B-Schalter & Runtime-Stack-Leiste"
+    },
+    "items": {
+      "en": [
+        "Performance Lab card with instant, rootless, reversible A/B toggles: Disk I/O QoS (ioprio_set on bfq/mq-deadline), Timer coalescing, Auto Frame-Guard, and Focus Boost.",
+        "Live Runtime Stack status strip showing active kernel/compositor state (sched_ext, root I/O scheduler, I/O QoS, Frame-Guard, Boost, Btrfs).",
+        "All Lab knobs persist rollback state before applying and restore cleanly on toggle-off or daemon exit."
+      ],
+      "es": [
+        "Tarjeta Performance Lab con toggles A/B instantáneos, sin root y reversibles: Disk I/O QoS (ioprio_set en bfq/mq-deadline), coalescencia de timers, Auto Frame-Guard y Focus Boost.",
+        "Barra en vivo Runtime Stack que muestra el estado real del kernel y compositor (sched_ext, planificador I/O, I/O QoS, Frame-Guard, Boost, Btrfs).",
+        "Todos los controles guardan estado de rollback antes de aplicarse y se restauran limpiamente al desactivarlos o salir."
+      ],
+      "pt": [
+        "Cartão Performance Lab com alternadores A/B instantâneos, sem root e reversíveis: Disk I/O QoS, coalescência de timers, Auto Frame-Guard e Focus Boost.",
+        "Faixa ao vivo Runtime Stack exibindo o estado real do kernel e compositor (sched_ext, agendador I/O, I/O QoS, Frame-Guard, Boost, Btrfs).",
+        "Todos os controles salvam estado de rollback antes de aplicar e restauram ao desligar."
+      ],
+      "fr": [
+        "Carte Performance Lab avec options A/B instantanées, sans root et réversibles : Disk I/O QoS, coalescence des timers, Auto Frame-Guard et Focus Boost.",
+        "Bandeau Runtime Stack en direct affichant l'état du noyau et du compositeur (sched_ext, ordonnanceur I/O, I/O QoS, Frame-Guard, Boost, Btrfs).",
+        "Chaque réglage sauvegarde son état initial avant application et se restaure proprement à la désactivation."
+      ],
+      "de": [
+        "Performance-Lab-Karte mit sofortigen, rootlosen, reversiblen A/B-Schaltern: Disk I/O QoS, Timer-Coalescing, Auto Frame-Guard und Focus Boost.",
+        "Live-Runtime-Stack-Leiste mit aktivem Kernel-/Compositor-Status (sched_ext, I/O-Scheduler, I/O QoS, Frame-Guard, Boost, Btrfs).",
+        "Alle Lab-Optionen sichern vor dem Anwenden den Ausgangszustand und stellen ihn beim Ausschalten sauber wieder her."
+      ]
+    }
+  },
+  {
+    "version": "0.5.0",
+    "date": "2026-12-09",
+    "title": {
+      "en": "Closed-loop memory governor, App Nap QoS & transparent memory UX",
+      "es": "Gobernador de memoria en lazo cerrado, App Nap QoS y UX transparente",
+      "pt": "Governador de memória em malha fechada, App Nap QoS e UX transparente",
+      "fr": "Gouverneur mémoire en boucle fermée, App Nap QoS et UX transparente",
+      "de": "Closed-Loop-Speicher-Governor, App-Nap-QoS & transparente Memory-UX"
+    },
+    "items": {
+      "en": [
+        "Closed-loop cgroup v2 memory governor: lockless memory.stat accounting, AIMD refault backoff, zram compressibility filter, focused-browser cold-tab reclaim, hidden-Electron fast reclaim, and Holt spike prediction.",
+        "App Nap CPU QoS & <1 ms focus wakeup: activates +cpu weights in app-graphical.slice, parks idle background scopes in cpu.idle=1 (SCHED_IDLE), coalesces renderer timers with audio exemptions, and restores focus over Hyprland socket2.",
+        "Transparent memory UX: live zram savings ledger (+GB saved), compressed-pool RAM overlay, 5-minute stall proof, Explain event feed, Smart Nudge, and per-app HOT (pin) / EAGER memory rules.",
+        "Low-RAM & fanless protection: automatic profile scaling from 8 GB / <=2 P-core laptops up to 64 GB+ workstations, plus smooth Hermite process sparklines."
+      ],
+      "es": [
+        "Gobernador de memoria cgroup v2 en lazo cerrado: contabilidad memory.stat sin bloqueos, backoff AIMD ante refaults, filtro de compresibilidad zram, reclaim de pestañas frías, Electron oculto rápido y predicción Holt de picos.",
+        "App Nap CPU QoS y despertar en <1 ms: activa pesos +cpu en app-graphical.slice, estaciona scopes inactivos en cpu.idle=1 (SCHED_IDLE), agrupa timers con exenciones de audio y restaura foco por socket2.",
+        "UX transparente de memoria: ahorro real en zram (+GB ahorrados), capa comprimida en la barra de RAM, prueba de 5 min sin stalls, feed Explain, Smart Nudge y reglas HOT / EAGER por app.",
+        "Protección para equipos de poca RAM y sin ventilador: perfiles automáticos desde 8 GB / <=2 P-cores hasta estaciones de 64 GB+, más sparklines suaves Hermite por fila."
+      ],
+      "pt": [
+        "Governador de memória cgroup v2 em malha fechada: memory.stat sem travas, backoff AIMD contra refaults, filtro de compressibilidade zram, reclaim de abas frias, Electron oculto rápido e previsão Holt.",
+        "App Nap CPU QoS e retorno em <1 ms: pesos +cpu em app-graphical.slice, scopes ociosos em cpu.idle=1 (SCHED_IDLE), coalescência de timers com exceções de áudio e restauração via socket2.",
+        "UX transparente de memória: economia real em zram (+GB salvos), camada comprimida na barra de RAM, prova de 5 min sem stalls, feed Explain, Smart Nudge e regras HOT / EAGER por app.",
+        "Proteção para baixa RAM e notebooks sem ventoinha: perfis automáticos de 8 GB / <=2 P-cores até 64 GB+, além de sparklines Hermite suaves."
+      ],
+      "fr": [
+        "Gouverneur mémoire cgroup v2 en boucle fermée : comptabilité memory.stat sans verrou, backoff AIMD, filtre de compressibilité zram, reclaim d'onglets froids, Electron caché rapide et prédiction Holt.",
+        "App Nap CPU QoS et réveil <1 ms : poids +cpu dans app-graphical.slice, mise en veille cpu.idle=1 (SCHED_IDLE), coalescence des timers avec exemptions audio et restauration via socket2.",
+        "UX mémoire transparente : gains zram mesurés (+Go économisés), superposition compressée dans la barre RAM, preuve 5 min sans blocage, flux Explain, Smart Nudge et règles HOT / EAGER.",
+        "Protection petite RAM et machines sans ventilateur : profils automatiques de 8 Go / <=2 P-cores à 64 Go+, avec sparklines Hermite fluides."
+      ],
+      "de": [
+        "Closed-Loop-cgroup-v2-Speicher-Governor: lockfreie memory.stat-Zählung, AIMD-Refault-Backoff, zram-Kompressionsfilter, Cold-Tab-Reclaim, schnelles Hidden-Electron-Reclaim und Holt-Spike-Prognose.",
+        "App-Nap-CPU-QoS & <1-ms-Fokus-Wakeup: +cpu-Gewichte in app-graphical.slice, cpu.idle=1 (SCHED_IDLE) für inaktive Scopes, Timer-Coalescing mit Audio-Ausnahmen und Fokus-Wiederherstellung über socket2.",
+        "Transparente Memory-UX: gemessene zram-Ersparnis (+GB gespart), komprimierter RAM-Overlay, 5-Minuten-Stall-Nachweis, Explain-Feed, Smart Nudge sowie HOT-/EAGER-Regeln pro App.",
+        "Schutz für wenig RAM & lüfterlose Laptops: automatische Profile von 8 GB / <=2 P-Cores bis 64 GB+ sowie flüssige Hermite-Sparklines."
+      ]
+    }
+  },
+  {
+    "version": "0.4.0",
+    "date": "2026-12-08",
+    "title": {
+      "en": "Unified Processes, GPUs & Compositor FPS tabs with liquid graphs",
+      "es": "Pestañas unificadas de Procesos, GPUs y FPS del Compositor con gráficos fluidos",
+      "pt": "Abas unificadas de Processos, GPUs e FPS do Compositor com gráficos fluidos",
+      "fr": "Onglets unifiés Processus, GPU et FPS du compositeur avec graphiques fluides",
+      "de": "Vereinte Prozesse-, GPU- & Compositor-FPS-Tabs mit flüssigen Graphen"
+    },
+    "items": {
+      "en": [
+        "Unified 3-tab Task Manager: Processes (cgroup v2 freeze/thaw, veils, process tree), GPUs (multi-GPU radial gauge, VRAM/UMA bar, hardware engines, GPU process table), and Compositor FPS Lab (live Wayland FPS, frame-time p50/p95/1%-low, Hyprland runtime toggles).",
+        "Liquid-scrolling Activity & GPU graphs with smooth eased gauges and live Governor HUD strip.",
+        "Hybrid CPU session uclamp_min boost for compositor/shell responsiveness plus hardened subprocess bounds and rollback safety."
+      ],
+      "es": [
+        "Task Manager unificado en 3 pestañas: Procesos (pausa/reanudación cgroup v2, velos, árbol de procesos), GPUs (medidor radial multi-GPU, barra VRAM/UMA, motores de hardware, tabla de procesos GPU) y FPS del Compositor (FPS Wayland en vivo, p50/p95/1%-low y ajustes Hyprland).",
+        "Gráficos de Actividad y GPU con desplazamiento líquido, indicadores suavizados y barra HUD del gobernador en vivo.",
+        "Impulso uclamp_min para sesión/compositor en CPUs híbridas, además de límites de seguridad en subprocesos y rollback."
+      ],
+      "pt": [
+        "Task Manager unificado em 3 abas: Processos (pausa/retomada cgroup v2, véus, árvore de processos), GPUs (medidor radial multi-GPU, barra VRAM/UMA, motores e processos GPU) e FPS do Compositor (FPS Wayland ao vivo, p50/p95/1%-low e opções Hyprland).",
+        "Gráficos de Atividade e GPU com rolagem fluida, medidores suavizados e HUD do governador ao vivo.",
+        "Boost uclamp_min de sessão em CPUs híbridas, além de limites de segurança em subprocessos e rollback."
+      ],
+      "fr": [
+        "Task Manager unifié en 3 onglets : Processus (gel/dégel cgroup v2, voiles, arborescence), GPU (jauge radiale multi-GPU, barre VRAM/UMA, moteurs matériels, table des processus GPU) et FPS Compositeur (FPS Wayland en direct, p50/p95/1%-low, réglages Hyprland).",
+        "Graphiques Activité et GPU à défilement fluide, jauges adoucies et bandeau HUD du gouverneur en direct.",
+        "Boost uclamp_min de session sur CPU hybrides, avec bornes de sécurité des sous-processus et rollback."
+      ],
+      "de": [
+        "Vereinter 3-Tab-Task-Manager: Prozesse (cgroup-v2-Freeze/Thaw, Schleier, Prozessbaum), GPUs (Multi-GPU-Anzeige, VRAM/UMA-Balken, Hardware-Engines, GPU-Prozesstabelle) und Compositor-FPS-Labor (Live-Wayland-FPS, p50/p95/1%-Low, Hyprland-Schalter).",
+        "Flüssig scrollende Aktivitäts- und GPU-Graphen mit weichen Anzeigen und Live-Governor-HUD.",
+        "Session-uclamp_min-Boost für Hybrid-CPUs samt abgesicherten Subprozess-Grenzen und Rollback-Schutz."
       ]
     }
   }

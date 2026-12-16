@@ -11,7 +11,7 @@ class ChangelogAndI18nTest(unittest.TestCase):
         data = json.loads((ROOT / 'i18n.json').read_text(encoding='utf-8'))
         self.assertEqual(set(data.keys()), set(LOCALES))
         base = set(data['en'].keys())
-        for key in ('prefsTabChangelog', 'changelogCurrent', 'changelogEmpty'):
+        for key in ('prefsTabChangelog', 'changelogCurrent', 'changelogEmpty', 'changelogAuthor'):
             self.assertIn(key, base)
         for loc in LOCALES[1:]:
             self.assertEqual(set(data[loc].keys()), base, f'key mismatch in {loc}')
