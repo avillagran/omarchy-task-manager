@@ -714,13 +714,13 @@ BarWidget {
   }
   Process {
     id: changelogLoader
-    command: root.capped(131072, 5, ["head", "-c", "131073", "--", Qt.resolvedUrl("changelog.json").toString().replace("file://", "")])
+    command: root.capped(262144, 5, ["head", "-c", "262145", "--", Qt.resolvedUrl("changelog.json").toString().replace("file://", "")])
     running: false
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         try {
-          var parsed = JSON.parse(root.clip(text, 131072) || "[]")
+          var parsed = JSON.parse(root.clip(text, 262144) || "[]")
           if (Array.isArray(parsed)) root.changelogEntries = parsed
         } catch (e) {}
         root.changelogLoaded = true
@@ -5249,7 +5249,7 @@ BarWidget {
                   }
                   Column {
                     width: parent.width
-                    spacing: Style.space(4)
+                    spacing: Style.space(5)
                     Repeater {
                       model: root.clItems(modelData.items)
                       delegate: RowLayout {
@@ -5269,7 +5269,7 @@ BarWidget {
                           textFormat: Text.PlainText
                           Layout.fillWidth: true
                           text: String(modelData || "")
-                          color: root.dimText(0.78)
+                          color: root.dimText(0.84)
                           font.family: Style.font.family
                           font.pixelSize: Style.font.caption - 1
                           wrapMode: Text.WordWrap
@@ -5290,6 +5290,27 @@ BarWidget {
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
                   wrapMode: Text.WordWrap
+                }
+              }
+
+              PrefCard {
+                RowLayout {
+                  width: parent.width
+                  spacing: Style.space(8)
+                  Text {
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    text: root.tr("changelogAuthor")
+                    color: root.dimText(0.72)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption - 1
+                    elide: Text.ElideRight
+                  }
+                  Chip {
+                    label: "𝕏 @avillagran"
+                    active: true
+                    onClicked: Qt.openUrlExternally("https://x.com/avillagran")
+                  }
                 }
               }
             }
