@@ -691,6 +691,44 @@ BarWidget {
     }
   }
 
+  // --- lazy in-app changelog (0 forks at startup; loaded on first open) ----
+  property var changelogEntries: []
+  property bool changelogLoaded: false
+  property bool changelogLoading: false
+  function loadChangelog() {
+    if (root.changelogLoaded || root.changelogLoading) return
+    root.changelogLoading = true
+    changelogLoader.running = true
+  }
+  function clText(obj) {
+    if (!obj || typeof obj !== "object") return ""
+    var s = obj[root.lang]
+    if (typeof s === "string" && s.length > 0) return s
+    return (typeof obj["en"] === "string") ? obj["en"] : ""
+  }
+  function clItems(obj) {
+    if (!obj || typeof obj !== "object") return []
+    if (Array.isArray(obj[root.lang])) return obj[root.lang]
+    if (Array.isArray(obj["en"])) return obj["en"]
+    return []
+  }
+  Process {
+    id: changelogLoader
+    command: root.capped(131072, 5, ["head", "-c", "131073", "--", Qt.resolvedUrl("changelog.json").toString().replace("file://", "")])
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var parsed = JSON.parse(root.clip(text, 131072) || "[]")
+          if (Array.isArray(parsed)) root.changelogEntries = parsed
+        } catch (e) {}
+        root.changelogLoaded = true
+      }
+    }
+    onExited: root.changelogLoading = false
+  }
+
   // Icon toggle button with an explicit monospace (Nerd Font) glyph —
   // qs.Ui Button's font has no MDI private-use glyphs (renders tofu).
   component IconBtn: Rectangle {
@@ -2364,9 +2402,13 @@ BarWidget {
     if (prefsOpen) {
       if (typeof prefsFlick !== "undefined") prefsFlick.contentY = 0
       root.readSysPatches()
+      if (root.prefsTab === "changelog") root.loadChangelog()
     }
   }
-  onPrefsTabChanged: if (typeof prefsFlick !== "undefined") prefsFlick.contentY = 0
+  onPrefsTabChanged: {
+    if (typeof prefsFlick !== "undefined") prefsFlick.contentY = 0
+    if (root.prefsTab === "changelog") root.loadChangelog()
+  }
 
   // Cursor in popup-window coordinates, for the mascot's subtle look-at.
   // Fed by the popup's full-screen hover area and the card interceptor.
@@ -2407,11 +2449,12 @@ BarWidget {
       ev.accepted = true; return
     }
     if (root.prefsOpen) {
-      var pTabs = ["general", "memory", "lab", "hyprland"]
+      var pTabs = ["general", "memory", "lab", "hyprland", "changelog"]
       if (ev.key === Qt.Key_1) { root.prefsTab = pTabs[0]; ev.accepted = true; return }
       if (ev.key === Qt.Key_2) { root.prefsTab = pTabs[1]; ev.accepted = true; return }
       if (ev.key === Qt.Key_3) { root.prefsTab = pTabs[2]; ev.accepted = true; return }
       if (ev.key === Qt.Key_4) { root.prefsTab = pTabs[3]; ev.accepted = true; return }
+      if (ev.key === Qt.Key_5) { root.prefsTab = pTabs[4]; ev.accepted = true; return }
       if (ev.key === Qt.Key_Tab || ev.key === Qt.Key_Backtab) {
         var idx = pTabs.indexOf(root.prefsTab)
         if (idx < 0) idx = 0
@@ -4402,9 +4445,9 @@ BarWidget {
           }
         }
 
-        // --- preferences panel (gear): 4 compact tabbed pages -------------
+        // --- preferences panel (gear): 5 compact tabbed pages -------------
         // Pinned sub-tab bar stays stationary while each page fits without
-        // scrolling (Flickable stays as a safety net for long locales).
+        // scrolling (Flickable stays as a safety net for long locales/logs).
         Seg {
           id: prefsTabBar
           visible: root.prefsOpen
@@ -4413,10 +4456,11 @@ BarWidget {
           tabBar: true
           current: root.prefsTab
           options: [
-            { key: "general",  label: root.tr("prefsTabGeneral") },
-            { key: "memory",   label: root.tr("prefsTabMemory") },
-            { key: "lab",      label: root.tr("prefsTabLab") },
-            { key: "hyprland", label: "Hyprland" }
+            { key: "general",   label: root.tr("prefsTabGeneral") },
+            { key: "memory",    label: root.tr("prefsTabMemory") },
+            { key: "lab",       label: root.tr("prefsTabLab") },
+            { key: "hyprland",  label: "Hyprland" },
+            { key: "changelog", label: root.tr("prefsTabChangelog") }
           ]
           onPicked: function(k) { root.prefsTab = k }
         }
@@ -5150,6 +5194,102 @@ BarWidget {
                     ]
                     onPicked: function(k) { root.setPref("anrMode", k) }
                   }
+                }
+              }
+            }
+
+            // === TAB 5: CHANGELOG =========================================
+            Column {
+              visible: root.prefsTab === "changelog"
+              width: parent.width
+              spacing: Style.space(8)
+
+              Repeater {
+                model: root.prefsTab === "changelog" ? root.changelogEntries : []
+                delegate: PrefCard {
+                  required property var modelData
+                  required property int index
+                  readonly property bool isCurrent: {
+                    var installed = root.updateCurrent !== ""
+                      ? root.updateCurrent
+                      : (root.changelogEntries.length > 0 ? String(root.changelogEntries[0].version || "") : "")
+                    return String(modelData.version || "") === installed
+                  }
+                  RowLayout {
+                    width: parent.width
+                    spacing: Style.space(6)
+                    Pill {
+                      label: "v" + String(modelData.version || "")
+                      tint: isCurrent ? Color.accent : root.dimText(0.70)
+                    }
+                    Pill {
+                      visible: isCurrent
+                      label: root.tr("changelogCurrent")
+                      tint: Color.accent
+                    }
+                    Item { Layout.fillWidth: true }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: String(modelData.date || "")
+                      color: root.dimText(0.55)
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption - 1
+                    }
+                  }
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    visible: text.length > 0
+                    text: root.clText(modelData.title)
+                    color: Color.popups.text
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                  }
+                  Column {
+                    width: parent.width
+                    spacing: Style.space(4)
+                    Repeater {
+                      model: root.clItems(modelData.items)
+                      delegate: RowLayout {
+                        required property var modelData
+                        width: parent.width
+                        spacing: Style.space(6)
+                        Text {
+                          textFormat: Text.PlainText
+                          Layout.alignment: Qt.AlignTop
+                          text: "•"
+                          color: Color.accent
+                          font.family: Style.font.family
+                          font.pixelSize: Style.font.caption - 1
+                          font.bold: true
+                        }
+                        Text {
+                          textFormat: Text.PlainText
+                          Layout.fillWidth: true
+                          text: String(modelData || "")
+                          color: root.dimText(0.78)
+                          font.family: Style.font.family
+                          font.pixelSize: Style.font.caption - 1
+                          wrapMode: Text.WordWrap
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+              PrefCard {
+                visible: root.changelogLoaded && root.changelogEntries.length === 0
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: root.tr("changelogEmpty")
+                  color: root.dimText(0.60)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
                 }
               }
             }

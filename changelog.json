@@ -1,0 +1,248 @@
+[
+  {
+    "version": "0.9.6",
+    "date": "2026-12-15",
+    "title": {
+      "en": "Compositor-accurate veil Z-order & in-app Changelog",
+      "es": "Orden Z exacto para velos y pestaña de Cambios",
+      "pt": "Ordem Z exata dos véus e aba de Novidades",
+      "fr": "Ordre Z exact des voiles et onglet Journal",
+      "de": "Exakte Z-Reihenfolge der Schleier & Changelog-Tab"
+    },
+    "items": {
+      "en": [
+        "Fixed frozen-app veil Z-order on Hyprland 0.57+: preserves real compositor stacking instead of focusHistoryID so a buried paused app's veil never paints over the front window.",
+        "Veils now self-heal Z-order on normal syncs and wait for confirmed Z-order before fading in.",
+        "Added this Changelog tab in Settings (after Hyprland, shortcuts 1–5 and Tab)."
+      ],
+      "es": [
+        "Corregido el eje Z de los velos en Hyprland 0.57+: conserva el apilamiento real del compositor en vez de focusHistoryID, evitando que un velo de fondo tape la ventana activa.",
+        "Los velos ahora se autocorrigen en sincronizaciones normales y esperan confirmación de eje Z antes de aparecer.",
+        "Agregada esta pestaña de Cambios en Preferencias (después de Hyprland, atajos 1–5 y Tab)."
+      ],
+      "pt": [
+        "Corrigida a ordem Z dos véus no Hyprland 0.57+: preserva o empilhamento real do compositor em vez de focusHistoryID, evitando que um véu em segundo plano cubra a janela ativa.",
+        "Os véus agora corrigem a ordem Z automaticamente em sincronizações normais e aguardam confirmação antes de aparecer.",
+        "Adicionada esta aba de Novidades nas Preferências (após Hyprland, atalhos 1–5 e Tab)."
+      ],
+      "fr": [
+        "Correction de l'ordre Z des voiles sous Hyprland 0.57+ : conserve l'empilement réel du compositeur au lieu de focusHistoryID pour éviter qu'un voile en arrière-plan ne recouvre la fenêtre active.",
+        "Les voiles se corrigent désormais automatiquement lors des synchronisations normales et attendent la confirmation de l'ordre Z avant d'apparaître.",
+        "Ajout de cet onglet Journal dans les Préférences (après Hyprland, raccourcis 1–5 et Tab)."
+      ],
+      "de": [
+        "Z-Reihenfolge der Schleier unter Hyprland 0.57+ korrigiert: nutzt das echte Compositor-Stacking statt focusHistoryID, sodass ein pausierter Hintergrund-Schleier nie das aktive Fenster überdeckt.",
+        "Schleier korrigieren ihre Z-Reihenfolge nun automatisch bei normalen Syncs und blenden erst nach bestätigter Position ein.",
+        "Neuer Changelog-Tab in den Einstellungen (nach Hyprland, Kürzel 1–5 und Tab)."
+      ]
+    }
+  },
+  {
+    "version": "0.9.5",
+    "date": "2026-12-15",
+    "title": {
+      "en": "Deterministic Hardware Auto-Probe & upstream-clean OS setup",
+      "es": "Auto-Probe determinista de hardware y parches alineados con upstream",
+      "pt": "Auto-Probe determinístico de hardware e patches alinhados ao upstream",
+      "fr": "Auto-Probe matériel déterministe et correctifs alignés upstream",
+      "de": "Deterministischer Hardware-Auto-Probe & sauberes OS-Setup"
+    },
+    "items": {
+      "en": [
+        "Added Hardware Auto-Probe in Performance Lab to recommend and apply safe rootless toggles for your machine with 1-click Undo.",
+        "Purged retired OS proposals from setup, keeping only upstream-merged +cpu and +nice drop-ins with automatic legacy cleanup.",
+        "Fixed procfs timerslack handling and guarded Focus Slice to CPUs with at least 4 P-cores."
+      ],
+      "es": [
+        "Agregado Hardware Auto-Probe en Lab para recomendar y aplicar ajustes sin root según tu equipo, con deshacer en 1 clic.",
+        "Limpiados los parches de sistema retirados: se mantienen solo los drop-ins +cpu y +nice aceptados en upstream con limpieza automática.",
+        "Corregido el manejo de timerslack en procfs y protegido Focus Slice a CPUs con al menos 4 P-cores."
+      ],
+      "pt": [
+        "Adicionado Hardware Auto-Probe no Lab para recomendar e aplicar ajustes sem root para a sua máquina, com Desfazer em 1 clique.",
+        "Removidos patches de sistema aposentados, mantendo apenas os drop-ins +cpu e +nice aceitos no upstream com limpeza automática.",
+        "Corrigido o tratamento de timerslack no procfs e limitado o Focus Slice a CPUs com pelo menos 4 P-cores."
+      ],
+      "fr": [
+        "Ajout du Hardware Auto-Probe dans Labo pour recommander et appliquer les réglages sans root adaptés à votre machine avec Annuler en 1 clic.",
+        "Suppression des correctifs système retirés : seuls les drop-ins +cpu et +nice fusionnés en amont sont conservés, avec nettoyage automatique.",
+        "Correction de la gestion timerslack via procfs et limitation de Focus Slice aux CPU ayant au moins 4 P-cores."
+      ],
+      "de": [
+        "Hardware-Auto-Probe im Labor hinzugefügt, um passende Rootless-Optionen für dein Gerät mit 1-Klick-Rückgängig vorzuschlagen.",
+        "Verworfene OS-Patches entfernt; nur die upstream gemergten +cpu- und +nice-Drop-ins bleiben mit automatischer Bereinigung erhalten.",
+        "procfs-Timerslack-Handling korrigiert und Focus Slice auf CPUs mit mindestens 4 P-Cores beschränkt."
+      ]
+    }
+  },
+  {
+    "version": "0.9.4",
+    "date": "2026-12-15",
+    "title": {
+      "en": "Isolated NVML gpu-stream, Hyprland batch FPS & Apple M4 GPU",
+      "es": "gpu-stream NVML aislado, FPS por lotes en Hyprland y GPU Apple M4",
+      "pt": "gpu-stream NVML isolado, FPS em lote no Hyprland e GPU Apple M4",
+      "fr": "gpu-stream NVML isolé, FPS par lot Hyprland et GPU Apple M4",
+      "de": "Isolierter NVML gpu-stream, Hyprland-Batch-FPS & Apple-M4-GPU"
+    },
+    "items": {
+      "en": [
+        "Isolated NVIDIA NVML telemetry into a short-lived gpu-stream child to reclaim ~27 MB idle RSS.",
+        "Switched FPS snapshots to Hyprland [[BATCH]], added <=16 GB ANR tolerance cache, background-tab calm-skip, and 4 s harmonic cadence.",
+        "Added Apple Silicon aurora-g16 (M4) GPU attribution and shared multi-monitor QML streaming."
+      ],
+      "es": [
+        "Telemetría NVML aislada en un subproceso gpu-stream efímero para recuperar ~27 MB de RSS en reposo.",
+        "FPS por [[BATCH]] de Hyprland, caché de tolerancia ANR en <=16 GB, calm-skip con pestañas en segundo plano y cadencia armónica de 4 s.",
+        "Atribución de GPU Apple Silicon aurora-g16 (M4) y streaming QML compartido entre monitores."
+      ],
+      "pt": [
+        "Telemetria NVML isolada em um processo gpu-stream efêmero para recuperar ~27 MB de RSS em repouso.",
+        "Snapshots de FPS via [[BATCH]] do Hyprland, cache de tolerância ANR em <=16 GB, calm-skip para abas em segundo plano e cadência harmônica de 4 s.",
+        "Atribuição de GPU Apple Silicon aurora-g16 (M4) e streaming QML compartilhado entre monitores."
+      ],
+      "fr": [
+        "Télémétrie NVML isolée dans un sous-processus gpu-stream éphémère pour libérer ~27 Mo de RSS au repos.",
+        "Snapshots FPS en [[BATCH]] Hyprland, cache de tolérance ANR <=16 Go, calm-skip des onglets en arrière-plan et cadence harmonique de 4 s.",
+        "Attribution GPU Apple Silicon aurora-g16 (M4) et flux QML partagé multi-écrans."
+      ],
+      "de": [
+        "NVIDIA-NVML-Telemetrie in einen kurzlebigen gpu-stream-Prozess isoliert (~27 MB weniger Idle-RSS).",
+        "FPS-Snapshots per Hyprland-[[BATCH]], <=16-GB-ANR-Cache, Background-Tab-Calm-Skip und harmonischer 4-s-Takt.",
+        "Apple-Silicon-aurora-g16-(M4)-GPU-Zuordnung und geteiltes Multi-Monitor-QML-Streaming."
+      ]
+    }
+  },
+  {
+    "version": "0.9.2",
+    "date": "2026-12-14",
+    "title": {
+      "en": "Peak graph colors, full keyboard nav & S/M/L widgets",
+      "es": "Colores de pico en gráficos, navegación por teclado y widgets S/M/L",
+      "pt": "Cores de pico nos gráficos, navegação por teclado e widgets S/M/L",
+      "fr": "Couleurs de pic, navigation clavier complète et widgets S/M/L",
+      "de": "Peak-Farben, vollständige Tastaturnavigation & S/M/L-Widgets"
+    },
+    "items": {
+      "en": [
+        "Added mid/high peak graph colors, real 0–100% bar sparklines, and selectable graphStyle modes.",
+        "Added full keyboard navigation across tabs and lists, plus S / M / L desktop widget sizes."
+      ],
+      "es": [
+        "Agregados colores de pico medio/alto, sparklines reales 0–100% en la barra y estilos de gráfico seleccionables.",
+        "Navegación completa por teclado en pestañas y listas, además de tamaños S / M / L para los widgets de escritorio."
+      ],
+      "pt": [
+        "Adicionadas cores de pico médio/alto, sparklines reais de 0–100% na barra e modos de estilo de gráfico.",
+        "Navegação completa por teclado em abas e listas, além dos tamanhos S / M / L para widgets de área de trabalho."
+      ],
+      "fr": [
+        "Ajout des couleurs de pic moyen/élevé, sparklines réelles 0–100 % dans la barre et styles de graphique.",
+        "Navigation clavier complète dans les onglets et listes, ainsi que les tailles S / M / L pour les widgets."
+      ],
+      "de": [
+        "Mittel-/Hochlast-Peak-Farben, echte 0–100%-Bar-Sparklines und wählbare graphStyle-Modi hinzugefügt.",
+        "Vollständige Tastaturnavigation für Tabs und Listen sowie S / M / L-Größen für Desktop-Widgets."
+      ]
+    }
+  },
+  {
+    "version": "0.9.1",
+    "date": "2026-12-13",
+    "title": {
+      "en": "Optical UI alignment & 500 ms live RAM bar",
+      "es": "Alineación óptica de interfaz y barra de RAM en vivo (500 ms)",
+      "pt": "Alinhamento óptico de interface e barra de RAM ao vivo (500 ms)",
+      "fr": "Alignement optique de l'interface et barre RAM temps réel (500 ms)",
+      "de": "Optische UI-Ausrichtung & 500-ms-Live-RAM-Balken"
+    },
+    "items": {
+      "en": [
+        "Refined optical text alignment across pills, badges, and tabs with soft-glow sliding indicators.",
+        "Added smooth 500 ms live RAM bar updates while the popup card is open."
+      ],
+      "es": [
+        "Refinada la alineación óptica en píldoras, insignias y pestañas con indicadores deslizantes suaves.",
+        "Actualizaciones en vivo cada 500 ms para la barra de RAM mientras la tarjeta está abierta."
+      ],
+      "pt": [
+        "Alinhamento óptico refinado em pílulas, emblemas e abas com indicadores deslizantes suaves.",
+        "Atualizações ao vivo a cada 500 ms na barra de RAM enquanto o cartão está aberto."
+      ],
+      "fr": [
+        "Alignement optique affiné des pastilles, badges et onglets avec indicateurs coulissants doux.",
+        "Mises à jour en direct toutes les 500 ms de la barre RAM lorsque la carte est ouverte."
+      ],
+      "de": [
+        "Optische Textausrichtung in Pills, Badges und Tabs mit sanften Gleitindikatoren verfeinert.",
+        "Flüssige 500-ms-Live-Updates für den RAM-Balken bei geöffneter Karte."
+      ]
+    }
+  },
+  {
+    "version": "0.9.0",
+    "date": "2026-12-13",
+    "title": {
+      "en": "Zero-fork NDJSON stream & multi-browser governor",
+      "es": "Stream NDJSON sin forks y gobernador multi-navegador",
+      "pt": "Stream NDJSON sem forks e governador multi-navegador",
+      "fr": "Flux NDJSON sans fork et gouverneur multi-navigateurs",
+      "de": "Zero-Fork-NDJSON-Stream & Multi-Browser-Governor"
+    },
+    "items": {
+      "en": [
+        "Replaced polling forks with a persistent zero-fork NDJSON engine stream and FUSE/ZRAM-aware watchdog.",
+        "Added multi-browser background renderer containment (nice +10), smart ZRAM pre-thaw, and +nice OS patch."
+      ],
+      "es": [
+        "Reemplazados los forks periódicos por un stream NDJSON persistente y watchdog consciente de FUSE/ZRAM.",
+        "Contención de renderers en segundo plano (nice +10), pre-thaw inteligente en ZRAM y parche +nice."
+      ],
+      "pt": [
+        "Substituídos forks periódicos por um stream NDJSON persistente e watchdog ciente de FUSE/ZRAM.",
+        "Contenção de renderizadores em segundo plano (nice +10), pré-thaw inteligente em ZRAM e patch +nice."
+      ],
+      "fr": [
+        "Remplacement des forks périodiques par un flux NDJSON persistant et un watchdog adapté à FUSE/ZRAM.",
+        "Containment des renderers d'arrière-plan (nice +10), pré-dégel ZRAM intelligent et correctif +nice."
+      ],
+      "de": [
+        "Periodische Forks durch einen dauerhaften Zero-Fork-NDJSON-Stream mit FUSE/ZRAM-Watchdog ersetzt.",
+        "Multi-Browser-Hintergrund-Containment (nice +10), intelligentes ZRAM-Pre-Thaw und +nice-OS-Patch."
+      ]
+    }
+  },
+  {
+    "version": "0.8.0",
+    "date": "2026-12-12",
+    "title": {
+      "en": "2–2.8× lower daemon CPU, tabbed Settings & 1-click updates",
+      "es": "2–2,8× menos CPU, Preferencias por pestañas y updates en 1 clic",
+      "pt": "2–2,8× menos CPU, Preferências em abas e atualizações em 1 clique",
+      "fr": "CPU divisé par 2–2,8, Préférences par onglets et MAJ en 1 clic",
+      "de": "2–2,8× weniger CPU, Tab-Einstellungen & 1-Klick-Updates"
+    },
+    "items": {
+      "en": [
+        "Cut daemon CPU 2–2.8× and state latency 3–14×, with opt-in Focus EEVDF/uclamp priority lane.",
+        "Redesigned Settings into tabbed pages and added 4-hour release checks with 1-click Omarchy updates."
+      ],
+      "es": [
+        "Reducido el consumo de CPU del demonio en 2–2,8× y la latencia en 3–14×, con carril Focus EEVDF/uclamp.",
+        "Rediseño de Preferencias en pestañas y verificación de actualizaciones cada 4 h con actualización en 1 clic."
+      ],
+      "pt": [
+        "Reduzido o uso de CPU do daemon em 2–2,8× e a latência em 3–14×, com faixa Focus EEVDF/uclamp.",
+        "Preferências redesenhadas em abas e verificação de atualizações a cada 4 h com atualização em 1 clique."
+      ],
+      "fr": [
+        "Réduction du CPU du démon de 2–2,8× et de la latence de 3–14×, avec voie prioritaire Focus EEVDF/uclamp.",
+        "Refonte des Préférences en onglets et vérification des versions toutes les 4 h avec mise à jour en 1 clic."
+      ],
+      "de": [
+        "Daemon-CPU um das 2–2,8-Fache und State-Latenz um das 3–14-Fache gesenkt, plus Focus-EEVDF/uclamp-Lane.",
+        "Einstellungen als Tabs neu gestaltet und 4-Stunden-Updateprüfung mit 1-Klick-Updates hinzugefügt."
+      ]
+    }
+  }
+]

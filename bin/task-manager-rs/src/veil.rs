@@ -284,12 +284,55 @@ fn same_place(v: &VClient, rw: &VClient) -> bool {
     (rw.pinned && v.pinned) || (!rw.pinned && !v.pinned && v.ws == rw.ws)
 }
 
+/// True when `v` is already in its proper compositor Z-order slot relative to
+/// `rw` and sibling real windows on the same workspace (`clients` is in
+/// Hyprland's bottom-to-top `m_windows` order). Prevents a newly mapped veil
+/// from fading in while still covering a window that sits above `rw`.
+fn veil_z_in_place(clients: &[VClient], pos: &BTreeMap<&str, usize>, v: &VClient, rw: &VClient, shell: &BTreeSet<u64>) -> bool {
+    let (Some(&vp), Some(&rp)) = (pos.get(v.address.as_str()), pos.get(rw.address.as_str())) else {
+        return false;
+    };
+    if rw.fullscreen {
+        return vp > rp;
+    }
+    if !rw.floating {
+        return !clients.iter().enumerate().any(|(i, c)| {
+            c.veil_for(shell).is_none()
+                && c.visible()
+                && c.ws == rw.ws
+                && c.floating
+                && !c.fullscreen
+                && !c.pinned
+                && i < vp
+        });
+    }
+    if vp <= rp {
+        return false;
+    }
+    !clients.iter().enumerate().any(|(i, c)| {
+        c.address != rw.address
+            && c.veil_for(shell).is_none()
+            && c.visible()
+            && c.ws == rw.ws
+            && c.floating
+            && !c.fullscreen
+            && c.pinned == rw.pinned
+            && i > rp
+            && i < vp
+    })
+}
+
 /// target -> veil, for real veils (owned by our shell) over a window we
 /// froze and that is still frozen (`frozen`) that already cover it: rect
-/// within 4 px AND same workspace / pin state (a matching rect on another
-/// workspace is not "placed"). An unauthenticated veil or an unfrozen
-/// target never appears.
+/// within 4 px, same workspace / pin state, and proper Z-order (a veil still
+/// sitting above a front window is not "placed"). An unauthenticated veil or
+/// an unfrozen target never appears.
 pub fn placed_veils(clients: &[VClient], shell: &BTreeSet<u64>, frozen: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let pos: BTreeMap<&str, usize> = clients
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.address.as_str(), i))
+        .collect();
     let mut out = BTreeMap::new();
     for v in clients.iter().filter(|c| c.visible()) {
         let Some(t) = v.veil_for(shell) else { continue };
@@ -297,7 +340,10 @@ pub fn placed_veils(clients: &[VClient], shell: &BTreeSet<u64>, frozen: &BTreeSe
             continue;
         }
         if let Some(rw) = clients.iter().find(|c| c.address == t && c.veil_for(shell).is_none()) {
-            if !differs(&v.rect(), &rw.rect(), 4) && same_place(v, rw) {
+            if !differs(&v.rect(), &rw.rect(), 4)
+                && same_place(v, rw)
+                && veil_z_in_place(clients, &pos, v, rw, shell)
+            {
                 out.insert(t.to_string(), v.address.clone());
             }
         }
@@ -400,7 +446,23 @@ pub fn plan_veil_sync_full(
     }
 
     // Z-order per visible workspace.
+    // Hyprland's `j/clients` returns `m_windows` in true compositor Z-order
+    // (bottom-to-top). Never sort by `focusHistoryID`: under `follow_mouse` or
+    // `hl.dsp.focus`, a buried window can hold `fhid = 0` while remaining behind
+    // another floating window, which would otherwise raise its veil above the
+    // front window. Also check every veil's actual slot in `clients` directly so
+    // a newly mapped or misplaced veil self-heals even without `--force-z`.
+    let pos: BTreeMap<&str, usize> = clients
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.address.as_str(), i))
+        .collect();
     let veil_of: BTreeMap<&str, &str> = pairs.iter().map(|(v, r)| (r.address.as_str(), v.address.as_str())).collect();
+    let moved_or_pinned: BTreeSet<&str> = pairs
+        .iter()
+        .filter(|(vw, rw)| (!rw.pinned && rw.ws != vw.ws) || rw.pinned != vw.pinned)
+        .map(|(vw, _)| vw.address.as_str())
+        .collect();
     let workspaces: BTreeSet<i64> = pairs
         .iter()
         .map(|(_, r)| r.ws)
@@ -409,7 +471,11 @@ pub fn plan_veil_sync_full(
     // Commands each workspace's restack ends at (to undo a truncated one).
     let mut ws_end: Vec<(i64, usize)> = Vec::new();
     for ws in workspaces {
-        let on_ws: Vec<&VClient> = real.values().copied().filter(|c| c.visible() && c.ws == ws).collect();
+        // Keep `on_ws` in exact `clients` (`m_windows`) bottom-to-top Z-order.
+        let on_ws: Vec<&VClient> = clients
+            .iter()
+            .filter(|c| c.veil_for(shell).is_none() && c.visible() && c.ws == ws)
+            .collect();
         // A non-frozen fullscreen window covers the workspace: nothing to stack.
         if on_ws.iter().any(|c| c.fullscreen && !veil_of.contains_key(c.address.as_str())) {
             continue;
@@ -426,32 +492,97 @@ pub fn plan_veil_sync_full(
             .map(|(v, _)| v.address.as_str())
             .collect();
         tiled.sort();
-        let mut stack: Vec<&VClient> = on_ws.iter().copied().filter(|c| c.floating && !c.fullscreen).collect();
-        // Bottom-most (highest focusHistoryID) first.
-        stack.sort_by(|a, b| b.fhid.cmp(&a.fhid).then(a.address.cmp(&b.address)));
-        let mut sig = format!("fs:{}|t:{}|f:", fs_frozen.join(","), tiled.join(","));
-        for c in &stack {
-            sig.push_str(&format!("{}:{}", c.address, c.fhid));
+        // Partition floating windows by pin plane (pinned always renders above
+        // unpinned in Hyprland), preserving exact `clients` bottom-to-top order.
+        let unpinned_stack: Vec<&VClient> = on_ws
+            .iter()
+            .copied()
+            .filter(|c| c.floating && !c.fullscreen && !c.pinned)
+            .collect();
+        let pinned_stack: Vec<&VClient> = on_ws
+            .iter()
+            .copied()
+            .filter(|c| c.floating && !c.fullscreen && c.pinned)
+            .collect();
+        let min_unpinned_pos = unpinned_stack
+            .first()
+            .and_then(|c| pos.get(c.address.as_str()).copied());
+        let tiled_ok = tiled.iter().all(|v| {
+            !moved_or_pinned.contains(v)
+                && match (pos.get(v).copied(), min_unpinned_pos) {
+                    (Some(vp), Some(fp)) => vp < fp,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+        });
+        let stack_ok = |stack: &[&VClient]| -> bool {
+            for (i, c) in stack.iter().enumerate() {
+                let Some(v) = veil_of.get(c.address.as_str()) else { continue };
+                if moved_or_pinned.contains(v) {
+                    return false;
+                }
+                let (Some(cp), Some(vp)) = (pos.get(c.address.as_str()).copied(), pos.get(v).copied()) else {
+                    return false;
+                };
+                if vp <= cp {
+                    return false;
+                }
+                if let Some(next_c) = stack.get(i + 1) {
+                    let Some(np) = pos.get(next_c.address.as_str()).copied() else {
+                        return false;
+                    };
+                    if vp >= np {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        let max_real_pos = on_ws.last().and_then(|c| pos.get(c.address.as_str()).copied());
+        let fs_ok = fs_frozen.iter().all(|v| {
+            !moved_or_pinned.contains(v)
+                && match (pos.get(v).copied(), max_real_pos) {
+                    (Some(vp), Some(mp)) => vp > mp,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+        });
+        let z_ok = tiled_ok && stack_ok(&unpinned_stack) && stack_ok(&pinned_stack) && fs_ok;
+
+        let mut sig = format!("fs:{}|t:{}|u:", fs_frozen.join(","), tiled.join(","));
+        for c in &unpinned_stack {
+            sig.push_str(c.address.as_str());
             if let Some(v) = veil_of.get(c.address.as_str()) {
                 sig.push_str(&format!("={v}"));
             }
             sig.push(',');
         }
-        let changed = prev.zsig.get(&ws) != Some(&sig);
+        sig.push_str("|p:");
+        for c in &pinned_stack {
+            sig.push_str(c.address.as_str());
+            if let Some(v) = veil_of.get(c.address.as_str()) {
+                sig.push_str(&format!("={v}"));
+            }
+            sig.push(',');
+        }
         next.zsig.insert(ws, sig);
-        if !force_z && !changed {
+        if z_ok && !force_z {
+            // Every veil is already in its exact compositor Z-order slot: record
+            // the new signature without sending redundant alter_zorder commands.
             continue;
         }
         for v in &tiled {
             cmds.push(cmd_z(v, "bottom"));
         }
-        if let Some(i0) = stack.iter().position(|c| veil_of.contains_key(c.address.as_str())) {
-            for (k, c) in stack[i0..].iter().enumerate() {
-                if k > 0 {
-                    cmds.push(cmd_z(&c.address, "top"));
-                }
-                if let Some(v) = veil_of.get(c.address.as_str()) {
-                    cmds.push(cmd_z(v, "top"));
+        for stack in [&unpinned_stack, &pinned_stack] {
+            if let Some(i0) = stack.iter().position(|c| veil_of.contains_key(c.address.as_str())) {
+                for (k, c) in stack[i0..].iter().enumerate() {
+                    if k > 0 {
+                        cmds.push(cmd_z(&c.address, "top"));
+                    }
+                    if let Some(v) = veil_of.get(c.address.as_str()) {
+                        cmds.push(cmd_z(v, "top"));
+                    }
                 }
             }
         }
@@ -630,23 +761,61 @@ mod tests {
 
     #[test]
     fn buried_floating_window_restacks_without_focus_change() {
-        // Bottom->top: Chrome (frozen), T3Code, Gliff.
-        let cs = vec![
+        // Bottom->top in compositor m_windows: Chrome (frozen), T3Code, Gliff,
+        // with newly mapped veil on top of all of them.
+        let misplaced = vec![
             win("0xc", 1, true, 2, R),
             win("0xt", 1, true, 1, [50, 50, 300, 300]),
             win("0xg", 1, true, 0, [60, 60, 300, 300]),
             veil("0xv", "0xc", 1, R),
         ];
-        let (cmds, next, placed) = plan(&cs, &[1], &VeilState::default(), false);
+        let (cmds, next, placed) = plan(&misplaced, &[1], &VeilState::default(), false);
         assert_eq!(cmds, vec![z("0xv", "top"), z("0xt", "top"), z("0xg", "top")]);
-        assert_eq!(placed, vec!["0xc".to_string()]);
-        // Same stack again: deduplicated by signature...
-        let (again, _, _) = plan(&cs, &[1], &next, false);
+        // Not confirmed placed while still sitting above T3Code and Gliff.
+        assert!(placed.is_empty(), "{placed:?}");
+        // Still misplaced in clients -> self-heals even without --force-z.
+        let (retry, _, _) = plan(&misplaced, &[1], &next, false);
+        assert_eq!(retry, vec![z("0xv", "top"), z("0xt", "top"), z("0xg", "top")]);
+        // Once Hyprland puts 0xv right above 0xc (below 0xt and 0xg): placed
+        // and steady-state emits 0 commands...
+        let stacked = vec![
+            win("0xc", 1, true, 2, R),
+            veil("0xv", "0xc", 1, R),
+            win("0xt", 1, true, 1, [50, 50, 300, 300]),
+            win("0xg", 1, true, 0, [60, 60, 300, 300]),
+        ];
+        let (again, next2, placed2) = plan(&stacked, &[1], &next, false);
         assert!(again.is_empty(), "{again:?}");
+        assert_eq!(placed2, vec!["0xc".to_string()]);
         // ...unless forced.
-        let (forced, _, _) = plan(&cs, &[1], &next, true);
+        let (forced, _, _) = plan(&stacked, &[1], &next2, true);
         assert_eq!(forced.len(), 3);
         assert!(forced.iter().all(|c| !c.contains("focus")));
+    }
+
+    #[test]
+    fn buried_window_focused_via_follow_mouse_never_raises_veil_over_front_window() {
+        // Exact follow_mouse / hl.dsp.focus repro: Chrome (0xc) is BEHIND
+        // T3Code (0xt) in Hyprland's m_windows order, yet holds fhid=0 while
+        // T3Code holds fhid=1. The veil must still land between 0xc and 0xt,
+        // NEVER on top of 0xt.
+        let misplaced = vec![
+            win("0xc", 1, true, 0, R),
+            win("0xt", 1, true, 1, [50, 50, 300, 300]),
+            veil("0xv", "0xc", 1, R),
+        ];
+        let (cmds, _, placed) = plan(&misplaced, &[1], &VeilState::default(), false);
+        assert_eq!(cmds, vec![z("0xv", "top"), z("0xt", "top")]);
+        assert!(placed.is_empty());
+        // Already in [0xc, 0xv, 0xt]: flipping fhid back and forth sends 0 cmds.
+        let stacked = vec![
+            win("0xc", 1, true, 0, R),
+            veil("0xv", "0xc", 1, R),
+            win("0xt", 1, true, 1, [50, 50, 300, 300]),
+        ];
+        let (steady, _, placed_ok) = plan(&stacked, &[1], &VeilState::default(), false);
+        assert!(steady.is_empty(), "{steady:?}");
+        assert_eq!(placed_ok, vec!["0xc".to_string()]);
     }
 
     #[test]
@@ -656,13 +825,23 @@ mod tests {
             win("0xf", 2, true, 0, [10, 10, 200, 200]),
             veil("0xva", "0xa", 2, R),
         ];
-        let (cmds, _, _) = plan(&cs, &[2], &VeilState::default(), false);
+        let (cmds, _, placed) = plan(&cs, &[2], &VeilState::default(), false);
         assert_eq!(cmds, vec![z("0xva", "bottom")]);
+        assert!(placed.is_empty());
+        // Once under the floating window: placed and 0 commands.
+        let settled = vec![
+            veil("0xva", "0xa", 2, R),
+            win("0xa", 2, false, 3, R),
+            win("0xf", 2, true, 0, [10, 10, 200, 200]),
+        ];
+        let (cmds2, _, placed2) = plan(&settled, &[2], &VeilState::default(), false);
+        assert!(cmds2.is_empty(), "{cmds2:?}");
+        assert_eq!(placed2, vec!["0xa".to_string()]);
     }
 
     #[test]
     fn interleaved_frozen_windows() {
-        // Bottom->top: A(frozen) B C(frozen) D.
+        // Bottom->top: A(frozen) B C(frozen) D, both veils still on top.
         let cs = vec![
             win("0xa", 1, true, 3, R),
             win("0xb", 1, true, 2, R),
@@ -676,8 +855,12 @@ mod tests {
             cmds,
             vec![z("0x1a", "top"), z("0xb", "top"), z("0xc", "top"), z("0x1c", "top"), z("0xd", "top")]
         );
-        // Top-most frozen window: only its veil moves.
+        // Top-most frozen window already covered by its veil: 0 commands.
         let cs = vec![win("0xb", 1, true, 1, R), win("0xa", 1, true, 0, R), veil("0x1a", "0xa", 1, R)];
+        let (cmds, _, _) = plan(&cs, &[1], &VeilState::default(), false);
+        assert!(cmds.is_empty(), "{cmds:?}");
+        // Top-most frozen window raised above its own veil: re-top only its veil.
+        let cs = vec![win("0xb", 1, true, 1, R), veil("0x1a", "0xa", 1, R), win("0xa", 1, true, 0, R)];
         let (cmds, _, _) = plan(&cs, &[1], &VeilState::default(), false);
         assert_eq!(cmds, vec![z("0x1a", "top")]);
     }
@@ -712,7 +895,7 @@ mod tests {
         // A MAXIMIZED unfrozen window does not hide the floating veil's stack.
         let mut max = win("0xe1", 1, false, 0, [0, 0, 1920, 1080]);
         max.fullscreen = cs[0].fullscreen;
-        let cs = vec![max, win("0xb", 1, true, 1, R), win("0xa", 1, true, 2, R), veil("0x1a", "0xa", 1, R)];
+        let cs = vec![max, win("0xa", 1, true, 2, R), win("0xb", 1, true, 1, R), veil("0x1a", "0xa", 1, R)];
         let (cmds, _, _) = plan(&cs, &[1], &VeilState::default(), true);
         assert_eq!(cmds, vec![z("0x1a", "top"), z("0xb", "top")]);
     }
@@ -847,14 +1030,16 @@ mod tests {
     }
 
     #[test]
-    fn signature_changes_with_focus_and_new_veils() {
-        let base = vec![win("0xc", 1, true, 1, R), win("0xt", 1, true, 0, R), veil("0xv", "0xc", 1, R)];
-        let (_, s1, _) = plan(&base, &[1], &VeilState::default(), false);
-        // The user focuses the frozen window: focus order flips.
-        let flipped = vec![win("0xc", 1, true, 0, R), win("0xt", 1, true, 1, R), veil("0xv", "0xc", 1, R)];
-        let (cmds, _, _) = plan(&flipped, &[1], &s1, false);
+    fn signature_changes_with_zorder_and_new_veils() {
+        let base = vec![win("0xc", 1, true, 1, R), veil("0xv", "0xc", 1, R), win("0xt", 1, true, 0, R)];
+        let (cmds0, s1, _) = plan(&base, &[1], &VeilState::default(), false);
+        assert!(cmds0.is_empty(), "{cmds0:?}");
+        // The frozen window itself is raised above 0xt in m_windows: 0xv is now
+        // below 0xc and must re-top over 0xc.
+        let raised = vec![veil("0xv", "0xc", 1, R), win("0xt", 1, true, 1, R), win("0xc", 1, true, 0, R)];
+        let (cmds, _, _) = plan(&raised, &[1], &s1, false);
         assert_eq!(cmds, vec![z("0xv", "top")]);
-        // The veil was recreated (new address): restack.
+        // The veil was recreated (new address, spawned at top above 0xt): restack.
         let renewed = vec![win("0xc", 1, true, 1, R), win("0xt", 1, true, 0, R), veil("0xw", "0xc", 1, R)];
         let (cmds, _, _) = plan(&renewed, &[1], &s1, false);
         assert_eq!(cmds, vec![z("0xw", "top"), z("0xt", "top")]);
@@ -936,18 +1121,19 @@ mod tests {
         let first = plan_veil_sync_full(&cs, &[1], &VeilState::default(), false, &shell(), &frozen);
         assert!(!first.cmds.is_empty());
         let enforced = first.next.clone();
-        // Same stack, forced (a focus event): the restack is sent again...
+        // Same misplaced stack, forced: the restack is sent again...
         let forced = plan_veil_sync_full(&cs, &[1], &enforced, true, &shell(), &frozen);
         assert!(!forced.cmds.is_empty());
         assert_eq!(forced.restacked, vec![1]);
-        // ...and the batch fails: the signature must not survive.
+        // ...and if the batch fails, zsig is invalidated and normal sync retries.
         let kept = state_after_failed_batch(&enforced, &forced.restacked);
         assert!(!kept.zsig.contains_key(&1));
         assert_eq!(kept.geo, enforced.geo, "glue points are kept");
         let retry = plan_veil_sync_full(&cs, &[1], &kept, false, &shell(), &frozen);
         assert!(!retry.cmds.is_empty(), "the next normal sync restacks again");
-        // Without the invalidation the normal sync would have done nothing.
-        assert!(plan_veil_sync_full(&cs, &[1], &enforced, false, &shell(), &frozen).cmds.is_empty());
+        // Once clients actually reflects the restacked order, normal sync is a no-op.
+        let stacked = vec![win("0xc", 1, true, 2, R), veil("0xv", "0xc", 1, R), win("0xt", 1, true, 1, [50, 50, 300, 300])];
+        assert!(plan_veil_sync_full(&stacked, &[1], &enforced, false, &shell(), &frozen).cmds.is_empty());
     }
 
     #[test]
