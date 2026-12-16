@@ -162,19 +162,25 @@ write_user_file() {
   mv -f "$tmp" "$dest"
 }
 
-write_root_file() {
+install_nice_dropin() {
   local dest="$1"
-  local mode="$2"
-  local tmp
-  tmp=$(mktemp "/tmp/omarchy-tm-os.XXXXXX")
-  cat >"$tmp"
-  if sudo install -d -m 0755 "$(dirname "$dest")" &&
-     sudo install -m "$mode" -o root -g root "$tmp" "$dest"; then
-    rm -f "$tmp"
-    return 0
-  fi
-  rm -f "$tmp"
-  return 1
+  sudo sh -eu -c '
+    dest="$1"
+    dir="$(dirname -- "$dest")"
+    install -d -m 0755 -o root -g root "$dir"
+    tmp="$(mktemp "$dir/.omarchy-tm-nice.XXXXXX")"
+    trap '\''rm -f "$tmp"'\'' EXIT
+    cat <<'\''EOF'\'' >"$tmp"
+# Optional backport of upstream omacom/omarchy#23096: allow user session apps
+# (Chromium/Electron) to lower background tabs to nice +5 and restore to nice 0.
+[Service]
+LimitNICE=20
+EOF
+    chmod 0644 "$tmp"
+    chown root:root "$tmp"
+    mv -f "$tmp" "$dest"
+    trap - EXIT
+  ' _ "$dest"
 }
 
 remove_legacy_files() {
@@ -344,12 +350,7 @@ if (( NEED_SUDO )); then
   sudo -v
 
   if [[ $ST_NICE == "missing" ]]; then
-    write_root_file "$SYS_NICE_CONF" 0644 <<'EOF'
-# Optional backport of upstream omacom/omarchy#23096: allow user session apps
-# (Chromium/Electron) to lower background tabs to nice +5 and restore to nice 0.
-[Service]
-LimitNICE=20
-EOF
+    install_nice_dropin "$SYS_NICE_CONF"
     sudo systemctl daemon-reload 2>/dev/null || true
     printf '  +nice : installed (activates on next login)\n'
     REBOOT_NOTE=1
