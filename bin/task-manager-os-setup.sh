@@ -161,11 +161,13 @@ detect_status() {
     [[ -f $f ]] && zram_files=$((zram_files + 1))
   done
   if (( zram_files > 0 )); then
-    if [[ -r $ZRAM_SYSFS/recomp_algorithm ]] && grep -Eq '^#[0-9]+: *zstd' "$ZRAM_SYSFS/recomp_algorithm" 2>/dev/null; then
+    if [[ -r $ZRAM_SYSFS/recomp_algorithm ]] && grep -Eq '^#[0-9]+:.*\[zstd\]' "$ZRAM_SYSFS/recomp_algorithm" 2>/dev/null; then
       ST_ZRAM="active"
     else
       ST_ZRAM="installed"
     fi
+  elif [[ -f $LEGACY_SYS_ZRAM_CONF || -f $LEGACY_SYS_ZRAM_TMR ]]; then
+    ST_ZRAM="legacy"  # the retired v0.9.x preview of this same tier
   elif [[ -z $ZRAM_PRIMARY || ! -e $ZRAM_SYSFS/recompress || ! -e $ZRAM_SYSFS/recomp_algorithm ]]; then
     ST_ZRAM="na"      # no zram0, or a kernel without CONFIG_ZRAM_MULTI_COMP
   else
@@ -271,6 +273,22 @@ remove_legacy_files() {
   return 0
 }
 
+# Only the zram part of the retired v0.9.x preview: the same tier under its
+# old names. Migrated by zram-apply, removed by zram-remove.
+LEGACY_ZRAM_FILES=("$LEGACY_SYS_ZRAM_CONF" "$LEGACY_SYS_ZRAM_BIN" "$LEGACY_SYS_ZRAM_SVC" "$LEGACY_SYS_ZRAM_TMR" "$LEGACY_SYS_ZRAM_WANT")
+remove_legacy_zram() {
+  local had=0
+  for f in "${LEGACY_ZRAM_FILES[@]}"; do
+    [[ -f $f || -L $f ]] && had=1
+  done
+  (( had )) || return 0
+  sudo systemctl disable --now omarchy-tm-zram-recompress.timer 2>/dev/null || true
+  sudo systemctl stop omarchy-tm-zram-recompress.service 2>/dev/null || true
+  sudo rm -f "${LEGACY_ZRAM_FILES[@]}"
+  sudo rm -rf "${SYS_ROOT}/run/omarchy-tm-zram-recompress" 2>/dev/null || true
+  sudo systemctl daemon-reload 2>/dev/null || true
+}
+
 remove_zram_tier() {
   local had=0
   for f in "${ZRAM_TIER_FILES[@]}"; do
@@ -285,7 +303,7 @@ remove_zram_tier() {
 }
 
 if [[ $action == "zram-remove" ]]; then
-  if [[ $ST_ZRAM != "active" && $ST_ZRAM != "installed" ]]; then
+  if [[ $ST_ZRAM != "active" && $ST_ZRAM != "installed" && $ST_ZRAM != "legacy" ]]; then
     say "Two-tier zram is not installed. Nothing to do." \
         "zram de dos niveles no está instalado. No hay nada que hacer." \
         "zram de dois níveis não está instalado. Nada a fazer." \
@@ -299,8 +317,8 @@ if [[ $action == "zram-remove" ]]; then
       "Task Manager — Retirer le zram à deux niveaux (#22832)" \
       "Task Manager — Zweistufiges zram entfernen (#22832)"
   echo
-  for f in "${ZRAM_TIER_FILES[@]}"; do
-    [[ -f $f ]] && printf '  - %s\n' "$f"
+  for f in "${ZRAM_TIER_FILES[@]}" "${LEGACY_ZRAM_FILES[@]}"; do
+    [[ -f $f || -L $f ]] && printf '  - %s\n' "$f"
   done
   if ! confirm "$(say "Remove these files?" "¿Quitar estos archivos?" "Remover estes arquivos?" \
                       "Supprimer ces fichiers ?" "Diese Dateien entfernen?")"; then
@@ -308,6 +326,7 @@ if [[ $action == "zram-remove" ]]; then
   fi
   sudo -v
   remove_zram_tier
+  remove_legacy_zram
   echo
   say "Done. zram goes back to Omarchy's single algorithm at the next reboot." \
       "Listo. zram vuelve al algoritmo único de Omarchy en el próximo reinicio." \
@@ -355,6 +374,16 @@ if [[ $action == "zram-apply" ]]; then
   for f in "${ZRAM_TIER_FILES[@]}"; do
     printf '  [sudo] %s\n' "$f"
   done
+  if [[ $ST_ZRAM == "legacy" ]]; then
+    say "  Replaces the older Task Manager preview of this tier:" \
+        "  Reemplaza la versión preliminar anterior de este nivel del Task Manager:" \
+        "  Substitui a prévia anterior deste nível do Task Manager:" \
+        "  Remplace l'ancienne préversion de ce niveau du Task Manager :" \
+        "  Ersetzt die ältere Task-Manager-Vorschau dieser Stufe:"
+    for f in "${LEGACY_ZRAM_FILES[@]}"; do
+      [[ -f $f || -L $f ]] && printf '  [sudo] - %s\n' "$f"
+    done
+  fi
   say "  Takes effect after a reboot. Remove it from the Lab tab at any time." \
       "  Se activa tras reiniciar. Se quita desde la pestaña Lab cuando quieras." \
       "  Vale após reiniciar. Remova pela aba Lab quando quiser." \
@@ -364,6 +393,7 @@ if [[ $action == "zram-apply" ]]; then
     exit 0
   fi
   sudo -v
+  remove_legacy_zram
   write_root_file "$ZRAM_TIER_CONF" 0644 <<'CONF'
 # Task Manager opt-in (omacom/omarchy#22832, closed upstream): keep lzo-rle as
 # the hot swap-out path and register zstd as zram's recompression algorithm.

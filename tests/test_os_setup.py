@@ -207,8 +207,17 @@ class TestOsSetup(unittest.TestCase):
         self.assertTrue(full["needs_reboot"])
         self.assertEqual(full["tm_installed_count"], 1)
         # ...and active once it is registered.
-        st = self._closed_status(zram=algos, files=[conf], recomp="#1: zstd\n")["closed"]["zram_tier"]
+        # The kernel lists every algorithm and brackets the chosen one (as on the M2).
+        real_recomp = "#1: lzo-rle lzo lz4 lz4hc [zstd] deflate 842\n"
+        st = self._closed_status(zram=algos, files=[conf], recomp=real_recomp)["closed"]["zram_tier"]
         self.assertEqual((st["state"], st["suggest"]), ("active", False))
+        # zstd merely listed, not selected, is not active.
+        st = self._closed_status(zram=algos, files=[conf], recomp="#1: lzo-rle [lz4] zstd\n")["closed"]["zram_tier"]
+        self.assertEqual(st["state"], "installed")
+        # The retired v0.9.x preview of the same tier: shown as legacy, not offered again.
+        legacy = "etc/systemd/zram-generator.conf.d/92-omarchy-tm-recomp.conf"
+        st = self._closed_status(zram=algos, files=[legacy], recomp=real_recomp)["closed"]["zram_tier"]
+        self.assertEqual((st["state"], st["suggest"]), ("legacy", False))
         # Optional opt-ins never count as missing upstream drop-ins.
         self.assertEqual(full["missing_count"], 2)
 

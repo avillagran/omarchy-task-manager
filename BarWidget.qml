@@ -3089,7 +3089,7 @@ BarWidget {
           var cz = (c.zram_tier && typeof c.zram_tier === "object") ? c.zram_tier : {}
           root.closedXrayState = ["on", "off"].indexOf(cx.state) >= 0 ? cx.state : ""
           root.closedXraySuggest = cx.suggest === true
-          root.closedZramState = ["active", "installed", "missing", "na"].indexOf(cz.state) >= 0 ? cz.state : ""
+          root.closedZramState = ["active", "installed", "legacy", "missing", "na"].indexOf(cz.state) >= 0 ? cz.state : ""
           root.closedZramSuggest = cz.suggest === true
           root.closedZramPrimary = (typeof cz.primary === "string" && /^[a-z0-9-]{1,16}$/.test(cz.primary)) ? cz.primary : ""
           root.sysPatchesLoaded = true
@@ -5676,6 +5676,11 @@ BarWidget {
                       tint: Color.accent
                     }
                     Pill {
+                      visible: root.closedZramState === "legacy"
+                      label: "✓ " + root.tr("closedLegacy")
+                      tint: Color.accent
+                    }
+                    Pill {
                       visible: root.closedZramState === "installed"
                       label: "↻ " + root.tr("closedReboot")
                       tint: Color.warning
@@ -5685,17 +5690,20 @@ BarWidget {
                     title: root.tr("closedZram")
                     desc: root.closedZramState === "na"
                           ? root.tr("closedZramNa")
+                          : root.closedZramState === "legacy"
+                          ? root.tr("closedZramLegacy")
                           : (!root.closedZramSuggest && root.closedZramState === "missing")
                             ? root.trFmt("closedZramNoGain", root.closedZramPrimary || "zstd")
                             : root.trFmt("closedZramDesc", root.closedZramPrimary || "lzo-rle")
                     Chip {
-                      visible: root.closedZramState === "active" || root.closedZramState === "installed"
+                      visible: ["active", "installed", "legacy"].indexOf(root.closedZramState) >= 0
                       label: root.tr("remove")
                       onClicked: root.runOsSetup("zram-remove")
                     }
                     Chip {
-                      visible: root.closedZramState === "missing" && root.closedZramPrimary !== "zstd"
-                      label: root.tr("apply")
+                      visible: (root.closedZramState === "missing" && root.closedZramPrimary !== "zstd")
+                               || root.closedZramState === "legacy"
+                      label: root.closedZramState === "legacy" ? root.tr("closedMigrate") : root.tr("apply")
                       active: true
                       onClicked: root.runOsSetup("zram-apply")
                     }
