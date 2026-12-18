@@ -46,14 +46,21 @@ Column {
   property var _renderHist: ({})
   property double _lastPaintMs: 0
 
-  NumberAnimation {
+  // Glide stepped by a ~15 fps Timer instead of a vsync-driven animation:
+  // the curve moves about one sample width per second, so higher rates
+  // only re-rasterize the Canvas (software, at the output scale) for no
+  // visible gain. On a 120 Hz HiDPI panel the animation cost ~90% CPU.
+  Timer {
     id: slideAnim
-    target: graph
-    property: "slideT"
-    from: 0.0
-    to: 1.0
-    duration: Math.max(250, graph.sampleMs)
-    easing.type: Easing.Linear
+    interval: 66
+    repeat: true
+    property double t0: 0
+    function begin() { t0 = Date.now(); restart() }
+    onTriggered: {
+      let f = Math.min(1, (Date.now() - t0) / Math.max(250, graph.sampleMs))
+      graph.slideT = f
+      if (f >= 1) stop()
+    }
   }
 
   spacing: 4
@@ -150,7 +157,7 @@ Column {
         graph._renderHist = { cpu: curCpu, mem: cur.mem || [], cores: cur.cores || [] }
       }
       graph.slideT = 0.0
-      slideAnim.restart()
+      slideAnim.begin()
     } else if (delta > 0 || !prevHasData) {
       slideAnim.stop()
       graph.slideT = 1.0
@@ -165,7 +172,7 @@ Column {
   onSlideTChanged: {
     if (!graph.visible) return
     let now = Date.now()
-    if (graph.slideT <= 0.001 || graph.slideT >= 0.999 || (now - graph._lastPaintMs) >= 16) {
+    if (graph.slideT <= 0.001 || graph.slideT >= 0.999 || (now - graph._lastPaintMs) >= 60) {
       graph._lastPaintMs = now
       graphCanvas.requestPaint()
       if (graph.showCores) coresCanvas.requestPaint()

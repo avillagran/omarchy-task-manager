@@ -1768,14 +1768,21 @@ BarWidget {
   property double _sparkLastTs: 0
   property double _sparkLastPaintMs: 0
 
-  NumberAnimation {
+  // Glide stepped by a ~15 fps Timer instead of a vsync-driven animation:
+  // the curve moves about one sample width per second, so higher rates
+  // only re-rasterize the Canvas (software, at the output scale) for no
+  // visible gain. On a 120 Hz HiDPI panel the animation cost ~90% CPU.
+  Timer {
     id: sparkSlideAnim
-    target: root
-    property: "sparkSlideT"
-    from: 0.0
-    to: 1.0
-    duration: 2000
-    easing.type: Easing.Linear
+    interval: 66
+    repeat: true
+    property double t0: 0
+    function begin() { t0 = Date.now(); restart() }
+    onTriggered: {
+      let f = Math.min(1, (Date.now() - t0) / Math.max(250, 2000))
+      root.sparkSlideT = f
+      if (f >= 1) stop()
+    }
   }
   onSparkGlideActiveChanged: {
     if (!root.sparkGlideActive) {
@@ -1788,7 +1795,7 @@ BarWidget {
   onSparkSlideTChanged: {
     if (!root.sparkGlideActive) return
     var now = Date.now()
-    if (root.sparkSlideT <= 0.001 || root.sparkSlideT >= 0.999 || (now - root._sparkLastPaintMs) >= 33) {
+    if (root.sparkSlideT <= 0.001 || root.sparkSlideT >= 0.999 || (now - root._sparkLastPaintMs) >= 60) {
       root._sparkLastPaintMs = now
       root.sparkPaintTick += 1
     }
@@ -1826,7 +1833,7 @@ BarWidget {
       root.sparkShiftSteps = Math.min(3, delta)
       root.sparkSlideT = 0.0
       root._sparkLastPaintMs = 0
-      sparkSlideAnim.restart()
+      sparkSlideAnim.begin()
     }
   }
 
@@ -6280,6 +6287,7 @@ BarWidget {
           // Subtle scroll indicator on the right edge when content overflows.
           FlickScrollBar {
             flick: listFlick
+            interactive: false
             tint: root.dimText(0.9)
           }
 

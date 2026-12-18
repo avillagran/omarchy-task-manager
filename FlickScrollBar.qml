@@ -8,6 +8,9 @@ Item {
   id: bar
   property Flickable flick: null
   property color tint: "white"
+  // Draggable only where the view reserves the strip; otherwise a passive
+  // indicator that never takes clicks or hover from the content under it.
+  property bool interactive: true
   parent: flick
   z: 10
   anchors.top: parent ? parent.top : undefined
@@ -40,7 +43,8 @@ Item {
   MouseArea {
     id: area
     anchors.fill: parent
-    hoverEnabled: true
+    enabled: bar.interactive
+    hoverEnabled: bar.interactive
     preventStealing: true
     property real grab: 0
     function scrollTo(py) {

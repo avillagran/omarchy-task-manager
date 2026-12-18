@@ -41,14 +41,21 @@ Item {
     enabled: gv.visible && gv.animate
     NumberAnimation { duration: 680; easing.type: Easing.OutCubic }
   }
-  NumberAnimation {
+  // Glide stepped by a ~15 fps Timer instead of a vsync-driven animation:
+  // the curve moves about one sample width per second, so higher rates
+  // only re-rasterize the Canvas (software, at the output scale) for no
+  // visible gain. On a 120 Hz HiDPI panel the animation cost ~90% CPU.
+  Timer {
     id: slideAnim
-    target: gv
-    property: "slideT"
-    from: 0.0
-    to: 1.0
-    duration: Math.max(250, Math.round(gv.sampleSeconds * 1000))
-    easing.type: Easing.Linear
+    interval: 66
+    repeat: true
+    property double t0: 0
+    function begin() { t0 = Date.now(); restart() }
+    onTriggered: {
+      let f = Math.min(1, (Date.now() - t0) / Math.max(250, Math.round(gv.sampleSeconds * 1000)))
+      gv.slideT = f
+      if (f >= 1) stop()
+    }
   }
 
   // Theme & typography tokens passed from BarWidget (Omarchy Commons.Color / Style).
@@ -359,7 +366,7 @@ Item {
     if (gv.visible && gv.animate && plot.count >= 2 && gid !== "" && gid === gv._lastAnimGpuId
         && gv.activeGpu && gv.activeGpu.power_state !== "suspended") {
       gv.slideT = 0.0
-      slideAnim.restart()
+      slideAnim.begin()
     } else {
       slideAnim.stop()
       gv.slideT = 1.0
@@ -372,7 +379,7 @@ Item {
   onSlideTChanged: {
     if (!gv.visible) return
     let now = Date.now()
-    if (gv.slideT <= 0.001 || gv.slideT >= 0.999 || (now - gv._lastSlidePaintMs) >= 16) {
+    if (gv.slideT <= 0.001 || gv.slideT >= 0.999 || (now - gv._lastSlidePaintMs) >= 60) {
       gv._lastSlidePaintMs = now
       histCanvas.requestPaint()
       gv.slideTick()
@@ -381,7 +388,7 @@ Item {
   onAnimUtilPctChanged: {
     if (!gv.visible) return
     let now = Date.now()
-    if (Math.abs(gv.animUtilPct - gv.utilPct) < 0.05 || (now - gv._lastGaugePaintMs) >= 16) {
+    if (Math.abs(gv.animUtilPct - gv.utilPct) < 0.05 || (now - gv._lastGaugePaintMs) >= 33) {
       gv._lastGaugePaintMs = now
       gaugeCanvas.requestPaint()
     }
