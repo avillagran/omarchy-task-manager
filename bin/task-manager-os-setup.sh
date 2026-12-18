@@ -6,6 +6,11 @@
 #   task-manager-os-setup.sh apply    # installs only upstream-merged drop-ins (+cpu, +nice)
 #   task-manager-os-setup.sh cleanup  # removes retired v0.9.x legacy patch files only
 #   task-manager-os-setup.sh revert   # removes all Task Manager drop-ins + legacy files
+#   task-manager-os-setup.sh zram-apply   # opt-in: two-tier zram (closed upstream #22832)
+#   task-manager-os-setup.sh zram-remove  # removes the two-tier zram opt-in only
+#
+# `status` also reports the opt-ins whose upstream PRs were closed (Blur X-Ray
+# #22644, two-tier zram #22832) and whether this machine would benefit.
 #
 # All files use *-omarchy-tm-* names so they never conflict with pacman when
 # the upstream Omarchy releases shipping #22607 (+cpu) and #23096 (+nice) land.
@@ -13,8 +18,8 @@ set -euo pipefail
 
 action="${1:-}"
 case "$action" in
-  status | apply | cleanup | revert) ;;
-  *) echo "usage: $0 <status|apply|cleanup|revert>" >&2; exit 2 ;;
+  status | apply | cleanup | revert | zram-apply | zram-remove) ;;
+  *) echo "usage: $0 <status|apply|cleanup|revert|zram-apply|zram-remove>" >&2; exit 2 ;;
 esac
 
 LANG_ID="${LANGUAGE:-${LANG:-en}}"
@@ -61,6 +66,19 @@ LEGACY_SYS_THP_BIN="${SYS_ROOT}/usr/local/bin/omarchy-tm-thp-apply"
 LEGACY_SYS_THP_SVC="${SYS_ROOT}/etc/systemd/system/omarchy-tm-thp.service"
 LEGACY_SYS_THP_DROPIN="${SYS_ROOT}/etc/systemd/system/sysinit.target.d/omarchy-tm-thp.conf"
 LEGACY_SYS_MGLRU_CONF="${SYS_ROOT}/etc/tmpfiles.d/99-omarchy-tm-mglru.conf"
+
+# Opt-ins from upstream PRs that were closed (kept as user choices here).
+# Two-tier zram (#22832): lzo-rle stays the hot path, zstd recompresses
+# incompressible (huge) and cold (idle) pages in the background on AC power.
+ZRAM_SYSFS="${TM_OS_ZRAM_SYSFS:-${SYS_ROOT}/sys/block/zram0}"
+ZRAM_TIER_CONF="${SYS_ROOT}/etc/systemd/zram-generator.conf.d/93-omarchy-tm-zram-tier.conf"
+ZRAM_TIER_BIN="${SYS_ROOT}/usr/local/bin/omarchy-tm-zram-tier"
+ZRAM_TIER_SVC="${SYS_ROOT}/etc/systemd/system/omarchy-tm-zram-tier.service"
+ZRAM_TIER_TMR="${SYS_ROOT}/etc/systemd/system/omarchy-tm-zram-tier.timer"
+ZRAM_TIER_FILES=("$ZRAM_TIER_CONF" "$ZRAM_TIER_BIN" "$ZRAM_TIER_SVC" "$ZRAM_TIER_TMR")
+# Blur X-Ray (#22644): a Hyprland module written by task-manager-configure.sh.
+HYPR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
+XRAY_MODULE="$HYPR_DIR/task-manager-blur-xray.lua"
 
 LEGACY_USER_FILES=(
   "$LEGACY_USER_IO_CONF"
@@ -127,8 +145,62 @@ detect_status() {
     [[ -f $f ]] && TM_INSTALLED_COUNT=$((TM_INSTALLED_COUNT + 1))
   done
 
+  # 3. Two-tier zram (#22832, closed upstream)
+  ZRAM_PRIMARY=""
+  ZRAM_HAS_ZSTD=false
+  if [[ -r $ZRAM_SYSFS/comp_algorithm ]]; then
+    local algos
+    algos=$(head -c 512 "$ZRAM_SYSFS/comp_algorithm" 2>/dev/null || true)
+    if [[ $algos =~ \[([a-z0-9-]+)\] ]]; then
+      ZRAM_PRIMARY="${BASH_REMATCH[1]}"
+    fi
+    [[ " ${algos//[\[\]]/} " == *" zstd "* ]] && ZRAM_HAS_ZSTD=true
+  fi
+  local zram_files=0
+  for f in "${ZRAM_TIER_FILES[@]}"; do
+    [[ -f $f ]] && zram_files=$((zram_files + 1))
+  done
+  if (( zram_files > 0 )); then
+    if [[ -r $ZRAM_SYSFS/recomp_algorithm ]] && grep -Eq '^#[0-9]+: *zstd' "$ZRAM_SYSFS/recomp_algorithm" 2>/dev/null; then
+      ST_ZRAM="active"
+    else
+      ST_ZRAM="installed"
+    fi
+  elif [[ -z $ZRAM_PRIMARY || ! -e $ZRAM_SYSFS/recompress || ! -e $ZRAM_SYSFS/recomp_algorithm ]]; then
+    ST_ZRAM="na"      # no zram0, or a kernel without CONFIG_ZRAM_MULTI_COMP
+  else
+    ST_ZRAM="missing"
+  fi
+  # Worth it only where the hot path is not zstd already (Omarchy uses zstd
+  # at 8 GiB and below) and the kernel can recompress with zstd.
+  ZRAM_SUGGEST=false
+  if [[ $ST_ZRAM == "missing" && $ZRAM_PRIMARY != "zstd" && $ZRAM_HAS_ZSTD == true ]]; then
+    ZRAM_SUGGEST=true
+  fi
+
+  # 4. Blur X-Ray (#22644, closed upstream)
+  if [[ -f $XRAY_MODULE ]] && [[ -f $HYPR_DIR/hyprland.lua ]] &&
+     grep -qxF -e 'require("hypr.task-manager-blur-xray")' -e 'require("task-manager-blur-xray")' "$HYPR_DIR/hyprland.lua" 2>/dev/null; then
+    ST_XRAY="on"
+  else
+    ST_XRAY="off"
+  fi
+  # Suggested while blur is on (Glassy, or the user's own looknfeel) and
+  # X-Ray is off: every translucent window re-blurs what is behind it.
+  XRAY_SUGGEST=false
+  if [[ $ST_XRAY == "off" ]] && command -v hyprctl >/dev/null 2>&1; then
+    local blur xray
+    blur=$(timeout 2 hyprctl getoption decoration:blur:enabled -j 2>/dev/null | grep -o '"int": *[0-9]*' | grep -o '[0-9]*$' || true)
+    xray=$(timeout 2 hyprctl getoption decoration:blur:xray -j 2>/dev/null | grep -o '"int": *[0-9]*' | grep -o '[0-9]*$' || true)
+    [[ $blur == 1 && $xray != 1 ]] && XRAY_SUGGEST=true
+  fi
+
+  for f in "${ZRAM_TIER_FILES[@]}"; do
+    [[ -f $f ]] && TM_INSTALLED_COUNT=$((TM_INSTALLED_COUNT + 1))
+  done
+
   NEEDS_REBOOT=false
-  if [[ $ST_NICE == "installed" ]]; then
+  if [[ $ST_NICE == "installed" || $ST_ZRAM == "installed" ]]; then
     NEEDS_REBOOT=true
   fi
 }
@@ -136,8 +208,10 @@ detect_status() {
 detect_status
 
 if [[ $action == "status" ]]; then
-  printf '{"cpu":"%s","nice":"%s","missing_count":%d,"tm_installed_count":%d,"legacy_count":%d,"needs_reboot":%s}\n' \
+  printf '{"cpu":"%s","nice":"%s","missing_count":%d,"tm_installed_count":%d,"legacy_count":%d,"needs_reboot":%s,' \
     "$ST_CPU" "$ST_NICE" "$MISSING_COUNT" "$TM_INSTALLED_COUNT" "$LEGACY_COUNT" "$NEEDS_REBOOT"
+  printf '"closed":{"xray":{"pr":22644,"state":"%s","suggest":%s},"zram_tier":{"pr":22832,"state":"%s","suggest":%s,"primary":"%s"}}}\n' \
+    "$ST_XRAY" "$XRAY_SUGGEST" "$ST_ZRAM" "$ZRAM_SUGGEST" "$ZRAM_PRIMARY"
   exit 0
 fi
 
@@ -197,6 +271,171 @@ remove_legacy_files() {
   return 0
 }
 
+remove_zram_tier() {
+  local had=0
+  for f in "${ZRAM_TIER_FILES[@]}"; do
+    [[ -f $f || -L $f ]] && had=1
+  done
+  (( had )) || return 0
+  sudo systemctl disable --now omarchy-tm-zram-tier.timer 2>/dev/null || true
+  sudo systemctl stop omarchy-tm-zram-tier.service 2>/dev/null || true
+  sudo rm -f "${ZRAM_TIER_FILES[@]}"
+  sudo rm -rf "${SYS_ROOT}/run/omarchy-tm-zram-tier" 2>/dev/null || true
+  sudo systemctl daemon-reload 2>/dev/null || true
+}
+
+if [[ $action == "zram-remove" ]]; then
+  if [[ $ST_ZRAM != "active" && $ST_ZRAM != "installed" ]]; then
+    say "Two-tier zram is not installed. Nothing to do." \
+        "zram de dos niveles no está instalado. No hay nada que hacer." \
+        "zram de dois níveis não está instalado. Nada a fazer." \
+        "Le zram à deux niveaux n'est pas installé. Rien à faire." \
+        "Zweistufiges zram ist nicht installiert. Nichts zu tun."
+    exit 0
+  fi
+  say "Task Manager — Remove two-tier zram (#22832)" \
+      "Task Manager — Quitar zram de dos niveles (#22832)" \
+      "Task Manager — Remover zram de dois níveis (#22832)" \
+      "Task Manager — Retirer le zram à deux niveaux (#22832)" \
+      "Task Manager — Zweistufiges zram entfernen (#22832)"
+  echo
+  for f in "${ZRAM_TIER_FILES[@]}"; do
+    [[ -f $f ]] && printf '  - %s\n' "$f"
+  done
+  if ! confirm "$(say "Remove these files?" "¿Quitar estos archivos?" "Remover estes arquivos?" \
+                      "Supprimer ces fichiers ?" "Diese Dateien entfernen?")"; then
+    exit 0
+  fi
+  sudo -v
+  remove_zram_tier
+  echo
+  say "Done. zram goes back to Omarchy's single algorithm at the next reboot." \
+      "Listo. zram vuelve al algoritmo único de Omarchy en el próximo reinicio." \
+      "Pronto. O zram volta ao algoritmo único do Omarchy no próximo reinício." \
+      "Terminé. Le zram revient à l'algorithme unique d'Omarchy au prochain redémarrage." \
+      "Fertig. zram nutzt nach dem nächsten Neustart wieder Omarchys einzelnen Algorithmus."
+  exit 0
+fi
+
+if [[ $action == "zram-apply" ]]; then
+  if [[ $ST_ZRAM == "active" || $ST_ZRAM == "installed" ]]; then
+    say "Two-tier zram is already installed." "zram de dos niveles ya está instalado." \
+        "zram de dois níveis já está instalado." "Le zram à deux niveaux est déjà installé." \
+        "Zweistufiges zram ist bereits installiert."
+    exit 0
+  fi
+  if [[ $ST_ZRAM == "na" ]]; then
+    say "This kernel cannot recompress zram pages (no CONFIG_ZRAM_MULTI_COMP or no zram0). Nothing was changed." \
+        "Este kernel no puede recomprimir páginas de zram (sin CONFIG_ZRAM_MULTI_COMP o sin zram0). No se cambió nada." \
+        "Este kernel não consegue recomprimir páginas do zram (sem CONFIG_ZRAM_MULTI_COMP ou sem zram0). Nada foi alterado." \
+        "Ce noyau ne peut pas recompresser les pages zram (pas de CONFIG_ZRAM_MULTI_COMP ou pas de zram0). Rien n'a été modifié." \
+        "Dieser Kernel kann zram-Seiten nicht neu komprimieren (kein CONFIG_ZRAM_MULTI_COMP oder kein zram0). Nichts geändert."
+    exit 1
+  fi
+  if [[ $ZRAM_PRIMARY == "zstd" || $ZRAM_HAS_ZSTD != true ]]; then
+    say "zram already compresses with zstd here (or zstd is unavailable): there is nothing to gain. Nothing was changed." \
+        "Aquí zram ya comprime con zstd (o zstd no está disponible): no hay nada que ganar. No se cambió nada." \
+        "Aqui o zram já comprime com zstd (ou zstd não está disponível): não há nada a ganhar. Nada foi alterado." \
+        "Ici le zram compresse déjà en zstd (ou zstd est indisponible) : rien à gagner. Rien n'a été modifié." \
+        "zram komprimiert hier bereits mit zstd (oder zstd fehlt): nichts zu gewinnen. Nichts geändert."
+    exit 0
+  fi
+  say "Task Manager — Two-tier zram (omacom/omarchy#22832, closed upstream)" \
+      "Task Manager — zram de dos niveles (omacom/omarchy#22832, cerrado en upstream)" \
+      "Task Manager — zram de dois níveis (omacom/omarchy#22832, fechado no upstream)" \
+      "Task Manager — zram à deux niveaux (omacom/omarchy#22832, fermé en amont)" \
+      "Task Manager — Zweistufiges zram (omacom/omarchy#22832, upstream geschlossen)"
+  echo
+  say "Swapping out stays on $ZRAM_PRIMARY (fast). Every 15 minutes, on AC power and at idle priority, pages $ZRAM_PRIMARY could not compress and pages untouched since the last run are recompressed with zstd, which packs them tighter. Omarchy's maintainers preferred a single algorithm, so this stays your choice." \
+      "El swap sigue saliendo con $ZRAM_PRIMARY (rápido). Cada 15 minutos, con cargador y a prioridad ociosa, las páginas que $ZRAM_PRIMARY no pudo comprimir y las que nadie tocó desde la vez anterior se recomprimen con zstd, que las deja más chicas. Los mantenedores de Omarchy prefirieron un solo algoritmo, así que queda a tu elección." \
+      "O swap continua saindo com $ZRAM_PRIMARY (rápido). A cada 15 minutos, na tomada e com prioridade ociosa, as páginas que $ZRAM_PRIMARY não comprimiu e as não tocadas desde a última vez são recomprimidas com zstd, que as deixa menores. Os mantenedores do Omarchy preferiram um único algoritmo, então fica a seu critério." \
+      "Le swap sort toujours en $ZRAM_PRIMARY (rapide). Toutes les 15 minutes, sur secteur et en priorité inactive, les pages que $ZRAM_PRIMARY n'a pas pu compresser et celles inutilisées depuis le dernier passage sont recompressées en zstd, plus compact. Les mainteneurs d'Omarchy ont préféré un seul algorithme : c'est votre choix." \
+      "Auslagern bleibt bei $ZRAM_PRIMARY (schnell). Alle 15 Minuten, am Netzteil und mit Leerlaufpriorität, werden Seiten, die $ZRAM_PRIMARY nicht komprimieren konnte, und seit dem letzten Lauf unberührte Seiten mit zstd dichter neu komprimiert. Omarchys Maintainer bevorzugen einen einzigen Algorithmus, daher bleibt es deine Wahl."
+  echo
+  for f in "${ZRAM_TIER_FILES[@]}"; do
+    printf '  [sudo] %s\n' "$f"
+  done
+  say "  Takes effect after a reboot. Remove it from the Lab tab at any time." \
+      "  Se activa tras reiniciar. Se quita desde la pestaña Lab cuando quieras." \
+      "  Vale após reiniciar. Remova pela aba Lab quando quiser." \
+      "  Prend effet après un redémarrage. Retirable à tout moment depuis l'onglet Lab." \
+      "  Wirkt nach einem Neustart. Jederzeit im Lab-Tab entfernbar."
+  if ! confirm "$(say "Install it now?" "¿Instalarlo ahora?" "Instalar agora?" "L'installer maintenant ?" "Jetzt installieren?")"; then
+    exit 0
+  fi
+  sudo -v
+  write_root_file "$ZRAM_TIER_CONF" 0644 <<'CONF'
+# Task Manager opt-in (omacom/omarchy#22832, closed upstream): keep lzo-rle as
+# the hot swap-out path and register zstd as zram's recompression algorithm.
+# Remove it from the Task Manager Lab tab, or delete this file and reboot.
+[zram0]
+compression-algorithm = lzo-rle zstd
+CONF
+  write_root_file "$ZRAM_TIER_BIN" 0755 <<'HELPER'
+#!/bin/bash
+# Task Manager opt-in (omacom/omarchy#22832): recompress huge (incompressible
+# for the primary algorithm) and cold idle zram pages with the registered
+# secondary algorithm. The first run after boot only marks pages idle.
+set -euo pipefail
+sysfs=/sys/block/zram0
+idle_stamp=/run/omarchy-tm-zram-tier/idle-armed
+[[ -f $sysfs/recomp_algorithm && -e $sysfs/recompress ]] || exit 0
+grep -Eq '^#[0-9]+:' "$sysfs/recomp_algorithm" 2>/dev/null || exit 0
+read -r orig_data_size _ <"$sysfs/mm_stat" 2>/dev/null || orig_data_size=0
+[[ $orig_data_size =~ ^[0-9]+$ ]] && (( orig_data_size > 0 )) || exit 0
+write_sysfs() { printf '%s
+' "$1" 2>/dev/null >"$2"; }
+write_sysfs 'type=huge' "$sysfs/recompress" || exit 0
+if [[ -e $sysfs/idle ]]; then
+  if [[ -f $idle_stamp ]]; then
+    write_sysfs 'type=idle' "$sysfs/recompress" || exit 0
+  fi
+  write_sysfs 'all' "$sysfs/idle" || exit 0
+  : >"$idle_stamp"
+fi
+HELPER
+  write_root_file "$ZRAM_TIER_SVC" 0644 <<'UNIT'
+# Task Manager opt-in (omacom/omarchy#22832, closed upstream).
+[Unit]
+Description=Recompress huge and cold idle zram0 pages with zstd (Task Manager)
+ConditionPathExists=/sys/block/zram0/recompress
+ConditionACPower=true
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+RuntimeDirectory=omarchy-tm-zram-tier
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/bin/omarchy-tm-zram-tier
+UNIT
+  write_root_file "$ZRAM_TIER_TMR" 0644 <<'UNIT'
+# Task Manager opt-in (omacom/omarchy#22832, closed upstream).
+[Unit]
+Description=Recompress cold zram0 pages with zstd every 15 minutes (Task Manager)
+ConditionPathExists=/sys/block/zram0/recompress
+
+[Timer]
+OnStartupSec=15min
+OnUnitActiveSec=15min
+RandomizedDelaySec=2min
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+UNIT
+  sudo systemctl daemon-reload 2>/dev/null || true
+  sudo systemctl enable omarchy-tm-zram-tier.timer 2>/dev/null || true
+  echo
+  say "Done! Reboot once: zram then registers zstd and the timer starts recompressing." \
+      "¡Listo! Reinicia una vez: zram registra zstd y el temporizador empieza a recomprimir." \
+      "Pronto! Reinicie uma vez: o zram registra o zstd e o timer começa a recomprimir." \
+      "Terminé ! Redémarrez une fois : zram enregistre zstd et le minuteur commence à recompresser." \
+      "Fertig! Einmal neu starten: zram registriert zstd und der Timer beginnt mit dem Neukomprimieren."
+  exit 0
+fi
+
 if [[ $action == "cleanup" ]]; then
   if (( LEGACY_COUNT == 0 )); then
     say "No retired v0.9.x patch files are installed." \
@@ -251,7 +490,7 @@ if [[ $action == "revert" ]]; then
       "Task Manager — Annuler tous les drop-ins de Task Manager" \
       "Task Manager — Alle System-Drop-ins von Task Manager entfernen"
   echo
-  for f in "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "$SYS_NICE_CONF" "${LEGACY_USER_FILES[@]}" "${LEGACY_SYS_FILES[@]}"; do
+  for f in "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "$SYS_NICE_CONF" "${ZRAM_TIER_FILES[@]}" "${LEGACY_USER_FILES[@]}" "${LEGACY_SYS_FILES[@]}"; do
     [[ -f $f || -L $f ]] && printf '  - %s\n' "$f"
   done
 
@@ -264,6 +503,7 @@ if [[ $action == "revert" ]]; then
   fi
 
   rm -f "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF"
+  remove_zram_tier
   remove_legacy_files
   if [[ -f $SYS_NICE_CONF ]]; then
     sudo rm -f "$SYS_NICE_CONF"

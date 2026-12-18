@@ -133,16 +133,121 @@ class TestOsSetup(unittest.TestCase):
 
     def test_retired_upstream_patches_cannot_be_applied(self):
         src = OS_SETUP.read_text(encoding="utf-8")
-        # Permanent regression guard: discarded upstream PRs (#22833, #22832, #22929)
+        # Permanent regression guard: discarded upstream PRs (#22833, #22929)
         # and MGLRU boot forcing must never reappear in task-manager-os-setup.sh.
         for forbidden in (
             "Delegate=io",
             "IOAccounting=yes",
-            "lzo-rle zstd",
             "transparent_hugepage",
             "lru_gen/enabled",
         ):
             self.assertNotIn(forbidden, src)
+        # Two-tier zram (#22832, closed upstream) exists only behind its own
+        # explicit `zram-apply`: never in the upstream-merged `apply` path.
+        apply_block = src[src.index('# === action == "apply" ==='):]
+        zram_block = src[src.index('if [[ $action == "zram-apply" ]]'):src.index('if [[ $action == "cleanup" ]]')]
+        self.assertNotIn("lzo-rle zstd", apply_block)
+        self.assertNotIn("zram", apply_block)
+        self.assertEqual(src.count("lzo-rle zstd"), 1)
+        self.assertIn("lzo-rle zstd", zram_block)
+
+    def _closed_status(self, zram=None, files=(), recomp="", hypr=None, path_extra=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xdg = root / "xdg"
+            xdg.mkdir()
+            sys_root = root / "sysroot"
+            sys_root.mkdir()
+            limits = root / "limits"
+            limits.write_text("Max nice priority         0                    0                    \n", encoding="utf-8")
+            zdir = root / "zram0"
+            if zram is not None:
+                zdir.mkdir()
+                (zdir / "comp_algorithm").write_text(zram + "\n", encoding="utf-8")
+                (zdir / "recompress").write_text("", encoding="utf-8")
+                (zdir / "recomp_algorithm").write_text(recomp, encoding="utf-8")
+            for rel in files:
+                f = sys_root / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("x\n", encoding="utf-8")
+            if hypr is not None:
+                (xdg / "hypr").mkdir()
+                for name, text in hypr.items():
+                    (xdg / "hypr" / name).write_text(text, encoding="utf-8")
+            # No real hyprctl: the X-Ray suggestion comes from a stub.
+            tools = root / "tools"
+            tools.mkdir()
+            env = {
+                "XDG_CONFIG_HOME": str(xdg),
+                "TM_OS_SYS_ROOT": str(sys_root),
+                "TM_OS_PROC_LIMITS": str(limits),
+                "TM_OS_ZRAM_SYSFS": str(zdir),
+                "PATH": str(tools) + ":/usr/bin:/bin",
+            }
+            if path_extra:
+                for name, body in path_extra.items():
+                    t = tools / name
+                    t.write_text(body, encoding="utf-8")
+                    t.chmod(0o700)
+            return run_status(env)
+
+    def test_closed_upstream_zram_tier_state_and_suggestion(self):
+        conf = "etc/systemd/zram-generator.conf.d/93-omarchy-tm-zram-tier.conf"
+        algos = "[lzo-rle] lzo lz4 lz4hc zstd deflate 842"
+        st = self._closed_status(zram=algos)["closed"]["zram_tier"]
+        self.assertEqual((st["pr"], st["state"], st["suggest"], st["primary"]), (22832, "missing", True, "lzo-rle"))
+        # 8 GiB and below: Omarchy already compresses with zstd, nothing to gain.
+        st = self._closed_status(zram="lzo-rle lz4 [zstd]")["closed"]["zram_tier"]
+        self.assertEqual((st["state"], st["suggest"], st["primary"]), ("missing", False, "zstd"))
+        # No zram0 or a kernel without recompression: not applicable.
+        self.assertEqual(self._closed_status()["closed"]["zram_tier"]["state"], "na")
+        # Installed, waiting for the reboot that registers zstd...
+        full = self._closed_status(zram=algos, files=[conf])
+        self.assertEqual(full["closed"]["zram_tier"]["state"], "installed")
+        self.assertTrue(full["needs_reboot"])
+        self.assertEqual(full["tm_installed_count"], 1)
+        # ...and active once it is registered.
+        st = self._closed_status(zram=algos, files=[conf], recomp="#1: zstd\n")["closed"]["zram_tier"]
+        self.assertEqual((st["state"], st["suggest"]), ("active", False))
+        # Optional opt-ins never count as missing upstream drop-ins.
+        self.assertEqual(full["missing_count"], 2)
+
+    def test_closed_upstream_xray_state_and_suggestion(self):
+        st = self._closed_status()["closed"]["xray"]
+        self.assertEqual((st["pr"], st["state"], st["suggest"]), (22644, "off", False))
+        hyprctl = {"hyprctl": '#!/bin/sh\ncase "$2" in\n  decoration:blur:enabled) echo \'{"option":"x","int": 1}\' ;;\n'
+                              '  *) echo \'{"option":"x","int": 0}\' ;;\nesac\n'}
+        self.assertTrue(self._closed_status(path_extra=hyprctl)["closed"]["xray"]["suggest"])
+        applied = {"task-manager-blur-xray.lua": "-- x\n",
+                   "hyprland.lua": 'require("hypr.task-manager-blur-xray")\n'}
+        st = self._closed_status(hypr=applied, path_extra=hyprctl)["closed"]["xray"]
+        self.assertEqual((st["state"], st["suggest"]), ("on", False))
+        # A module file without the require line is not applied.
+        st = self._closed_status(hypr={"task-manager-blur-xray.lua": "-- x\n", "hyprland.lua": ""})["closed"]["xray"]
+        self.assertEqual(st["state"], "off")
+
+    def test_zram_apply_refuses_where_it_cannot_help_without_sudo(self):
+        for zram, code in ((None, 1), ("lzo-rle [zstd]", 0)):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                zdir = root / "zram0"
+                if zram:
+                    zdir.mkdir()
+                    (zdir / "comp_algorithm").write_text(zram, encoding="utf-8")
+                    (zdir / "recompress").write_text("", encoding="utf-8")
+                    (zdir / "recomp_algorithm").write_text("", encoding="utf-8")
+                tools = root / "tools"
+                tools.mkdir()
+                sudo = tools / "sudo"
+                sudo.write_text("#!/bin/sh\necho SUDO >> \"$0.log\"\nexit 1\n", encoding="utf-8")
+                sudo.chmod(0o700)
+                env = dict(os.environ, TM_OS_SYS_ROOT=str(root / "sys"), TM_OS_ZRAM_SYSFS=str(zdir),
+                           XDG_CONFIG_HOME=str(root / "xdg"), PATH=str(tools) + ":/usr/bin:/bin")
+                r = subprocess.run([str(OS_SETUP), "zram-apply"], env=env, capture_output=True, text=True,
+                                   stdin=subprocess.DEVNULL, timeout=10)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertFalse((tools / "sudo.log").exists())
+                self.assertFalse((root / "sys").exists())
 
 
 if __name__ == "__main__":

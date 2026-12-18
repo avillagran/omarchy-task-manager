@@ -3,7 +3,7 @@
 # explaining exactly what will change and asking the user. The card opens it
 # in a terminal; nothing is written without a "yes" typed here.
 #
-#   task-manager-configure.sh <show|reset|veil> <apply|remove>
+#   task-manager-configure.sh <show|reset|veil|xray> <apply|remove>
 #
 # What it touches, and nothing else:
 #   ~/.config/hypr/task-manager-<snippet>.lua   a file of its own (created/deleted)
@@ -15,8 +15,8 @@ umask 077
 
 what="${1:-}"
 action="${2:-}"
-case "$what" in show | reset | veil) ;; *) echo "usage: $0 <show|reset|veil> <apply|remove>" >&2; exit 2 ;; esac
-case "$action" in apply | remove) ;; *) echo "usage: $0 <show|reset|veil> <apply|remove>" >&2; exit 2 ;; esac
+case "$what" in show | reset | veil | xray) ;; *) echo "usage: $0 <show|reset|veil|xray> <apply|remove>" >&2; exit 2 ;; esac
+case "$action" in apply | remove) ;; *) echo "usage: $0 <show|reset|veil|xray> <apply|remove>" >&2; exit 2 ;; esac
 
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 LANG_ID="${LANGUAGE:-${LANG:-en}}"
@@ -39,6 +39,7 @@ case "$what" in
   show) MOD="task-manager-bindings" ;;
   reset) MOD="task-manager-reset-bindings" ;;
   veil) MOD="task-manager-veil" ;;
+  xray) MOD="task-manager-blur-xray" ;;
 esac
 FILE="$HYPR/$MOD.lua"
 REQUIRE="require(\"hypr.$MOD\")"
@@ -83,6 +84,11 @@ hl.window_rule({
 })
 EOF
       ;;
+    xray)
+      # Optional variant of omacom/omarchy#22644 (closed upstream: kept as a
+      # user opt-in). Loaded last, so it also wins over the Glassy toggle.
+      echo 'hl.config({ decoration = { blur = { xray = true } } })'
+      ;;
   esac
 }
 
@@ -103,6 +109,11 @@ describe() {
               "Regra de janela para que os véus cinza flutuem exatamente sobre os apps pausados (necessária antes de ativar os véus)." \
               "Règle de fenêtre pour que les voiles gris flottent exactement au-dessus des apps en pause (nécessaire avant d'activer les voiles)." \
               "Fensterregel, damit die grauen Schleier genau über pausierten Apps schweben (nötig, bevor die Schleier aktiviert werden)." ;;
+    xray) say "Blur X-Ray (omacom/omarchy#22644, closed upstream): translucent windows blur only the wallpaper instead of every window behind them, so the compositor stops re-blurring on each redraw underneath. It changes how Glassy looks." \
+              "Blur X-Ray (omacom/omarchy#22644, cerrado en upstream): las ventanas translúcidas difuminan solo el fondo de pantalla y no cada ventana detrás, así el compositor deja de re-difuminar con cada repintado de abajo. Cambia el aspecto de Glassy." \
+              "Blur X-Ray (omacom/omarchy#22644, fechado no upstream): janelas translúcidas desfocam só o papel de parede, não cada janela atrás, então o compositor para de re-desfocar a cada redesenho por baixo. Muda a aparência do Glassy." \
+              "Blur X-Ray (omacom/omarchy#22644, fermé en amont) : les fenêtres translucides ne floutent que le fond d'écran et plus chaque fenêtre derrière, le compositeur cesse de re-flouter à chaque rafraîchissement dessous. Change l'aspect de Glassy." \
+              "Blur X-Ray (omacom/omarchy#22644, upstream geschlossen): durchscheinende Fenster verwischen nur das Hintergrundbild statt jedes Fensters dahinter, der Compositor muss nicht bei jedem Neuzeichnen darunter neu verwischen. Ändert das Aussehen von Glassy." ;;
   esac
 }
 

@@ -7,7 +7,8 @@ import tempfile
 from pathlib import Path
 
 CAP = 262144
-MODULES = {"task-manager-bindings", "task-manager-reset-bindings", "task-manager-veil"}
+MODULES = {"task-manager-bindings", "task-manager-reset-bindings", "task-manager-veil",
+           "task-manager-blur-xray"}
 HEADER = b"-- Added by the Task Manager plugin (bin/task-manager-configure.sh) at your request."
 
 

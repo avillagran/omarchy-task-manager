@@ -3042,6 +3042,13 @@ BarWidget {
   property int sysLegacyCount: 0
   property bool sysNeedsReboot: false
   property bool sysPatchesLoaded: false
+  // Opt-ins whose upstream PRs were closed (#22644 Blur X-Ray, #22832
+  // two-tier zram): state and whether this machine would benefit.
+  property string closedXrayState: ""
+  property bool closedXraySuggest: false
+  property string closedZramState: ""
+  property bool closedZramSuggest: false
+  property string closedZramPrimary: ""
   function sysPatchPrefix(st) {
     return st === "active" ? "✓ " : (st === "installed" ? "↻ " : "○ ")
   }
@@ -3055,7 +3062,7 @@ BarWidget {
   }
   function runOsSetup(action) {
     if (!/^\/[A-Za-z0-9._\/+@-]+$/.test(root.osSetupPath)) return
-    if (action !== "apply" && action !== "cleanup" && action !== "revert") return
+    if (["apply", "cleanup", "revert", "zram-apply", "zram-remove"].indexOf(action) < 0) return
     root.closePopup()
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
                              root.osSetupPath + " " + action])
@@ -3077,6 +3084,14 @@ BarWidget {
           root.sysInstalledCount = s.tm_installed_count > 0 ? Math.floor(s.tm_installed_count) : 0
           root.sysLegacyCount = s.legacy_count > 0 ? Math.floor(s.legacy_count) : 0
           root.sysNeedsReboot = s.needs_reboot === true
+          var c = (s.closed && typeof s.closed === "object") ? s.closed : {}
+          var cx = (c.xray && typeof c.xray === "object") ? c.xray : {}
+          var cz = (c.zram_tier && typeof c.zram_tier === "object") ? c.zram_tier : {}
+          root.closedXrayState = ["on", "off"].indexOf(cx.state) >= 0 ? cx.state : ""
+          root.closedXraySuggest = cx.suggest === true
+          root.closedZramState = ["active", "installed", "missing", "na"].indexOf(cz.state) >= 0 ? cz.state : ""
+          root.closedZramSuggest = cz.suggest === true
+          root.closedZramPrimary = (typeof cz.primary === "string" && /^[a-z0-9-]{1,16}$/.test(cz.primary)) ? cz.primary : ""
           root.sysPatchesLoaded = true
         } catch (e) {}
       }
@@ -3260,12 +3275,16 @@ BarWidget {
   readonly property string configurePath: root.binDir + "/task-manager-configure.sh"
   function configure(what, action) {
     if (!/^\/[A-Za-z0-9._\/+@-]+$/.test(root.configurePath)) return
-    if (["show", "reset", "veil"].indexOf(what) < 0 || ["apply", "remove"].indexOf(action) < 0) return
+    if (["show", "reset", "veil", "xray"].indexOf(what) < 0 || ["apply", "remove"].indexOf(action) < 0) return
     root.closePopup()
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
                              root.configurePath + " " + what + " " + action])
     bindsRecheck.count = 0
     bindsRecheck.restart()
+    if (what === "xray") {
+      sysPatchesRecheck.count = 0
+      sysPatchesRecheck.restart()
+    }
   }
   // Pick up the result once the user answered (Hyprland reloads on change).
   Timer {
@@ -5595,6 +5614,91 @@ BarWidget {
                     label: root.tr("sysPatchesApply")
                     active: true
                     onClicked: root.runOsSetup("apply")
+                  }
+                }
+              }
+
+              // Opt-ins whose upstream PRs were closed: kept here as explicit
+              // choices, marked with their PR number, and suggested only when
+              // this machine would benefit.
+              PrefCard {
+                visible: root.sysPatchesLoaded && root.launcherPathSafe
+                         && (root.closedXrayState !== "" || root.closedZramState !== "")
+                title: root.tr("closedTitle")
+                hint: root.tr("closedHint")
+
+                Column {
+                  width: parent.width
+                  spacing: Style.space(3)
+                  visible: root.closedXrayState !== ""
+                  Flow {
+                    width: parent.width
+                    spacing: Style.space(4)
+                    Pill { label: root.trFmt("closedBadge", 22644); tint: Color.warning }
+                    Pill {
+                      visible: root.closedXraySuggest
+                      label: root.tr("closedSuggest")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedXrayState === "on"
+                      label: "✓ " + root.tr("closedActive")
+                      tint: Color.accent
+                    }
+                  }
+                  PrefRow {
+                    title: root.tr("closedXray")
+                    desc: root.tr("closedXrayDesc")
+                    Chip {
+                      label: root.closedXrayState === "on" ? root.tr("remove") : root.tr("apply")
+                      active: root.closedXrayState !== "on"
+                      onClicked: root.configure("xray", root.closedXrayState === "on" ? "remove" : "apply")
+                    }
+                  }
+                }
+
+                Column {
+                  width: parent.width
+                  spacing: Style.space(3)
+                  visible: root.closedZramState !== ""
+                  Flow {
+                    width: parent.width
+                    spacing: Style.space(4)
+                    Pill { label: root.trFmt("closedBadge", 22832); tint: Color.warning }
+                    Pill {
+                      visible: root.closedZramSuggest
+                      label: root.tr("closedSuggest")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedZramState === "active"
+                      label: "✓ " + root.tr("closedActive")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedZramState === "installed"
+                      label: "↻ " + root.tr("closedReboot")
+                      tint: Color.warning
+                    }
+                  }
+                  PrefRow {
+                    title: root.tr("closedZram")
+                    desc: root.closedZramState === "na"
+                          ? root.tr("closedZramNa")
+                          : (!root.closedZramSuggest && root.closedZramState === "missing")
+                            ? root.trFmt("closedZramNoGain", root.closedZramPrimary || "zstd")
+                            : root.trFmt("closedZramDesc", root.closedZramPrimary || "lzo-rle")
+                    Chip {
+                      visible: root.closedZramState === "active" || root.closedZramState === "installed"
+                      label: root.tr("remove")
+                      onClicked: root.runOsSetup("zram-remove")
+                    }
+                    Chip {
+                      visible: root.closedZramState === "missing" && root.closedZramPrimary !== "zstd"
+                      label: root.tr("apply")
+                      active: true
+                      onClicked: root.runOsSetup("zram-apply")
+                    }
                   }
                 }
               }
