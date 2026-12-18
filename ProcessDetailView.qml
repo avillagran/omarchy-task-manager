@@ -595,10 +595,11 @@ Item {
       contentWidth: width
       contentHeight: detCol.implicitHeight
       boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
 
       Column {
         id: detCol
-        width: detFlick.width - (detFlick.contentHeight > detFlick.height ? 8 : 0)
+        width: detFlick.width - (detFlick.contentHeight > detFlick.height + 1 ? 10 : 0)
         spacing: 8
 
         // === LARGE HISTORICAL GRAPH CARD ===
@@ -1152,14 +1153,9 @@ Item {
         }
       }
 
-      Rectangle {
-        visible: detFlick.contentHeight > detFlick.height
-        anchors.right: parent.right
-        width: 3
-        radius: 1.5
-        y: detFlick.visibleArea.yPosition * detFlick.height
-        height: Math.max(24, detFlick.visibleArea.heightRatio * detFlick.height)
-        color: view.dim(0.28)
+      FlickScrollBar {
+        flick: detFlick
+        tint: view.dim(0.9)
       }
     }
   }

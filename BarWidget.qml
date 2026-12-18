@@ -5004,16 +5004,11 @@ BarWidget {
           contentHeight: prefsCol.implicitHeight
           interactive: contentHeight > height
           boundsBehavior: Flickable.StopAtBounds
-          // Content shrinks when a tab changes or a card collapses: never
-          // leave the view parked past the new end.
-          onContentHeightChanged: {
-            var maxY = Math.max(0, contentHeight - height)
-            if (contentY > maxY) contentY = maxY
-          }
+          flickableDirection: Flickable.VerticalFlick
 
           Column {
             id: prefsCol
-            width: prefsFlick.width - (prefsFlick.contentHeight > prefsFlick.height ? 12 : 0)
+            width: prefsFlick.width - (prefsFlick.contentHeight > prefsFlick.height + 1 ? 12 : 0)
             spacing: Style.space(8)
 
             // === TAB 1: GENERAL ===========================================
@@ -6297,24 +6292,26 @@ BarWidget {
         // each 2s poll — and it scrolls natively.
         ListView {
           id: listFlick
+          readonly property int scrollGutter: contentHeight > height + 1 ? 10 : 0
           visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen
           Layout.fillWidth: true
           Layout.fillHeight: true
           Layout.minimumHeight: 110
           clip: true
           spacing: Style.space(5)
+          boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.VerticalFlick
           model: appsModel
 
-          // Subtle scroll indicator on the right edge when content overflows.
+          // Draggable scrollbar + direct Wayland wheel/touchpad handler.
           FlickScrollBar {
             flick: listFlick
-            interactive: false
             tint: root.dimText(0.9)
           }
 
           header: Text {
             textFormat: Text.PlainText
-            width: listFlick.width
+            width: listFlick.width - listFlick.scrollGutter
             // An invisible header still takes its height in a ListView.
             height: visible ? implicitHeight + Style.space(6) : 0
             visible: root.apps.length === 0 && root.background.length === 0 && root.system.length === 0 && root.engineReady
@@ -6332,7 +6329,7 @@ BarWidget {
             // reconcileApps() keeps model order == root.apps order, and the
             // binding re-evaluates on every poll without recreating rows.
             property var app: (index >= 0 && index < root.apps.length && root.apps[index]) ? root.apps[index] : ({})
-            width: listFlick.width
+            width: listFlick.width - listFlick.scrollGutter
             spacing: 0
 
                 Rectangle {
@@ -6621,7 +6618,7 @@ BarWidget {
                 }
               }
           footer: Column {
-            width: listFlick.width
+            width: listFlick.width - listFlick.scrollGutter
             spacing: Style.space(5)
 
             // --- background processes (no window), grouped by comm ---
@@ -6655,7 +6652,7 @@ BarWidget {
                 required property var modelData
                 required property int index
                 property var bg: modelData
-                width: listFlick.width
+                width: listFlick.width - listFlick.scrollGutter
                 height: bgRow.implicitHeight + Style.space(8)
                 HoverHandler { id: bgRowHover }
                 color: ((root.apps.length + index) === root.selIdx && !root.pinned)
@@ -6810,7 +6807,7 @@ BarWidget {
               Rectangle {
                 required property var modelData
                 property var sys: modelData
-                width: listFlick.width
+                width: listFlick.width - listFlick.scrollGutter
                 height: sysRow.implicitHeight + Style.space(8)
                 color: "transparent"
                 radius: Style.cornerRadius - 2

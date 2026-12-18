@@ -1897,14 +1897,15 @@ Item {
     //    delegates (and the hovered Kill button) alive across 2s polls.
     ListView {
       id: procList
-      readonly property bool overflow: contentHeight > height
-      readonly property int gutter: overflow ? 7 : 0
+      readonly property bool overflow: contentHeight > height + 1
+      readonly property int gutter: overflow ? 10 : 0
       Layout.fillWidth: true
       Layout.fillHeight: true
       Layout.minimumHeight: 76
       clip: true
       spacing: 2
       boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
       model: gv.filteredProcs.length
 
       Text {
@@ -1917,16 +1918,9 @@ Item {
         font.pixelSize: gv.captionSize
       }
 
-      // Slim scroll indicator.
-      Rectangle {
-        visible: procList.overflow
-        z: 5
-        anchors.right: parent.right
-        width: 3
-        radius: 1.5
-        y: procList.visibleArea.yPosition * procList.height
-        height: Math.max(24, procList.visibleArea.heightRatio * procList.height)
-        color: gv.dim(0.28)
+      FlickScrollBar {
+        flick: procList
+        tint: gv.dim(0.9)
       }
 
       delegate: Rectangle {
