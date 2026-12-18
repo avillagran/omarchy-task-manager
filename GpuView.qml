@@ -385,10 +385,12 @@ Item {
       gv._lastSlidePaintMs = now
     }
   }
+  // Gauge and ring tweens repaint at ~10 fps: each step re-rasterizes a
+  // canvas, and with a new sample every second the tween never rests.
   onAnimUtilPctChanged: {
     if (!gv.visible) return
     let now = Date.now()
-    if (Math.abs(gv.animUtilPct - gv.utilPct) < 0.05 || (now - gv._lastGaugePaintMs) >= 33) {
+    if (Math.abs(gv.animUtilPct - gv.utilPct) < 0.05 || (now - gv._lastGaugePaintMs) >= 100) {
       gv._lastGaugePaintMs = now
       gaugeCanvas.requestPaint()
     }
@@ -802,7 +804,7 @@ Item {
           onAnimUPctChanged: {
             if (!gv.visible) return
             let now = Date.now()
-            if (Math.abs(animUPct - uPct) < 0.05 || (now - _lastRingMs) >= 16) {
+            if (Math.abs(animUPct - uPct) < 0.05 || (now - _lastRingMs) >= 100) {
               _lastRingMs = now
               ring.requestPaint()
             }
