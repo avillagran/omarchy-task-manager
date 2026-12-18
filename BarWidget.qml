@@ -1364,9 +1364,10 @@ BarWidget {
   }
 
   // Smooth GPU-style Monotone Cubic Hermite sparkline for process rows.
-  // Driven by one shared `root.sparkSlideT` clock (~30fps cap, 0 cost when hidden
-  // or idle/flat-zero), so all active rows glide continuously in lockstep.
-  component RowSparkline: Canvas {
+  // The curve is painted once per sample into a canvas padded on the left
+  // and only translated by the shared `root.sparkSlideT` glide, so gliding
+  // costs a GPU composite, not a repaint per row per frame.
+  component RowSparkline: Item {
     id: rs
     width: 54
     height: 16
@@ -1376,8 +1377,13 @@ BarWidget {
     Layout.alignment: Qt.AlignVCenter
     property var sd: []
     property bool muted: false
-    property int paintTick: root ? root.sparkPaintTick : 0
     property bool _flatZero: true
+    readonly property real xr: width - 3.0
+    readonly property real xstep: xr / 23
+    readonly property real padX: Math.ceil(xstep * 3) + 2
+    // {ys, m, last, peak} of the last paint, for the tip dot.
+    property var _tip: null
+    function requestPaint() { rsCanvas.requestPaint() }
     signal clicked()
     signal popOutClicked()
 
@@ -1452,132 +1458,147 @@ BarWidget {
       if (visible) requestPaint()
     }
     onMutedChanged: if (visible) requestPaint()
-    onPaintTickChanged: if (visible && sd && sd.length >= 2 && !_flatZero) requestPaint()
     onVisibleChanged: if (visible) requestPaint()
 
-    onPaint: {
-      var ctx = getContext("2d")
-      ctx.reset()
-      var w = width, h = height
-      if (w <= 6 || h <= 6) return
-      var fg = Color.popups.text
-      var y0 = 2.0, y1 = h - 2.0
-      var xr = w - 3.0
+    // Subtle 0% baseline
+    Rectangle {
+      x: 0
+      y: Math.round(rs.height - 2.0)
+      width: rs.width
+      height: 1
+      color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, rs.muted ? 0.08 : 0.14)
+    }
 
-      // Subtle 0% baseline
-      ctx.strokeStyle = Qt.rgba(fg.r, fg.g, fg.b, rs.muted ? 0.08 : 0.14)
-      ctx.lineWidth = 1
-      ctx.beginPath()
-      ctx.moveTo(0, Math.round(y1) + 0.5)
-      ctx.lineTo(w, Math.round(y1) + 0.5)
-      ctx.stroke()
+    Item {
+      width: Math.max(0, rs.xr + 0.5)
+      height: rs.height
+      clip: true
+      Canvas {
+        id: rsCanvas
+        x: -rs.padX + (1.0 - root.sparkSlideT) * rs.xstep * root.sparkShiftSteps
+        width: rs.width + rs.padX
+        height: rs.height
+        onPaint: {
+          var ctx = getContext("2d")
+          ctx.reset()
+          var h = height
+          if (rs.width <= 6 || h <= 6) { rs._tip = null; return }
+          var y0 = 2.0, y1 = h - 2.0
+          var xr = rs.padX + rs.xr
 
-      var arr = rs.sd
-      var n = arr ? arr.length : 0
-      if (n < 2) return
+          var arr = rs.sd
+          var n = arr ? arr.length : 0
+          if (n < 2) { rs._tip = null; return }
 
-      var slots = 24
-      var xstep = xr / (slots - 1)
-      var steps = root.sparkShiftSteps
-      var shift = (1.0 - root.sparkSlideT) * xstep * steps
-      var xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
+          var xstep = rs.xstep
+          var xAt = function(i) { return xr - (n - 1 - i) * xstep }
 
-      var ys = new Array(n)
-      var peak = 0
-      for (var i = 0; i < n; i++) {
-        var v = Math.max(0, Math.min(1, arr[i] || 0))
-        if (v > peak) peak = v
-        ys[i] = y1 - v * (y1 - y0)
-      }
-      var col = root.sparkColor(Math.max(arr[n - 1] || 0, peak * 0.85), rs.muted)
-
-      // Fritsch-Carlson monotone cubic Hermite tangents (no overshoot)
-      var m = new Array(n)
-      var d = new Array(n - 1)
-      for (var j = 0; j < n - 1; j++) d[j] = ys[j + 1] - ys[j]
-      m[0] = d[0]
-      m[n - 1] = d[n - 2]
-      for (var k = 1; k < n - 1; k++) {
-        if (d[k - 1] * d[k] <= 0) m[k] = 0
-        else m[k] = (2 * d[k - 1] * d[k]) / (d[k - 1] + d[k])
-      }
-      for (var p = 0; p < n - 1; p++) {
-        if (Math.abs(d[p]) < 1e-6) {
-          m[p] = 0; m[p + 1] = 0
-        } else {
-          var a = m[p] / d[p], b = m[p + 1] / d[p], s = a * a + b * b
-          if (s > 9) {
-            var tau = 3 / Math.sqrt(s)
-            m[p] = tau * a * d[p]
-            m[p + 1] = tau * b * d[p]
+          var ys = new Array(n)
+          var peak = 0
+          for (var i = 0; i < n; i++) {
+            var v = Math.max(0, Math.min(1, arr[i] || 0))
+            if (v > peak) peak = v
+            ys[i] = y1 - v * (y1 - y0)
           }
+          var col = root.sparkColor(Math.max(arr[n - 1] || 0, peak * 0.85), rs.muted)
+
+          // Fritsch-Carlson monotone cubic Hermite tangents (no overshoot)
+          var m = new Array(n)
+          var d = new Array(n - 1)
+          for (var j = 0; j < n - 1; j++) d[j] = ys[j + 1] - ys[j]
+          m[0] = d[0]
+          m[n - 1] = d[n - 2]
+          for (var k = 1; k < n - 1; k++) {
+            if (d[k - 1] * d[k] <= 0) m[k] = 0
+            else m[k] = (2 * d[k - 1] * d[k]) / (d[k - 1] + d[k])
+          }
+          for (var p = 0; p < n - 1; p++) {
+            if (Math.abs(d[p]) < 1e-6) {
+              m[p] = 0; m[p + 1] = 0
+            } else {
+              var a = m[p] / d[p], b = m[p + 1] / d[p], s = a * a + b * b
+              if (s > 9) {
+                var tau = 3 / Math.sqrt(s)
+                m[p] = tau * a * d[p]
+                m[p + 1] = tau * b * d[p]
+              }
+            }
+          }
+
+          var trace = function() {
+            ctx.moveTo(xAt(0), ys[0])
+            for (var q = 0; q < n - 1; q++) {
+              var x0 = xAt(q), x1 = xAt(q + 1), dx3 = (x1 - x0) / 3
+              ctx.bezierCurveTo(x0 + dx3, ys[q] + m[q] / 3, x1 - dx3, ys[q + 1] - m[q + 1] / 3, x1, ys[q + 1])
+            }
+          }
+
+          var ac = Color.accent, wn = Color.warning, cr = Color.urgent
+          var strokeAlpha = peak > 0.005 ? (rs.muted ? 0.55 : 0.94) : (rs.muted ? 0.25 : 0.38)
+          var areaTop = rs.muted ? 0.18 : 0.34
+
+          if (peak > 0.005) {
+            var grad = ctx.createLinearGradient(0, y0, 0, y1)
+            grad.addColorStop(0.00, Qt.rgba(cr.r, cr.g, cr.b, areaTop))
+            grad.addColorStop(0.18, Qt.rgba(cr.r, cr.g, cr.b, areaTop * 0.85))
+            grad.addColorStop(0.32, Qt.rgba(wn.r, wn.g, wn.b, areaTop * 0.78))
+            grad.addColorStop(0.48, Qt.rgba(ac.r, ac.g, ac.b, areaTop * 0.65))
+            grad.addColorStop(1.00, Qt.rgba(ac.r, ac.g, ac.b, 0.01))
+            ctx.beginPath()
+            trace()
+            ctx.lineTo(xAt(n - 1), y1)
+            ctx.lineTo(xAt(0), y1)
+            ctx.closePath()
+            ctx.fillStyle = grad
+            ctx.fill()
+          }
+
+          var sGrad = ctx.createLinearGradient(0, y0, 0, y1)
+          sGrad.addColorStop(0.00, Qt.rgba(cr.r, cr.g, cr.b, strokeAlpha))
+          sGrad.addColorStop(0.16, Qt.rgba(cr.r, cr.g, cr.b, strokeAlpha))
+          sGrad.addColorStop(0.24, Qt.rgba(wn.r, wn.g, wn.b, strokeAlpha))
+          sGrad.addColorStop(0.38, Qt.rgba(wn.r, wn.g, wn.b, strokeAlpha))
+          sGrad.addColorStop(0.46, Qt.rgba(ac.r, ac.g, ac.b, strokeAlpha))
+          sGrad.addColorStop(1.00, Qt.rgba(ac.r, ac.g, ac.b, strokeAlpha))
+          ctx.strokeStyle = sGrad
+          ctx.lineWidth = peak > 0.005 ? 1.5 : 1.0
+          ctx.lineJoin = "round"
+          ctx.beginPath()
+          trace()
+          ctx.stroke()
+          rs._tip = { ys: ys, m: m, last: arr[n - 1] || 0, peak: peak }
         }
       }
+    }
 
-      var trace = function() {
-        ctx.moveTo(xAt(0), ys[0])
-        for (var q = 0; q < n - 1; q++) {
-          var x0 = xAt(q), x1 = xAt(q + 1), dx3 = (x1 - x0) / 3
-          ctx.bezierCurveTo(x0 + dx3, ys[q] + m[q] / 3, x1 - dx3, ys[q + 1] - m[q + 1] / 3, x1, ys[q + 1])
-        }
+    // Live glowing tip dot pinned at x = xr, riding the Hermite curve.
+    Item {
+      id: rsTip
+      readonly property var t: rs._tip
+      readonly property real lastV: t ? t.last : 0
+      readonly property bool live: !!t && t.peak > 0.005
+      readonly property color tipC: lastV >= 0.82 ? Color.urgent : (lastV >= 0.58 ? Color.warning : Color.accent)
+      visible: !!t
+      x: rs.xr
+      y: {
+        if (!t || !t.ys || t.ys.length < 2) return 0
+        var ys = t.ys, m = t.m, n = ys.length
+        var tipIdx = Math.max(0, Math.min(n - 1, (n - 1) - (1.0 - root.sparkSlideT) * root.sparkShiftSteps))
+        var seg = Math.min(n - 2, Math.floor(tipIdx))
+        var u = tipIdx - seg, mt = 1 - u
+        var yA = ys[seg], yB = ys[seg + 1]
+        var c1 = yA + m[seg] / 3, c2 = yB - m[seg + 1] / 3
+        return mt * mt * mt * yA + 3 * mt * mt * u * c1 + 3 * mt * u * u * c2 + u * u * u * yB
       }
-
-      var ac = Color.accent, wn = Color.warning, cr = Color.urgent
-      var strokeAlpha = peak > 0.005 ? (rs.muted ? 0.55 : 0.94) : (rs.muted ? 0.25 : 0.38)
-      var areaTop = rs.muted ? 0.18 : 0.34
-
-      ctx.save()
-      ctx.beginPath()
-      ctx.rect(0, 0, xr + 0.5, h)
-      ctx.clip()
-
-      if (peak > 0.005) {
-        var grad = ctx.createLinearGradient(0, y0, 0, y1)
-        grad.addColorStop(0.00, Qt.rgba(cr.r, cr.g, cr.b, areaTop))
-        grad.addColorStop(0.18, Qt.rgba(cr.r, cr.g, cr.b, areaTop * 0.85))
-        grad.addColorStop(0.32, Qt.rgba(wn.r, wn.g, wn.b, areaTop * 0.78))
-        grad.addColorStop(0.48, Qt.rgba(ac.r, ac.g, ac.b, areaTop * 0.65))
-        grad.addColorStop(1.00, Qt.rgba(ac.r, ac.g, ac.b, 0.01))
-        ctx.beginPath()
-        trace()
-        ctx.lineTo(xAt(n - 1), y1)
-        ctx.lineTo(xAt(0), y1)
-        ctx.closePath()
-        ctx.fillStyle = grad
-        ctx.fill()
+      Rectangle {
+        visible: rsTip.live
+        width: 6.4; height: 6.4; radius: 3.2; x: -3.2; y: -3.2
+        color: Qt.rgba(rsTip.tipC.r, rsTip.tipC.g, rsTip.tipC.b, rs.muted ? 0.14 : 0.24)
       }
-
-      var sGrad = ctx.createLinearGradient(0, y0, 0, y1)
-      sGrad.addColorStop(0.00, Qt.rgba(cr.r, cr.g, cr.b, strokeAlpha))
-      sGrad.addColorStop(0.16, Qt.rgba(cr.r, cr.g, cr.b, strokeAlpha))
-      sGrad.addColorStop(0.24, Qt.rgba(wn.r, wn.g, wn.b, strokeAlpha))
-      sGrad.addColorStop(0.38, Qt.rgba(wn.r, wn.g, wn.b, strokeAlpha))
-      sGrad.addColorStop(0.46, Qt.rgba(ac.r, ac.g, ac.b, strokeAlpha))
-      sGrad.addColorStop(1.00, Qt.rgba(ac.r, ac.g, ac.b, strokeAlpha))
-      ctx.strokeStyle = sGrad
-      ctx.lineWidth = peak > 0.005 ? 1.5 : 1.0
-      ctx.lineJoin = "round"
-      ctx.beginPath()
-      trace()
-      ctx.stroke()
-      ctx.restore()
-
-      // Live glowing tip dot pinned at x = xr on the Hermite curve
-      var lastV = arr[n - 1] || 0
-      var tipC = lastV >= 0.82 ? cr : (lastV >= 0.58 ? wn : ac)
-      var tipIdx = Math.max(0, Math.min(n - 1, (n - 1) - (1.0 - root.sparkSlideT) * steps))
-      var seg = Math.min(n - 2, Math.floor(tipIdx))
-      var u = tipIdx - seg
-      var mt = 1 - u
-      var yA = ys[seg], yB = ys[seg + 1]
-      var c1 = yA + m[seg] / 3, c2 = yB - m[seg + 1] / 3
-      var ly = mt * mt * mt * yA + 3 * mt * mt * u * c1 + 3 * mt * u * u * c2 + u * u * u * yB
-      if (peak > 0.005) {
-        ctx.fillStyle = Qt.rgba(tipC.r, tipC.g, tipC.b, rs.muted ? 0.14 : 0.24)
-        ctx.beginPath(); ctx.arc(xr, ly, 3.2, 0, Math.PI * 2, false); ctx.fill()
+      Rectangle {
+        width: 3; height: 3; radius: 1.5; x: -1.5; y: -1.5
+        color: Qt.rgba(rsTip.tipC.r, rsTip.tipC.g, rsTip.tipC.b, rsTip.live ? (rs.muted ? 0.65 : 1.0) : 0.45)
       }
-      ctx.fillStyle = Qt.rgba(tipC.r, tipC.g, tipC.b, peak > 0.005 ? (rs.muted ? 0.65 : 1.0) : 0.45)
-      ctx.beginPath(); ctx.arc(xr, ly, 1.5, 0, Math.PI * 2, false); ctx.fill()
     }
   }
 
@@ -1774,7 +1795,7 @@ BarWidget {
   // visible gain. On a 120 Hz HiDPI panel the animation cost ~90% CPU.
   Timer {
     id: sparkSlideAnim
-    interval: 66
+    interval: 33
     repeat: true
     property double t0: 0
     function begin() { t0 = Date.now(); restart() }
