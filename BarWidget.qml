@@ -3116,8 +3116,16 @@ BarWidget {
   property var probeRows: []
   property bool probeRunning: false
   property bool probeOpen: false
+  property bool probeShowMatching: false
   property var probeUndoPairs: []
   property var probeUndoSnap: null
+  property int probeMatchingCount: {
+    var n = 0
+    for (var i = 0; i < probeRows.length; i++) {
+      if (!probeRows[i].differs) n++
+    }
+    return n
+  }
   property int probeSelectedCount: {
     var n = 0
     for (var i = 0; i < probeRows.length; i++) {
@@ -3127,7 +3135,7 @@ BarWidget {
   }
   function probeCurrentVal(key) {
     if (key === "governorProfile") return root.governorProfile
-    if (key === "watchMaxRam") return root.watchMaxRam
+    if (key === "watchMaxRam") return root.pref("watchMaxRam", root.defaultMaxRam)
     if (key === "govReclaim") return root.govReclaim
     if (key === "govAppNap") return root.govAppNap
     if (key === "govSessionBoost") return root.govSessionBoost
@@ -3140,7 +3148,7 @@ BarWidget {
   }
   function probeFeatureLabel(key) {
     if (key === "governorProfile") return root.tr("prefsGovProfile")
-    if (key === "watchMaxRam") return root.tr("prefsWatchRam")
+    if (key === "watchMaxRam") return root.tr("prefsRam")
     if (key === "govReclaim") return root.tr("prefsGovReclaim")
     if (key === "govAppNap") return root.tr("prefsGovAppNap")
     if (key === "govSessionBoost") return root.tr("prefsGovSessionBoost")
@@ -4955,7 +4963,7 @@ BarWidget {
             { key: "hyprland",  label: "Hyprland" },
             { key: "changelog", label: root.tr("prefsTabChangelog") }
           ]
-          onPicked: function(k) { root.prefsTab = k }
+          onPicked: function(k) { root.prefsTab = k; prefsFlick.contentY = 0 }
         }
 
         Flickable {
@@ -4968,10 +4976,16 @@ BarWidget {
           contentHeight: prefsCol.implicitHeight
           interactive: contentHeight > height
           boundsBehavior: Flickable.StopAtBounds
+          // Content shrinks when a tab changes or a card collapses: never
+          // leave the view parked past the new end.
+          onContentHeightChanged: {
+            var maxY = Math.max(0, contentHeight - height)
+            if (contentY > maxY) contentY = maxY
+          }
 
           Column {
             id: prefsCol
-            width: prefsFlick.width - (prefsFlick.contentHeight > prefsFlick.height ? 8 : 0)
+            width: prefsFlick.width - (prefsFlick.contentHeight > prefsFlick.height ? 12 : 0)
             spacing: Style.space(8)
 
             // === TAB 1: GENERAL ===========================================
@@ -5228,169 +5242,6 @@ BarWidget {
               width: parent.width
               spacing: Style.space(8)
 
-              // Deterministic rootless Hardware Check & Auto-Configure card
-              PrefCard {
-                id: probeCard
-                title: root.tr("probeTitle")
-                hint: root.tr("probeHint")
-                accentTitle: true
-
-                PrefRow {
-                  title: root.probeRunning
-                         ? root.tr("probeRunning")
-                         : (root.probeOpen && root.probeHw
-                            ? root.trFmt("probeSummaryLine",
-                                         Math.max(1, Math.round((root.probeHw.mem_total_mb || 0) / 1024)),
-                                         root.probeHw.p_cores
-                                           ? (root.probeHw.p_cores + "P/" + root.probeHw.logical_cpus + "C")
-                                           : (root.probeHw.logical_cpus + "C"),
-                                         root.probeHw.gpu_driver || "gpu",
-                                         root.probeHw.root_io_sched || "?")
-                            : root.tr("probePrompt"))
-                  Chip {
-                    visible: root.probeUndoPairs && root.probeUndoPairs.length > 0
-                    label: root.tr("probeUndo")
-                    onClicked: root.undoHardwareProbe()
-                  }
-                  Chip {
-                    label: root.probeRunning ? "..." : (root.probeOpen ? root.tr("probeRecheck") : root.tr("probeCheck"))
-                    active: !root.probeOpen
-                    onClicked: root.runHardwareProbe()
-                  }
-                }
-
-                Flow {
-                  visible: root.probeOpen && root.probeHw !== null
-                  width: parent.width
-                  spacing: Style.space(4)
-                  Pill {
-                    visible: root.probeHw && root.probeHw.zram_mb > 0
-                    label: "zram" + (root.probeHw && root.probeHw.zram_algo ? (" " + root.probeHw.zram_algo) : "")
-                    tint: Color.accent
-                  }
-                  Pill {
-                    visible: root.probeHw && root.probeHw.root_rotational === true
-                    label: "HDD"
-                    tint: Color.warning
-                  }
-                  Pill {
-                    visible: root.probeHw && root.probeHw.sched_ext_ops
-                    label: "scx: " + (root.probeHw && root.probeHw.sched_ext_ops ? root.probeHw.sched_ext_ops : "")
-                    tint: Color.accent
-                  }
-                  Pill {
-                    visible: root.probeCaps && root.probeCaps.timerslack === true
-                    label: "✓ timerslack"
-                    tint: root.dimText(0.75)
-                  }
-                  Pill {
-                    visible: root.probeCaps && root.probeCaps.uclamp === true
-                    label: "✓ uclamp"
-                    tint: root.dimText(0.75)
-                  }
-                  Pill {
-                    visible: root.probeCaps && root.probeCaps.nice_20 === true
-                    label: "✓ nice 20"
-                    tint: root.dimText(0.75)
-                  }
-                }
-
-                Column {
-                  visible: root.probeOpen && root.probeRows.length > 0
-                  width: parent.width
-                  spacing: Style.space(4)
-
-                  Repeater {
-                    model: root.probeRows
-                    delegate: Rectangle {
-                      required property var modelData
-                      required property int index
-                      width: parent ? parent.width : 0
-                      implicitHeight: pRowCol.implicitHeight + 8
-                      height: implicitHeight
-                      radius: Math.max(0, Style.cornerRadius - 4)
-                      color: modelData.differs && modelData.selected
-                             ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.10)
-                             : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
-                      border.width: modelData.differs && modelData.selected ? 1 : 0
-                      border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.35)
-
-                      Column {
-                        id: pRowCol
-                        x: Style.space(6)
-                        y: 4
-                        width: parent.width - Style.space(12)
-                        spacing: 2
-
-                        RowLayout {
-                          width: parent.width
-                          spacing: Style.space(4)
-                          Text {
-                            textFormat: Text.PlainText
-                            Layout.fillWidth: true
-                            text: (modelData.differs ? (modelData.selected ? "☑ " : "☐ ") : "✓ ")
-                                  + root.probeFeatureLabel(modelData.key)
-                            color: modelData.differs ? Color.popups.text : root.dimText(0.72)
-                            font.family: Style.font.family
-                            font.pixelSize: Style.font.caption
-                            font.bold: modelData.differs
-                            elide: Text.ElideRight
-                          }
-                          Pill {
-                            visible: modelData.differs && modelData.manual
-                            label: root.tr("probeManual")
-                            tint: Color.warning
-                          }
-                          Pill {
-                            label: modelData.differs
-                                   ? (root.probeValText(modelData.key, modelData.current)
-                                      + " → " + root.probeValText(modelData.key, modelData.value))
-                                   : root.probeValText(modelData.key, modelData.value)
-                            tint: modelData.differs
-                                  ? Color.accent
-                                  : (modelData.status === "unsupported" ? root.dimText(0.55) : Color.accent)
-                          }
-                        }
-
-                        Text {
-                          textFormat: Text.PlainText
-                          width: parent.width
-                          text: root.probeReasonText(modelData.reason_code, modelData.reason_arg)
-                          color: root.dimText(0.60)
-                          font.family: Style.font.family
-                          font.pixelSize: Style.font.caption - 1
-                          wrapMode: Text.WordWrap
-                        }
-                      }
-
-                      MouseArea {
-                        anchors.fill: parent
-                        enabled: modelData.differs
-                        cursorShape: modelData.differs ? Qt.PointingHandCursor : Qt.ArrowCursor
-                        onClicked: root.toggleProbeRow(index)
-                      }
-                    }
-                  }
-                }
-
-                PrefRow {
-                  visible: root.probeOpen
-                  title: root.probeSelectedCount > 0
-                         ? root.trFmt("probeReadyCount", root.probeSelectedCount)
-                         : root.tr("probeAlreadyOptimal")
-                  Chip {
-                    label: root.tr("probeDismiss")
-                    onClicked: root.probeOpen = false
-                  }
-                  Chip {
-                    visible: root.probeSelectedCount > 0
-                    label: root.trFmt("probeApply", root.probeSelectedCount)
-                    active: true
-                    onClicked: root.applyHardwareProbe()
-                  }
-                }
-              }
-
               PrefCard {
                 id: perfLabCard
                 title: root.tr("perfLabTitle")
@@ -5568,6 +5419,181 @@ BarWidget {
 
               // Optional upstream-merged drop-ins (+cpu #22607, +nice #23096)
               // installable and reversible directly from the plugin (no curl|sh).
+              // Deterministic rootless Hardware Check & Auto-Configure card
+              PrefCard {
+                id: probeCard
+                title: root.tr("probeTitle")
+                hint: root.tr("probeHint")
+                accentTitle: true
+
+                PrefRow {
+                  title: root.probeRunning
+                         ? root.tr("probeRunning")
+                         : (root.probeOpen && root.probeHw
+                            ? root.trFmt("probeSummaryLine",
+                                         Math.max(1, Math.round((root.probeHw.mem_total_mb || 0) / 1024)),
+                                         root.probeHw.p_cores
+                                           ? (root.probeHw.p_cores + "P/" + root.probeHw.logical_cpus + "C")
+                                           : (root.probeHw.logical_cpus + "C"),
+                                         root.probeHw.gpu_driver || "gpu",
+                                         root.probeHw.root_io_sched || "?")
+                            : root.tr("probePrompt"))
+                  Chip {
+                    visible: root.probeUndoPairs && root.probeUndoPairs.length > 0
+                    label: root.tr("probeUndo")
+                    onClicked: root.undoHardwareProbe()
+                  }
+                  Chip {
+                    label: root.probeRunning ? "..." : (root.probeOpen ? root.tr("probeRecheck") : root.tr("probeCheck"))
+                    active: !root.probeOpen
+                    onClicked: root.runHardwareProbe()
+                  }
+                }
+
+                Flow {
+                  visible: root.probeOpen && root.probeHw !== null
+                  width: parent.width
+                  spacing: Style.space(4)
+                  Pill {
+                    visible: root.probeHw && root.probeHw.zram_mb > 0
+                    label: "zram" + (root.probeHw && root.probeHw.zram_algo ? (" " + root.probeHw.zram_algo) : "")
+                    tint: Color.accent
+                  }
+                  Pill {
+                    visible: root.probeHw && root.probeHw.root_rotational === true
+                    label: "HDD"
+                    tint: Color.warning
+                  }
+                  Pill {
+                    visible: root.probeHw && root.probeHw.sched_ext_ops
+                    label: "scx: " + (root.probeHw && root.probeHw.sched_ext_ops ? root.probeHw.sched_ext_ops : "")
+                    tint: Color.accent
+                  }
+                  Pill {
+                    visible: root.probeCaps && root.probeCaps.timerslack === true
+                    label: "✓ timerslack"
+                    tint: root.dimText(0.75)
+                  }
+                  Pill {
+                    visible: root.probeCaps && root.probeCaps.uclamp === true
+                    label: "✓ uclamp"
+                    tint: root.dimText(0.75)
+                  }
+                  Pill {
+                    visible: root.probeCaps && root.probeCaps.nice_20 === true
+                    label: "✓ nice 20"
+                    tint: root.dimText(0.75)
+                  }
+                }
+
+                Column {
+                  visible: root.probeOpen && root.probeRows.length > 0
+                  width: parent.width
+                  spacing: Style.space(4)
+
+                  Repeater {
+                    model: root.probeRows
+                    delegate: Rectangle {
+                      required property var modelData
+                      required property int index
+                      // Rows that already match stay folded unless asked for.
+                      visible: modelData.differs || root.probeShowMatching
+                      width: parent ? parent.width : 0
+                      implicitHeight: pRowCol.implicitHeight + 8
+                      height: visible ? implicitHeight : 0
+                      radius: Math.max(0, Style.cornerRadius - 4)
+                      color: modelData.differs && modelData.selected
+                             ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.10)
+                             : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
+                      border.width: modelData.differs && modelData.selected ? 1 : 0
+                      border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.35)
+
+                      Column {
+                        id: pRowCol
+                        x: Style.space(6)
+                        y: 4
+                        width: parent.width - Style.space(12)
+                        spacing: 2
+
+                        RowLayout {
+                          width: parent.width
+                          spacing: Style.space(4)
+                          Text {
+                            textFormat: Text.PlainText
+                            Layout.fillWidth: true
+                            text: (modelData.differs ? (modelData.selected ? "☑ " : "☐ ") : "✓ ")
+                                  + root.probeFeatureLabel(modelData.key)
+                            color: modelData.differs ? Color.popups.text : root.dimText(0.72)
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                            font.bold: modelData.differs
+                            elide: Text.ElideRight
+                          }
+                          Pill {
+                            visible: modelData.differs && modelData.manual
+                            label: root.tr("probeManual")
+                            tint: Color.warning
+                          }
+                          Pill {
+                            label: modelData.differs
+                                   ? (root.probeValText(modelData.key, modelData.current)
+                                      + " → " + root.probeValText(modelData.key, modelData.value))
+                                   : root.probeValText(modelData.key, modelData.value)
+                            tint: modelData.differs
+                                  ? Color.accent
+                                  : (modelData.status === "unsupported" ? root.dimText(0.55) : Color.accent)
+                          }
+                        }
+
+                        Text {
+                          textFormat: Text.PlainText
+                          width: parent.width
+                          text: root.probeReasonText(modelData.reason_code, modelData.reason_arg)
+                          color: root.dimText(0.60)
+                          font.family: Style.font.family
+                          font.pixelSize: Style.font.caption - 1
+                          wrapMode: Text.WordWrap
+                        }
+                      }
+
+                      MouseArea {
+                        anchors.fill: parent
+                        enabled: modelData.differs
+                        cursorShape: modelData.differs ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: root.toggleProbeRow(index)
+                      }
+                    }
+                  }
+                }
+
+                PrefRow {
+                  visible: root.probeOpen && root.probeMatchingCount > 0
+                  title: root.trFmt("probeMatching", root.probeMatchingCount)
+                  descColor: root.dimText(0.60)
+                  Chip {
+                    label: root.probeShowMatching ? root.tr("probeHideMatching") : root.tr("probeShowMatching")
+                    onClicked: root.probeShowMatching = !root.probeShowMatching
+                  }
+                }
+
+                PrefRow {
+                  visible: root.probeOpen
+                  title: root.probeSelectedCount > 0
+                         ? root.trFmt("probeReadyCount", root.probeSelectedCount)
+                         : (root.probeMatchingCount === root.probeRows.length ? root.tr("probeAlreadyOptimal") : "")
+                  Chip {
+                    label: root.tr("probeDismiss")
+                    onClicked: root.probeOpen = false
+                  }
+                  Chip {
+                    visible: root.probeSelectedCount > 0
+                    label: root.trFmt("probeApply", root.probeSelectedCount)
+                    active: true
+                    onClicked: root.applyHardwareProbe()
+                  }
+                }
+              }
+
               PrefCard {
                 visible: root.sysPatchesLoaded && root.launcherPathSafe
                 title: root.tr("sysPatchesTitle")
@@ -5655,6 +5681,13 @@ BarWidget {
                       onClicked: root.configure("xray", root.closedXrayState === "on" ? "remove" : "apply")
                     }
                   }
+                }
+
+                Rectangle {
+                  visible: root.closedXrayState !== "" && root.closedZramState !== ""
+                  width: parent.width
+                  height: 1
+                  color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.10)
                 }
 
                 Column {
@@ -5881,14 +5914,9 @@ BarWidget {
             }
           }
 
-          Rectangle {
-            visible: prefsFlick.contentHeight > prefsFlick.height
-            anchors.right: parent.right
-            width: 3
-            radius: 1.5
-            y: prefsFlick.visibleArea.yPosition * prefsFlick.height
-            height: Math.max(24, prefsFlick.visibleArea.heightRatio * prefsFlick.height)
-            color: root.dimText(0.28)
+          FlickScrollBar {
+            flick: prefsFlick
+            tint: root.dimText(0.9)
           }
         }
 
@@ -6250,15 +6278,9 @@ BarWidget {
           model: appsModel
 
           // Subtle scroll indicator on the right edge when content overflows.
-          Rectangle {
-            visible: listFlick.contentHeight > listFlick.height
-            z: 5
-            anchors.right: parent.right
-            width: 3
-            radius: 1.5
-            y: listFlick.visibleArea.yPosition * listFlick.height
-            height: Math.max(24, listFlick.visibleArea.heightRatio * listFlick.height)
-            color: root.dimText(0.28)
+          FlickScrollBar {
+            flick: listFlick
+            tint: root.dimText(0.9)
           }
 
           header: Text {
