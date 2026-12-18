@@ -46,12 +46,14 @@ Column {
   property var _renderHist: ({})
   property double _lastPaintMs: 0
 
-  // Glide stepped by a ~30 fps Timer: it only moves already-painted layers
-  // (see glideShift), so it never re-rasterizes a Canvas. A vsync-driven
-  // animation repainting the canvases cost ~90% CPU on a 120 Hz HiDPI panel.
+  // Glide stepped by a ~10 fps Timer: it only moves already-painted layers
+  // (see glideShift), so it never re-rasterizes a Canvas; ~10 fps keeps the
+  // window from recompositing more than needed for a curve that moves about
+  // one sample width per second. A vsync-driven animation repainting the
+  // canvases cost ~90% CPU on a 120 Hz HiDPI panel.
   Timer {
     id: slideAnim
-    interval: 33
+    interval: 100
     repeat: true
     property double t0: 0
     function begin() { t0 = Date.now(); restart() }

@@ -1789,13 +1789,13 @@ BarWidget {
   property double _sparkLastTs: 0
   property double _sparkLastPaintMs: 0
 
-  // Glide stepped by a ~15 fps Timer instead of a vsync-driven animation:
+  // Glide stepped by a ~10 fps Timer instead of a vsync-driven animation:
   // the curve moves about one sample width per second, so higher rates
   // only re-rasterize the Canvas (software, at the output scale) for no
   // visible gain. On a 120 Hz HiDPI panel the animation cost ~90% CPU.
   Timer {
     id: sparkSlideAnim
-    interval: 33
+    interval: 100
     repeat: true
     property double t0: 0
     function begin() { t0 = Date.now(); restart() }
