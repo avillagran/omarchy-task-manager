@@ -5202,7 +5202,7 @@ impl Governor {
     }
 
     fn mode() -> String {
-        if pref_num("governor", 1.0) <= 0.0 {
+        if pref_num("disableOptimizations", 0.0) > 0.0 || pref_num("governor", 1.0) <= 0.0 {
             return "off".to_string();
         }
         let p = pref_str("governorProfile", "auto");

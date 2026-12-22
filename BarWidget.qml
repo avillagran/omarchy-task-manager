@@ -218,7 +218,7 @@ BarWidget {
     return Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, alpha)
   }
 
-  readonly property color govTint: (!root.govEnabled || root.governorProfile === "off")
+  readonly property color govTint: (root.disableOptimizations || !root.govEnabled || root.governorProfile === "off")
                                    ? Color.muted
                                    : (root.governorLevel === "critical" ? Color.urgent
                                       : (root.governorLevel === "elevated" ? Color.warning : Color.accent))
@@ -537,6 +537,7 @@ BarWidget {
   readonly property bool govTimerslack: root.pref("govTimerslack", true) === true
   readonly property bool govFrameGuard: root.pref("govFrameGuard", false) === true
   readonly property bool govFocusBoost: root.pref("govFocusBoost", false) === true
+  readonly property bool disableOptimizations: root.pref("disableOptimizations", false) === true
   readonly property bool smoothGraphs: root.pref("smoothGraphs", true) === true
   onSmoothGraphsChanged: root.syncWatchHints()
   readonly property string graphStyle: {
@@ -5622,10 +5623,25 @@ BarWidget {
               spacing: Style.space(8)
 
               PrefCard {
+                id: disableOptsCard
+                accentTitle: root.disableOptimizations
+                title: root.disableOptimizations ? root.tr("disableOptimizationsActive") : ""
+
+                ToggleRow {
+                  title: root.tr("disableOptimizationsTitle")
+                  desc: root.tr("disableOptimizationsDesc")
+                  checked: root.disableOptimizations
+                  onToggled: root.setPref("disableOptimizations", !root.disableOptimizations)
+                }
+              }
+
+              PrefCard {
                 id: perfLabCard
                 title: root.tr("perfLabTitle")
                 hint: root.tr("perfLabHint")
                 accentTitle: true
+                opacity: root.disableOptimizations ? 0.45 : 1.0
+                enabled: !root.disableOptimizations
 
                 ToggleRow {
                   title: root.tr("prefsGovIoQos")

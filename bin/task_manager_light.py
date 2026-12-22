@@ -81,6 +81,7 @@ PREF_KEYS = {
     "govAppNap": "bool", "govSessionBoost": "session_boost",
     "govIoQos": "bool", "govTimerslack": "bool",
     "govFrameGuard": "bool", "govFocusBoost": "bool",
+    "disableOptimizations": "bool",
     "smoothGraphs": "bool", "graphStyle": "graph_style", "anrMode": "anr_mode",
     "monitorSurface": "surface", "monitorLabels": "bool",
     "checkUpdates": "bool",
@@ -7450,7 +7451,7 @@ class Governor:
         return f, c
 
     def mode(self):
-        if pref_num("governor", 1.0) <= 0:
+        if pref_num("disableOptimizations", 0.0) > 0 or pref_num("governor", 1.0) <= 0:
             return "off"
         m = pref_str("governorProfile", "auto")
         return m if m in ("auto", "proactive", "conservative", "off") else "auto"
@@ -8637,7 +8638,7 @@ def cmd_reclaim():
 
 
 def cmd_governor_explain():
-    m = "off" if pref_num("governor", 1.0) <= 0 else pref_str("governorProfile", "auto")
+    m = "off" if (pref_num("disableOptimizations", 0.0) > 0 or pref_num("governor", 1.0) <= 0) else pref_str("governorProfile", "auto")
     if m not in ("auto", "proactive", "conservative", "off"):
         m = "auto"
     swp = vm_swappiness()
@@ -9430,9 +9431,12 @@ def cmd_watch(lifeline):
         if tick % 4 == 0:
             # Thresholds and modes are prefs: re-read every 2 s, not every tick.
             crit_avail, cpu_max = crit_avail_pct(), crit_cpu_pct()
-            anr_mode = pref_str("anrMode", "auto")
+            opts_disabled = pref_num("disableOptimizations", 0.0) > 0
+            anr_mode = "off" if opts_disabled else pref_str("anrMode", "auto")
             if sock2[0] is None and tick % 20 == 0:
                 sock2[0] = _socket(".socket2.sock")
+        else:
+            opts_disabled = pref_num("disableOptimizations", 0.0) > 0
         total, avail, some, full = mem_info()[:4]
         s_us, f_us = mem_psi_totals()
         gov.sample_fast(total, avail, s_us, f_us)
@@ -9458,7 +9462,8 @@ def cmd_watch(lifeline):
         # Reclaim before freezing: 2 s into a memory emergency, push the
         # cold pages of every unfocused app to zram; if that clears the
         # pressure, nothing needs to be frozen at 5 s.
-        if (mem_crit and hits == 4 and (last_sweep is None or time.monotonic() - last_sweep >= 15)
+        if (not opts_disabled and mem_crit and hits == 4
+                and (last_sweep is None or time.monotonic() - last_sweep >= 15)
                 and start_sweep(pct)):
             last_sweep = time.monotonic()
         # ANR dialog: off while pressure is high, the watchdog is tripped,
@@ -9504,7 +9509,7 @@ def cmd_watch(lifeline):
                 last_frozen[paused.name] = time.monotonic() - 480.0
                 auto_paused.pop(r_idx)
                 sys.stderr.write("watch: resources stable — resumed %s\n" % paused.name)
-        if hits >= 10 and frozen_episode < _env_num("TM_MAX_FREEZE", 3) and not no_candidates:
+        if not opts_disabled and hits >= 10 and frozen_episode < _env_num("TM_MAX_FREEZE", 3) and not no_candidates:
             now = time.monotonic()
             raw_floor = min(max(crit_avail * 0.5, 4.0), 6.0, crit_avail)
             skip = set() if pct < raw_floor else {n for n, t in last_frozen.items() if now - t < 600}

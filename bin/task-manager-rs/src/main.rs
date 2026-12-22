@@ -3882,6 +3882,7 @@ const PREF_KEYS: &[(&str, &str)] = &[
     ("govFrameGuard", "bool"),
     ("govFocusBoost", "bool"),
     ("govSessionBoost", "session_boost"),
+    ("disableOptimizations", "bool"),
     ("smoothGraphs", "bool"),
     ("graphStyle", "graph_style"),
     ("anrMode", "anr_mode"),
@@ -6212,7 +6213,8 @@ fn cmd_watch(lifeline: bool, stream: bool) {
     let mut anr_policy = anr::AnrPolicy::default();
     let mut reaper = anr::DialogReaper::default();
     let mut last_sweep: Option<std::time::Instant> = None;
-    let mut anr_mode = pref_str("anrMode", "auto");
+    let mut opts_disabled = pref_num("disableOptimizations", 0.0) > 0.0;
+    let mut anr_mode = if opts_disabled { "off".to_string() } else { pref_str("anrMode", "auto") };
     let boot_now = std::time::Instant::now();
     let mut next_gov = boot_now;
     let mut next_hist = boot_now + std::time::Duration::from_secs(2);
@@ -6752,7 +6754,8 @@ fn cmd_watch(lifeline: bool, stream: bool) {
         // Governor every 2s (explicit Instant deadline — immune to calm sleep cadence):
         // squeeze background work early so the freeze below stays a last resort.
         if gov_due {
-            anr_mode = pref_str("anrMode", "auto");
+            opts_disabled = pref_num("disableOptimizations", 0.0) > 0.0;
+            anr_mode = if opts_disabled { "off".to_string() } else { pref_str("anrMode", "auto") };
             gov.tick(pct, psi_some);
         }
         // CPU trigger (pref watchMaxCpu, 0 = off): freeze the biggest app
@@ -6781,7 +6784,8 @@ fn cmd_watch(lifeline: bool, stream: bool) {
         // Reclaim before freezing: 2 s into a memory emergency, push the
         // cold pages of every unfocused app to zram. If that clears the
         // pressure, nothing needs to be frozen at 5 s.
-        if mem_crit
+        if !opts_disabled
+            && mem_crit
             && hits == 4
             && last_sweep.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(15))
             && start_sweep(pct)
@@ -6865,7 +6869,8 @@ fn cmd_watch(lifeline: bool, stream: bool) {
         }
         // Sustained pressure only: 10 ticks × 500ms = 5s. Zram reclaim bursts
         // spike psi for 1-3s routinely; those must not freeze anything.
-        if hits >= 10
+        if !opts_disabled
+            && hits >= 10
             && frozen_this_episode < max_freeze_per_episode()
             && no_candidates_since.is_none()
         {

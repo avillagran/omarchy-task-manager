@@ -362,7 +362,10 @@
     "parkMsgRebootConfirm": "Confirm reboot",
     "parkMsgError": "Could not park %1",
     "parkMsgWorking": "Parking %1…",
-    "shelfTrayTag": "background"
+    "shelfTrayTag": "background",
+    "disableOptimizationsTitle": "Disable optimizations",
+    "disableOptimizationsDesc": "Pause all live Task Manager optimizations (governor, reclaim, App Nap, boosts, timerslack, I/O QoS, Frame Guard, auto-pause, ANR) and release active holds for clean A/B comparison without erasing your settings.",
+    "disableOptimizationsActive": "Observer mode — optimizations paused"
   },
   "es": {
     "title": "Administrador de tareas",
@@ -727,7 +730,10 @@
     "parkMsgRebootConfirm": "Confirmar reinicio",
     "parkMsgError": "No se pudo aparcar %1",
     "parkMsgWorking": "Aparcando %1…",
-    "shelfTrayTag": "2º plano"
+    "shelfTrayTag": "2º plano",
+    "disableOptimizationsTitle": "Desactivar optimizaciones",
+    "disableOptimizationsDesc": "Pausa todas las optimizaciones en vivo del Task Manager (governor, reclaim, App Nap, boosts, timerslack, I/O QoS, Frame Guard, autopausa y ANR) y libera los límites activos para comparar A/B con stock sin borrar tu configuración.",
+    "disableOptimizationsActive": "Modo observación — optimizaciones pausadas"
   },
   "pt": {
     "title": "Gerenciador de tarefas",
@@ -1092,7 +1098,10 @@
     "parkMsgRebootConfirm": "Confirmar reinício",
     "parkMsgError": "Não foi possível estacionar %1",
     "parkMsgWorking": "Estacionando %1…",
-    "shelfTrayTag": "2º plano"
+    "shelfTrayTag": "2º plano",
+    "disableOptimizationsTitle": "Desativar otimizações",
+    "disableOptimizationsDesc": "Pausa todas as otimizações ao vivo do Task Manager (governor, reclaim, App Nap, boosts, timerslack, I/O QoS, Frame Guard, autopausa e ANR) e libera os limites ativos para teste A/B sem apagar suas opções.",
+    "disableOptimizationsActive": "Modo observação — otimizações pausadas"
   },
   "fr": {
     "title": "Gestionnaire des tâches",
@@ -1457,7 +1466,10 @@
     "parkMsgRebootConfirm": "Confirmer le redémarrage",
     "parkMsgError": "Impossible de garer %1",
     "parkMsgWorking": "Mise en pause de %1…",
-    "shelfTrayTag": "arrière-plan"
+    "shelfTrayTag": "arrière-plan",
+    "disableOptimizationsTitle": "Désactiver les optimisations",
+    "disableOptimizationsDesc": "Suspend toutes les optimisations actives du Task Manager (governor, reclaim, App Nap, boosts, timerslack, I/O QoS, Frame Guard, mise en pause auto, ANR) et relâche les limites pour comparer A/B sans effacer vos réglages.",
+    "disableOptimizationsActive": "Mode observation — optimisations en pause"
   },
   "de": {
     "title": "Task-Manager",
@@ -1822,6 +1834,9 @@
     "parkMsgRebootConfirm": "Neustart bestätigen",
     "parkMsgError": "Konnte %1 nicht parken",
     "parkMsgWorking": "Parke %1…",
-    "shelfTrayTag": "Hintergrund"
+    "shelfTrayTag": "Hintergrund",
+    "disableOptimizationsTitle": "Optimierungen deaktivieren",
+    "disableOptimizationsDesc": "Pausiert alle aktiven Task-Manager-Optimierungen (Governor, Reclaim, App Nap, Boosts, Timerslack, I/O QoS, Frame Guard, Auto-Pause, ANR) und gibt aktive Limits für A/B-Tests frei, ohne Einstellungen zu löschen.",
+    "disableOptimizationsActive": "Beobachtungsmodus — Optimierungen pausiert"
   }
 }
