@@ -666,12 +666,17 @@ if [[ $action == "suspend" ]]; then
       "${SUDO_CMD[@]}" systemctl stop omarchy-tm-zram-tier.service omarchy-tm-zram-recompress.service 2>/dev/null || true
     fi
     for f in "${FOUND_SYS[@]}"; do
+      # `systemctl disable` above removes `timers.target.wants/*.timer` symlinks
+      # (and records the unit in units.sys for `restore` to re-enable cleanly).
+      "${SUDO_CMD[@]}" test -e "$f" -o -L "$f" || continue
       rel="${f#/}"
       "${SUDO_CMD[@]}" mkdir -p "$SYS_STASH_DIR/files/$(dirname "$rel")"
       "${SUDO_CMD[@]}" mv -f "$f" "$SYS_STASH_DIR/files/$rel"
       "${SUDO_CMD[@]}" sh -c 'grep -qxF "$1" "$2" 2>/dev/null || printf "%s\n" "$1" >> "$2"' _ "$f" "$SYS_STASH_DIR/manifest.sys"
     done
-    "${SUDO_CMD[@]}" chmod 644 "$SYS_STASH_DIR/manifest.sys" 2>/dev/null || true
+    if "${SUDO_CMD[@]}" test -f "$SYS_STASH_DIR/manifest.sys"; then
+      "${SUDO_CMD[@]}" chmod 644 "$SYS_STASH_DIR/manifest.sys" 2>/dev/null || true
+    fi
     if [[ -z $SYS_ROOT ]] && command -v systemctl >/dev/null 2>&1; then
       "${SUDO_CMD[@]}" systemctl daemon-reload 2>/dev/null || true
     fi
