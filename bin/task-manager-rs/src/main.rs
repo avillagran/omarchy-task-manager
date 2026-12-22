@@ -7240,6 +7240,9 @@ fn main() {
             let _ = verify(t);
             shelf::cmd_park(t.pid, args.len() == 4);
         }
+        "park-quit" if args.len() == 3 && shelf::valid_id(&args[2]) && !args[2].bytes().all(|b| b.is_ascii_digit()) => {
+            shelf::cmd_park_quit_entry(&args[2]);
+        }
         "park-quit" if args.len() == 3 || (args.len() == 4 && args[3] == "--ghost") => {
             let t = target_arg(&args[2]);
             let _ = verify(t);

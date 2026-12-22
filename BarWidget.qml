@@ -2816,6 +2816,7 @@ BarWidget {
               root.parkNotice = {
                 kind: "tray_alive",
                 text: root.trFmt("parkMsgTray", appName, root.fmtMem(tMem)),
+                id: res.id || (res.entry && res.entry.id) || "",
                 pid: res.pid || 0, start: 0, app: appName, ghost: root._shelfOpGhost, rebootArmed: false
               }
             } else {
@@ -2858,6 +2859,13 @@ BarWidget {
     root._shelfOpApp = appLabel || ""
     root._shelfOpGhost = !!ghostFlag
     root.parkBusy = true
+    if (kind === "park" || kind === "park-session") {
+      root.parkNotice = {
+        kind: "working",
+        text: root.trFmt("parkMsgWorking", appLabel || root.tr("shelfTitle")),
+        id: "", pid: 0, start: 0, app: appLabel || "", ghost: !!ghostFlag, rebootArmed: false
+      }
+    }
     shelfOpProc.command = root.capped(65536, 30, cmdArgs)
     shelfOpProc.running = true
   }
@@ -2869,8 +2877,13 @@ BarWidget {
     root.runShelfOp("park", args, target.name || "", root.parkGhostMode)
   }
 
-  function parkQuitTray(pid, appLabel, ghostFlag) {
-    if (!pid || !root.engineReady) return
+  function parkQuitTray(entryId, pid, appLabel, ghostFlag) {
+    if (!root.engineReady) return
+    if (entryId && entryId !== "") {
+      root.runShelfOp("park-quit", [root.binPath, "park-quit", String(entryId)], appLabel || "", ghostFlag)
+      return
+    }
+    if (!pid) return
     var args = [root.binPath, "park-quit", String(pid)]
     if (ghostFlag) args.push("--ghost")
     root.runShelfOp("park-quit", args, appLabel || "", ghostFlag)
@@ -6647,7 +6660,7 @@ BarWidget {
               wrapMode: Text.WordWrap
             }
             Rectangle {
-              visible: root.parkNotice && root.parkNotice.kind === "tray_alive" && root.parkNotice.pid > 0
+              visible: root.parkNotice && root.parkNotice.kind === "tray_alive" && ((root.parkNotice.id && root.parkNotice.id !== "") || root.parkNotice.pid > 0)
               implicitWidth: quitTrayLbl.implicitWidth + 14
               implicitHeight: 22
               radius: 4
@@ -6670,7 +6683,7 @@ BarWidget {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.parkQuitTray(root.parkNotice.pid, root.parkNotice.app, root.parkNotice.ghost)
+                onClicked: root.parkQuitTray(root.parkNotice.id || "", root.parkNotice.pid || 0, root.parkNotice.app, root.parkNotice.ghost)
               }
             }
             Rectangle {
@@ -6864,16 +6877,28 @@ BarWidget {
                     tint: root.dimText(0.70)
                   }
                   Pill {
+                    visible: !!item.tray_alive
+                    label: root.tr("shelfTrayTag")
+                    tint: Color.warning
+                  }
+                  Pill {
+                    visible: !item.tray_alive
                     label: fidLabel
                     tint: item.fidelity === "high" ? Color.accent : (item.fidelity === "partial" ? Color.warning : root.dimText(0.60))
                   }
                   Text {
                     textFormat: Text.PlainText
                     text: root.fmtMem(freedTotal)
-                    color: Color.accent
+                    color: item.tray_alive ? Color.warning : Color.accent
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: true
+                  }
+                  RowBtn {
+                    visible: !!item.tray_alive
+                    glyph: "\uDB80\uDFB4"
+                    danger: true
+                    onClicked: root.parkQuitTray(item.id, item.tray_pid || 0, item.app || "", !!item.ghost)
                   }
                   RowBtn {
                     glyph: "\uDB80\uDEA0"
@@ -6918,7 +6943,7 @@ BarWidget {
         // each 2s poll — and it scrolls natively.
         ListView {
           id: listFlick
-          readonly property int scrollGutter: contentHeight > height + 1 ? 10 : 0
+          readonly property int scrollGutter: 10
           visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen
           Layout.fillWidth: true
           Layout.fillHeight: true

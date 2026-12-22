@@ -360,7 +360,9 @@
     "parkMsgSessionBlocked": "%1 app(s) stayed open — resolve before reboot",
     "parkMsgRebootBtn": "Reboot now",
     "parkMsgRebootConfirm": "Confirm reboot",
-    "parkMsgError": "Could not park %1"
+    "parkMsgError": "Could not park %1",
+    "parkMsgWorking": "Parking %1…",
+    "shelfTrayTag": "background"
   },
   "es": {
     "title": "Administrador de tareas",
@@ -723,7 +725,9 @@
     "parkMsgSessionBlocked": "%1 app(s) siguen abiertas — resuélvelas antes de reiniciar",
     "parkMsgRebootBtn": "Reiniciar ahora",
     "parkMsgRebootConfirm": "Confirmar reinicio",
-    "parkMsgError": "No se pudo aparcar %1"
+    "parkMsgError": "No se pudo aparcar %1",
+    "parkMsgWorking": "Aparcando %1…",
+    "shelfTrayTag": "2º plano"
   },
   "pt": {
     "title": "Gerenciador de tarefas",
@@ -1086,7 +1090,9 @@
     "parkMsgSessionBlocked": "%1 app(s) ficaram abertos — resolva antes de reiniciar",
     "parkMsgRebootBtn": "Reiniciar agora",
     "parkMsgRebootConfirm": "Confirmar reinício",
-    "parkMsgError": "Não foi possível estacionar %1"
+    "parkMsgError": "Não foi possível estacionar %1",
+    "parkMsgWorking": "Estacionando %1…",
+    "shelfTrayTag": "2º plano"
   },
   "fr": {
     "title": "Gestionnaire des tâches",
@@ -1449,7 +1455,9 @@
     "parkMsgSessionBlocked": "%1 app(s) restée(s) ouverte(s) — à résoudre avant redémarrage",
     "parkMsgRebootBtn": "Redémarrer",
     "parkMsgRebootConfirm": "Confirmer le redémarrage",
-    "parkMsgError": "Impossible de garer %1"
+    "parkMsgError": "Impossible de garer %1",
+    "parkMsgWorking": "Mise en pause de %1…",
+    "shelfTrayTag": "arrière-plan"
   },
   "de": {
     "title": "Task-Manager",
@@ -1812,6 +1820,8 @@
     "parkMsgSessionBlocked": "%1 App(s) noch offen — vor Neustart klären",
     "parkMsgRebootBtn": "Jetzt neu starten",
     "parkMsgRebootConfirm": "Neustart bestätigen",
-    "parkMsgError": "Konnte %1 nicht parken"
+    "parkMsgError": "Konnte %1 nicht parken",
+    "parkMsgWorking": "Parke %1…",
+    "shelfTrayTag": "Hintergrund"
   }
 }

@@ -10579,6 +10579,11 @@ def _shelf_validate_entry(raw):
     argv = raw.get("argv") if isinstance(raw.get("argv"), list) else []
     at = raw.get("at") if isinstance(raw.get("at"), list) and len(raw.get("at")) >= 2 else [0, 0]
     size = raw.get("size") if isinstance(raw.get("size"), list) and len(raw.get("size")) >= 2 else [960, 640]
+    tray_alive = bool(raw.get("tray_alive", False))
+    tray_pid = max(0, int(raw.get("tray_pid") or 0))
+    if tray_alive and (tray_pid == 0 or not _shelf_pid_alive(tray_pid)):
+        tray_alive = False
+        tray_pid = 0
     return {
         "id": eid,
         "app": app,
@@ -10600,6 +10605,8 @@ def _shelf_validate_entry(raw):
         "freed_gpu_mb": max(0, int(raw.get("freed_gpu_mb") or 0)),
         "parked_at": max(0, int(raw.get("parked_at") or 0)),
         "ghost": bool(raw.get("ghost", False)),
+        "tray_alive": tray_alive,
+        "tray_pid": tray_pid,
         "note": str(raw.get("note") or "")[:240],
     }
 
@@ -10708,11 +10715,13 @@ def _shelf_family(pid):
     return [pid], None, (cg[1] if cg else "")
 
 
+def _shelf_is_crashpad(pid):
+    return "crashpad" in (fresh_comm(pid) or "").lower()
+
+
 def _shelf_alive_family(members, cgpath):
-    if cgpath:
-        pids = scope_all_procs(cgpath) or []
-        return [p for p in pids if _shelf_pid_alive(p)]
-    return [p for p in members if _shelf_pid_alive(p)]
+    pids = (scope_all_procs(cgpath) or members) if cgpath else members
+    return [p for p in pids if _shelf_pid_alive(p) and not _shelf_is_crashpad(p)]
 
 
 def _shelf_measure_mem(pids):
@@ -10807,6 +10816,8 @@ def _shelf_build_candidate(pid, ghost):
         "freed_gpu_mb": gpu_mb,
         "parked_at": int(time.time()),
         "ghost": bool(ghost),
+        "tray_alive": False,
+        "tray_pid": 0,
         "note": note,
     }
     return (entry, app_wins, members, cgpath), None
@@ -10873,27 +10884,69 @@ def _shelf_park_one(pid, ghost, force_tray_sigterm):
         return {"ok": False, "status": "tray_alive", "pid": pid, "app": entry["app"],
                 "rss_mb": entry["freed_ram_mb"], "gpu_mb": entry["freed_gpu_mb"], "entry": entry}
 
-    deadline = time.monotonic() + 4.0
+    win_deadline = time.monotonic() + 4.0
+    wins_closed_at = None
     while True:
-        if not _shelf_alive_family(members, cgpath):
+        alive = _shelf_alive_family(members, cgpath)
+        if not alive:
+            entry["tray_alive"] = False
+            entry["tray_pid"] = 0
             saved = _shelf_commit(entry)
             return {"ok": saved, "status": "parked" if saved else "error", "entry": entry}
-        if time.monotonic() >= deadline:
-            break
+        rem_wins = [w for w in _shelf_query_clients() if w["pid"] in mset]
+        if not rem_wins:
+            if wins_closed_at is None:
+                wins_closed_at = time.monotonic()
+            if (time.monotonic() - wins_closed_at) >= 7.5:
+                ram_mb, gpu_mb = _shelf_measure_mem(alive)
+                entry["tray_alive"] = True
+                entry["tray_pid"] = min(alive)
+                _shelf_commit(entry)
+                return {"ok": False, "status": "tray_alive", "id": entry["id"], "pid": entry["tray_pid"],
+                        "app": entry["app"], "rss_mb": ram_mb, "gpu_mb": gpu_mb, "entry": entry}
+        elif time.monotonic() >= win_deadline:
+            w = rem_wins[0]
+            if valid_address(w["address"]):
+                hypr_dispatch('hl.dsp.focus({ window = "address:%s" })' % w["address"])
+            return {"ok": False, "status": "prompting", "pid": pid, "app": entry["app"],
+                    "addr": w["address"], "title": w["title"], "reason": "window_still_open"}
         time.sleep(0.12)
 
-    rem_wins = [w for w in _shelf_query_clients() if w["pid"] in mset]
-    if rem_wins:
-        w = rem_wins[0]
-        if valid_address(w["address"]):
-            hypr_dispatch('hl.dsp.focus({ window = "address:%s" })' % w["address"])
-        return {"ok": False, "status": "prompting", "pid": pid, "app": entry["app"],
-                "addr": w["address"], "title": w["title"], "reason": "window_still_open"}
 
-    alive = _shelf_alive_family(members, cgpath)
-    ram_mb, gpu_mb = _shelf_measure_mem(alive)
-    return {"ok": False, "status": "tray_alive", "pid": pid, "app": entry["app"],
-            "rss_mb": ram_mb, "gpu_mb": gpu_mb, "entry": entry}
+def cmd_park_quit_entry(entry_id):
+    if not shelf_valid_id(entry_id):
+        out({"ok": False, "status": "error", "reason": "bad_id"})
+        return
+    entry = next((e for e in shelf_read_entries() if e["id"] == entry_id), None)
+    if not entry:
+        out({"ok": False, "status": "error", "reason": "not_found"})
+        return
+    tpid = entry.get("tray_pid", 0)
+    if tpid > 1 and _shelf_pid_alive(tpid):
+        members, cgpath, _ = _shelf_family(tpid)
+        for p in members:
+            fd = pin(p)
+            if fd:
+                try:
+                    fd.signal(signal.SIGTERM)
+                finally:
+                    fd.close()
+        deadline = time.monotonic() + 3.5
+        while time.monotonic() < deadline:
+            if not _shelf_alive_family(members, cgpath):
+                break
+            time.sleep(0.12)
+        alive = _shelf_alive_family(members, cgpath)
+        if alive:
+            ram_mb, gpu_mb = _shelf_measure_mem(alive)
+            out({"ok": False, "status": "tray_alive", "id": entry_id, "pid": tpid,
+                 "app": entry["app"], "rss_mb": ram_mb, "gpu_mb": gpu_mb,
+                 "reason": "still_alive_after_sigterm"})
+            return
+    entry["tray_alive"] = False
+    entry["tray_pid"] = 0
+    saved = _shelf_commit(entry)
+    out({"ok": saved, "status": "parked" if saved else "error", "entry": entry})
 
 
 def cmd_shelf():
@@ -11075,6 +11128,8 @@ def main(args):
             usage()
         verify(t)
         cmd_park(t[0], len(args) == 3)
+    elif cmd == "park-quit" and len(args) == 2 and shelf_valid_id(args[1]) and not args[1].isdigit():
+        cmd_park_quit_entry(args[1])
     elif cmd == "park-quit" and (len(args) == 2 or (len(args) == 3 and args[2] == "--ghost")):
         t = parse_target(args[1])
         if t is None:

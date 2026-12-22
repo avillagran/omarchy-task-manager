@@ -35,7 +35,8 @@ const SHELF_LOCK: &str = "shelf.lock";
 const SHELF_CAP: u64 = 512 * 1024;
 const MAX_ENTRIES: usize = 64;
 const CLOSE_TIMEOUT_MS: u64 = 4000;
-const QUIT_TIMEOUT_MS: u64 = 3000;
+const EXIT_GRACE_MS: u64 = 7500;
+const QUIT_TIMEOUT_MS: u64 = 3500;
 const WAKE_PLACE_TIMEOUT_MS: u64 = 2400;
 
 /// Metadata cached for zero-cost `state` / `watch` inclusion.
@@ -63,6 +64,8 @@ pub struct ShelfEntry {
     pub freed_gpu_mb: u64,
     pub parked_at: u64,
     pub ghost: bool,
+    pub tray_alive: bool,
+    pub tray_pid: u64,
     pub note: String,
 }
 
@@ -92,6 +95,8 @@ impl ShelfEntry {
             "freed_gpu_mb": self.freed_gpu_mb,
             "parked_at": self.parked_at,
             "ghost": self.ghost,
+            "tray_alive": self.tray_alive,
+            "tray_pid": self.tray_pid,
             "note": self.note.clone()
         })
     }
@@ -185,6 +190,14 @@ impl ShelfEntry {
         let freed_gpu_mb = v.get("freed_gpu_mb").and_then(Value::as_u64).unwrap_or(0);
         let parked_at = v.get("parked_at").and_then(Value::as_u64).unwrap_or(0);
         let ghost = v.get("ghost").and_then(Value::as_bool).unwrap_or(false);
+        let mut tray_alive = v.get("tray_alive").and_then(Value::as_bool).unwrap_or(false);
+        let mut tray_pid = v.get("tray_pid").and_then(Value::as_u64).unwrap_or(0);
+        // Auto-promote: if a tray/slow-shutdown app finished exiting on its own,
+        // clear tray_alive so the GUI shows it as fully parked.
+        if tray_alive && (tray_pid == 0 || !pid_is_alive(tray_pid)) {
+            tray_alive = false;
+            tray_pid = 0;
+        }
         let note = v
             .get("note")
             .and_then(Value::as_str)
@@ -213,6 +226,8 @@ impl ShelfEntry {
             freed_gpu_mb,
             parked_at,
             ghost,
+            tray_alive,
+            tray_pid,
             note,
         })
     }
@@ -817,15 +832,27 @@ fn family_members(pid: u64) -> (Vec<u64>, String) {
     (vec![pid], String::new())
 }
 
+fn is_crashpad_helper(pid: u64) -> bool {
+    let Some(raw) = safefs::read_kernel(&format!("/proc/{pid}/comm"), 128) else {
+        return false;
+    };
+    let c = String::from_utf8_lossy(&raw).trim().to_ascii_lowercase();
+    c.contains("crashpad")
+}
+
 fn family_alive_pids(members: &[u64], unit: &str, cgpath: Option<&str>) -> Vec<u64> {
-    if let Some(cg) = cgpath {
+    let raw = if let Some(cg) = cgpath {
         if !unit.is_empty() {
-            if let Some(pids) = crate::scope_all_procs(cg) {
-                return pids.into_iter().filter(|&p| pid_is_alive(p)).collect();
-            }
+            crate::scope_all_procs(cg).unwrap_or_else(|| members.to_vec())
+        } else {
+            members.to_vec()
         }
-    }
-    members.iter().copied().filter(|&p| pid_is_alive(p)).collect()
+    } else {
+        members.to_vec()
+    };
+    raw.into_iter()
+        .filter(|&p| pid_is_alive(p) && !is_crashpad_helper(p))
+        .collect()
 }
 
 fn pid_is_alive(pid: u64) -> bool {
@@ -990,6 +1017,8 @@ fn build_candidate_entry(pid: u64, ghost: bool) -> Result<(ShelfEntry, Vec<RawCl
         freed_gpu_mb,
         parked_at: now_unix(),
         ghost,
+        tray_alive: false,
+        tray_pid: 0,
         note: note.to_string(),
     };
 
@@ -1101,57 +1130,135 @@ fn park_one_internal(pid: u64, ghost: bool, force_tray_sigterm: bool) -> Value {
         });
     }
 
-    // Wait up to CLOSE_TIMEOUT_MS for both windows and process family to close.
-    let deadline = Instant::now() + Duration::from_millis(CLOSE_TIMEOUT_MS);
+    // Wait up to CLOSE_TIMEOUT_MS for Hyprland windows to disappear, then up to
+    // EXIT_GRACE_MS for slow-flushing browsers/Electron apps to finish exiting.
+    let win_deadline = Instant::now() + Duration::from_millis(CLOSE_TIMEOUT_MS);
+    let mut wins_closed_at: Option<Instant> = None;
     loop {
         let alive = family_alive_pids(&members, &unit, cgpath.as_deref());
         if alive.is_empty() {
-            let saved = commit_entry(&entry);
+            let mut done = entry;
+            done.tray_alive = false;
+            done.tray_pid = 0;
+            let saved = commit_entry(&done);
             return json!({
                 "ok": saved,
                 "status": if saved { "parked" } else { "error" },
-                "entry": entry.to_value()
+                "entry": done.to_value()
             });
         }
-        if Instant::now() >= deadline {
-            break;
+
+        let rem_wins: Vec<RawClient> = query_raw_clients()
+            .into_iter()
+            .filter(|w| member_set.contains(&w.pid))
+            .collect();
+
+        if rem_wins.is_empty() {
+            let closed_at = *wins_closed_at.get_or_insert_with(Instant::now);
+            if closed_at.elapsed() >= Duration::from_millis(EXIT_GRACE_MS) {
+                // Windows closed cleanly, but app stayed alive in background/tray:
+                // STILL commit to shelf.json with tray_alive=true so the user NEVER
+                // loses recovery in the GUI and can click "Quit & park" or "Wake".
+                let (ram_mb, gpu_mb) = measure_family_mem(&alive);
+                let mut tray_entry = entry;
+                tray_entry.tray_alive = true;
+                tray_entry.tray_pid = alive.iter().copied().min().unwrap_or(pid);
+                let _ = commit_entry(&tray_entry);
+                return json!({
+                    "ok": false,
+                    "status": "tray_alive",
+                    "id": tray_entry.id.clone(),
+                    "pid": tray_entry.tray_pid,
+                    "app": tray_entry.app.clone(),
+                    "rss_mb": ram_mb,
+                    "gpu_mb": gpu_mb,
+                    "entry": tray_entry.to_value()
+                });
+            }
+        } else if Instant::now() >= win_deadline {
+            // At least one window is still open (e.g., unsaved changes prompt).
+            // Never save to shelf and never force-kill: focus and abort cleanly.
+            let w = &rem_wins[0];
+            if hypr::valid_address(&w.address) {
+                let _ = hypr::dispatch(&format!(r#"hl.dsp.focus({{ window = "address:{}" }})"#, w.address));
+            }
+            return json!({
+                "ok": false,
+                "status": "prompting",
+                "pid": pid,
+                "app": entry.app,
+                "addr": w.address.clone(),
+                "title": w.title.clone(),
+                "reason": "window_still_open"
+            });
         }
         thread::sleep(Duration::from_millis(120));
     }
+}
 
-    // Check whether a window is still open (unsaved changes prompt) vs tray_alive.
-    let remaining_wins: Vec<RawClient> = query_raw_clients()
-        .into_iter()
-        .filter(|w| member_set.contains(&w.pid))
-        .collect();
-
-    if let Some(w) = remaining_wins.first() {
-        if hypr::valid_address(&w.address) {
-            let _ = hypr::dispatch(&format!(r#"hl.dsp.focus({{ window = "address:{}" }})"#, w.address));
-        }
-        return json!({
-            "ok": false,
-            "status": "prompting",
-            "pid": pid,
-            "app": entry.app,
-            "addr": w.address.clone(),
-            "title": w.title.clone(),
-            "reason": "window_still_open"
-        });
+/// Gracefully quit an existing tray_alive shelf entry by ID (SIGTERM only, never
+/// SIGKILL). If the background process already exited on its own, promotes the
+/// entry to fully parked cleanly instead of failing.
+pub fn cmd_park_quit_entry(id: &str) {
+    if !valid_id(id) {
+        println!("{}", json!({"ok": false, "status": "error", "reason": "bad_id"}));
+        return;
     }
-
-    // Windows closed, but process stayed alive in background/tray.
-    let alive = family_alive_pids(&members, &unit, cgpath.as_deref());
-    let (ram_mb, gpu_mb) = measure_family_mem(&alive);
-    json!({
-        "ok": false,
-        "status": "tray_alive",
-        "pid": pid,
-        "app": entry.app.clone(),
-        "rss_mb": ram_mb,
-        "gpu_mb": gpu_mb,
-        "entry": entry.to_value()
-    })
+    let entry = safefs::state()
+        .ok()
+        .and_then(|d| read_entries_from(&d).into_iter().find(|e| e.id == id));
+    let Some(mut entry) = entry else {
+        println!("{}", json!({"ok": false, "status": "error", "reason": "not_found"}));
+        return;
+    };
+    if entry.tray_pid > 1 && pid_is_alive(entry.tray_pid) {
+        let cg_info = crate::proc_cgroup(entry.tray_pid);
+        let cgpath = cg_info
+            .as_ref()
+            .and_then(|(cg, u)| crate::scope_safe_to_freeze(cg, u).then(|| cg.clone()));
+        let (members, unit) = family_members(entry.tray_pid);
+        for &p in &members {
+            if let Ok(fd) = sys::Pidfd::open(p) {
+                let _ = fd.signal(sys::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(QUIT_TIMEOUT_MS);
+        while Instant::now() < deadline {
+            if family_alive_pids(&members, &unit, cgpath.as_deref()).is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        let alive = family_alive_pids(&members, &unit, cgpath.as_deref());
+        if !alive.is_empty() {
+            let (ram_mb, gpu_mb) = measure_family_mem(&alive);
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "status": "tray_alive",
+                    "id": entry.id,
+                    "pid": entry.tray_pid,
+                    "app": entry.app,
+                    "rss_mb": ram_mb,
+                    "gpu_mb": gpu_mb,
+                    "reason": "still_alive_after_sigterm"
+                })
+            );
+            return;
+        }
+    }
+    entry.tray_alive = false;
+    entry.tray_pid = 0;
+    let saved = commit_entry(&entry);
+    println!(
+        "{}",
+        json!({
+            "ok": saved,
+            "status": if saved { "parked" } else { "error" },
+            "entry": entry.to_value()
+        })
+    );
 }
 
 pub fn cmd_shelf() {
@@ -1469,6 +1576,8 @@ mod tests {
             freed_gpu_mb: 280,
             parked_at: 1797500000,
             ghost: false,
+            tray_alive: false,
+            tray_pid: 0,
             note: "Restores browser windows & tabs".to_string(),
         };
         assert!(write_entries_to(&dir, &[entry.clone()]));

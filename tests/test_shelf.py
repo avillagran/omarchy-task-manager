@@ -112,6 +112,8 @@ class ShelfCliParityTests(unittest.TestCase):
                     "freed_gpu_mb": 280,
                     "parked_at": 1797500000,
                     "ghost": False,
+                    "tray_alive": False,
+                    "tray_pid": 0,
                     "note": "Restores browser windows & tabs",
                 }],
             }
@@ -129,6 +131,12 @@ class ShelfCliParityTests(unittest.TestCase):
             self.assertTrue(g1["ok"] and g1["ghost"])
             py_after = self._run([str(PY_BIN), "shelf"], env)
             self.assertTrue(py_after["entries"][0]["ghost"])
+
+            # Verify park-quit <entry_id> works cleanly even if tray_pid already exited
+            pq_rs = self._run([str(RUST_BIN), "park-quit", "sh_chrome_999"], env)
+            self.assertTrue(pq_rs["ok"] and pq_rs["status"] == "parked")
+            pq_py = self._run([str(PY_BIN), "park-quit", "sh_chrome_999"], env)
+            self.assertTrue(pq_py["ok"] and pq_py["status"] == "parked")
 
             # Drop via Python, verify empty via Rust
             dr = self._run([str(PY_BIN), "shelf-drop", "sh_chrome_999"], env)
