@@ -44,12 +44,14 @@ USER_SCOPE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/app-.scope.d"
 USER_CPU_CONF="${USER_SCOPE_DIR}/10-omarchy-tm-cpu.conf"
 LEGACY_USER_CPU_CONF="${USER_SCOPE_DIR}/10-omarchy-cpu.conf"
 
-# Upstream-merged drop-in paths (#22607 +cpu, #23096 +nice)
+# Upstream-merged drop-in paths (#22607 +cpu, #23096 +nice, #23302 I/O scheduler)
 UPSTREAM_USER_CPU_ETC="${SYS_ROOT}/etc/systemd/user/app-.scope.d/10-omarchy.conf"
 UPSTREAM_USER_CPU_LIB="${SYS_ROOT}/usr/lib/systemd/user/app-.scope.d/10-omarchy.conf"
 UPSTREAM_USER_CPU_LEGACY="${SYS_ROOT}/usr/lib/systemd/user/app-.scope.d/10-omarchy-cpu.conf"
 UPSTREAM_SYS_NICE_ETC="${SYS_ROOT}/etc/systemd/system/user@.service.d/28-omarchy-nice.conf"
 UPSTREAM_SYS_NICE_LIB="${SYS_ROOT}/usr/lib/systemd/system/user@.service.d/28-omarchy-nice.conf"
+UPSTREAM_IO_SCHED_ETC="${SYS_ROOT}/etc/udev/rules.d/60-omarchy-io-scheduler.rules"
+UPSTREAM_IO_SCHED_LIB="${SYS_ROOT}/usr/lib/udev/rules.d/60-omarchy-io-scheduler.rules"
 
 # Active Task Manager backport drop-ins (only for installs predating #22607 / #23096)
 SYS_NICE_CONF="${SYS_ROOT}/etc/systemd/system/user@.service.d/28-omarchy-tm-nice.conf"
@@ -113,6 +115,7 @@ detect_status() {
       break
     fi
   done
+  UPSTREAM_CPU_IN_OMARCHY=$( (( upstream_cpu )) && echo true || echo false )
   if (( upstream_cpu )) || [[ -f $USER_CPU_CONF || -f $LEGACY_USER_CPU_CONF ]]; then
     ST_CPU="active"
   else
@@ -120,6 +123,11 @@ detect_status() {
   fi
 
   # 2. LimitNICE=20 on user@.service (merged upstream in omacom/omarchy#23096)
+  local upstream_nice=0
+  if [[ -f $UPSTREAM_SYS_NICE_ETC || -f $UPSTREAM_SYS_NICE_LIB ]]; then
+    upstream_nice=1
+  fi
+  UPSTREAM_NICE_IN_OMARCHY=$( (( upstream_nice )) && echo true || echo false )
   local nice_live=0
   if [[ -r $PROC_LIMITS ]]; then
     local nice_hard
@@ -130,11 +138,21 @@ detect_status() {
   fi
   if (( nice_live )); then
     ST_NICE="active"
-  elif [[ -f $UPSTREAM_SYS_NICE_ETC || -f $UPSTREAM_SYS_NICE_LIB || -f $SYS_NICE_CONF ]]; then
+  elif (( upstream_nice )) || [[ -f $SYS_NICE_CONF ]]; then
     ST_NICE="installed"
   else
     ST_NICE="missing"
   fi
+
+  # 3. Scoped Kyber I/O scheduler udev rule (merged upstream in omacom/omarchy#23302)
+  local upstream_io_sched=0
+  for rf in "$UPSTREAM_IO_SCHED_ETC" "$UPSTREAM_IO_SCHED_LIB"; do
+    if [[ -f $rf ]] && grep -q 'kyber' "$rf" 2>/dev/null && grep -q 'rotational' "$rf" 2>/dev/null; then
+      upstream_io_sched=1
+      break
+    fi
+  done
+  UPSTREAM_IO_SCHED_IN_OMARCHY=$( (( upstream_io_sched )) && echo true || echo false )
 
   MISSING_COUNT=0
   for s in "$ST_CPU" "$ST_NICE"; do
@@ -145,6 +163,19 @@ detect_status() {
   for f in "${LEGACY_USER_FILES[@]}" "${LEGACY_SYS_FILES[@]}"; do
     [[ -f $f || -L $f ]] && LEGACY_COUNT=$((LEGACY_COUNT + 1))
   done
+
+  # Local Task Manager backports that are now redundant because Omarchy ships
+  # the official upstream drop-in natively.
+  REDUNDANT_USER_FILES=()
+  REDUNDANT_SYS_FILES=()
+  if (( upstream_cpu )); then
+    [[ -f $USER_CPU_CONF ]] && REDUNDANT_USER_FILES+=("$USER_CPU_CONF")
+    [[ -f $LEGACY_USER_CPU_CONF ]] && REDUNDANT_USER_FILES+=("$LEGACY_USER_CPU_CONF")
+  fi
+  if (( upstream_nice )); then
+    [[ -f $SYS_NICE_CONF ]] && REDUNDANT_SYS_FILES+=("$SYS_NICE_CONF")
+  fi
+  REDUNDANT_COUNT=$(( ${#REDUNDANT_USER_FILES[@]} + ${#REDUNDANT_SYS_FILES[@]} ))
 
   TM_INSTALLED_COUNT=$LEGACY_COUNT
   for f in "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "$SYS_NICE_CONF"; do
@@ -231,8 +262,10 @@ detect_status() {
 detect_status
 
 if [[ $action == "status" ]]; then
-  printf '{"cpu":"%s","nice":"%s","missing_count":%d,"tm_installed_count":%d,"legacy_count":%d,"suspended_count":%d,"needs_reboot":%s,' \
-    "$ST_CPU" "$ST_NICE" "$MISSING_COUNT" "$TM_INSTALLED_COUNT" "$LEGACY_COUNT" "$SUSPENDED_COUNT" "$NEEDS_REBOOT"
+  printf '{"cpu":"%s","nice":"%s","missing_count":%d,"tm_installed_count":%d,"legacy_count":%d,"redundant_count":%d,"suspended_count":%d,"needs_reboot":%s,' \
+    "$ST_CPU" "$ST_NICE" "$MISSING_COUNT" "$TM_INSTALLED_COUNT" "$LEGACY_COUNT" "$REDUNDANT_COUNT" "$SUSPENDED_COUNT" "$NEEDS_REBOOT"
+  printf '"upstream":{"cpu":{"pr":22607,"in_omarchy":%s},"nice":{"pr":23096,"in_omarchy":%s},"io_sched":{"pr":23302,"in_omarchy":%s}},' \
+    "$UPSTREAM_CPU_IN_OMARCHY" "$UPSTREAM_NICE_IN_OMARCHY" "$UPSTREAM_IO_SCHED_IN_OMARCHY"
   printf '"closed":{"xray":{"pr":22644,"state":"%s","suggest":%s},"zram_tier":{"pr":22832,"state":"%s","suggest":%s,"primary":"%s"}}}\n' \
     "$ST_XRAY" "$XRAY_SUGGEST" "$ST_ZRAM" "$ZRAM_SUGGEST" "$ZRAM_PRIMARY"
   exit 0
@@ -488,40 +521,70 @@ UNIT
 fi
 
 if [[ $action == "cleanup" ]]; then
-  if (( LEGACY_COUNT == 0 )); then
-    say "No retired v0.9.x patch files are installed." \
-        "No hay archivos de parches retirados de v0.9.x instalados." \
-        "Nenhum arquivo de patch aposentado da v0.9.x está instalado." \
-        "Aucun fichier de correctif retiré de la v0.9.x n'est installé." \
-        "Keine ausgemusterten v0.9.x-Patch-Dateien installiert."
+  local_cleanup_total=$(( LEGACY_COUNT + REDUNDANT_COUNT ))
+  if (( local_cleanup_total == 0 )); then
+    say "No retired or redundant Task Manager patch files are installed." \
+        "No hay archivos de parches retirados ni redundantes de Task Manager instalados." \
+        "Nenhum arquivo de patch aposentado ou redundante do Task Manager está instalado." \
+        "Aucun fichier de correctif retiré ou redondant de Task Manager n'est installé." \
+        "Keine ausgemusterten oder redundanten Task-Manager-Patch-Dateien installiert."
     exit 0
   fi
 
-  say "Task Manager — Remove retired v0.9.x patch files" \
-      "Task Manager — Quitar archivos de parches retirados (v0.9.x)" \
-      "Task Manager — Remover arquivos de patches aposentados (v0.9.x)" \
-      "Task Manager — Supprimer les anciens correctifs retirés (v0.9.x)" \
-      "Task Manager — Ausgemusterte v0.9.x-Patch-Dateien entfernen"
+  say "Task Manager — Clean up retired & redundant patch files" \
+      "Task Manager — Limpiar archivos de parches retirados y redundantes" \
+      "Task Manager — Limpar arquivos de patches aposentados e redundantes" \
+      "Task Manager — Nettoyer les correctifs retirés et redondants" \
+      "Task Manager — Ausgemusterte & redundante Patch-Dateien bereinigen"
   echo
   for f in "${LEGACY_USER_FILES[@]}" "${LEGACY_SYS_FILES[@]}"; do
-    [[ -f $f || -L $f ]] && printf '  - %s\n' "$f"
+    [[ -f $f || -L $f ]] && printf '  - %s (retired)\n' "$f"
+  done
+  for f in "${REDUNDANT_USER_FILES[@]}" "${REDUNDANT_SYS_FILES[@]}"; do
+    [[ -f $f || -L $f ]] && printf '  - %s (now built into Omarchy)\n' "$f"
   done
 
-  if ! confirm "$(say "Remove these retired files? (+cpu / +nice and the plugin stay installed)" \
-                      "¿Quitar estos archivos retirados? (+cpu / +nice y el plugin siguen instalados)" \
-                      "Remover estes arquivos aposentados? (+cpu / +nice e o plugin continuam instalados)" \
-                      "Supprimer ces fichiers retirés ? (+cpu / +nice et le plugin restent installés)" \
-                      "Diese ausgemusterten Dateien entfernen? (+cpu / +nice und das Plugin bleiben installiert)")"; then
-    exit 0
+  if [[ ${TM_OS_NONINTERACTIVE:-0} != 1 ]]; then
+    if ! confirm "$(say "Remove these Task Manager files? (Omarchy's built-in drop-ins and the plugin stay intact)" \
+                        "¿Quitar estos archivos de Task Manager? (Los drop-ins oficiales de Omarchy y el plugin quedan intactos)" \
+                        "Remover estes arquivos do Task Manager? (Os drop-ins oficiais do Omarchy e o plugin ficam intactos)" \
+                        "Supprimer ces fichiers de Task Manager ? (Les drop-ins officiels d'Omarchy et le plugin restent intacts)" \
+                        "Diese Task-Manager-Dateien entfernen? (Omarchys eigene Drop-ins und das Plugin bleiben intakt)")"; then
+      exit 0
+    fi
   fi
 
-  remove_legacy_files
+  if (( LEGACY_COUNT > 0 )); then
+    remove_legacy_files
+  fi
+  if (( ${#REDUNDANT_USER_FILES[@]} > 0 )); then
+    rm -f "${REDUNDANT_USER_FILES[@]}"
+    if command -v systemctl >/dev/null 2>&1 && [[ -z $SYS_ROOT ]]; then
+      systemctl --user daemon-reload 2>/dev/null || true
+    fi
+  fi
+  if (( ${#REDUNDANT_SYS_FILES[@]} > 0 )); then
+    if [[ -z $SYS_ROOT ]]; then
+      sudo rm -f "${REDUNDANT_SYS_FILES[@]}"
+      sudo systemctl daemon-reload 2>/dev/null || true
+    else
+      rm -f "${REDUNDANT_SYS_FILES[@]}"
+    fi
+  fi
   echo
-  say "Done! Retired patch files were removed cleanly. Reboot once to return kernel/zram/io state fully to stock." \
-      "¡Listo! Los parches retirados se eliminaron limpiamente. Reinicia una vez para volver completamente al estado stock." \
-      "Pronto! Os patches aposentados foram removidos. Reinicie uma vez para retornar totalmente ao estado padrão." \
-      "Terminé ! Les correctifs retirés ont été supprimés. Redémarrez une fois pour revenir entièrement à l'état d'origine." \
-      "Fertig! Die ausgemusterten Patches wurden entfernt. Einmal neu starten, um den Standardzustand vollständig wiederherzustellen."
+  if (( LEGACY_COUNT > 0 )); then
+    say "Done! Retired and redundant patch files were removed cleanly. Reboot once to return kernel/zram/io state fully to stock." \
+        "¡Listo! Los parches retirados y redundantes se eliminaron limpiamente. Reinicia una vez para volver completamente al estado stock." \
+        "Pronto! Os patches aposentados e redundantes foram removidos. Reinicie uma vez para retornar totalmente ao estado padrão." \
+        "Terminé ! Les correctifs retirés et redondants ont été supprimés. Redémarrez une fois pour revenir entièrement à l'état d'origine." \
+        "Fertig! Die ausgemusterten und redundanten Patches wurden entfernt. Einmal neu starten, um den Standardzustand vollständig wiederherzustellen."
+  else
+    say "Done! Redundant backport files were removed cleanly — Omarchy's built-in drop-ins remain active." \
+        "¡Listo! Los archivos redundantes se eliminaron limpiamente — los drop-ins incluidos en Omarchy siguen activos." \
+        "Pronto! Os arquivos redundantes foram removidos — os drop-ins incluídos no Omarchy continuam ativos." \
+        "Terminé ! Les fichiers redondants ont été supprimés — les drop-ins inclus dans Omarchy restent actifs." \
+        "Fertig! Redundante Backport-Dateien entfernt — Omarchys integrierte Drop-ins bleiben aktiv."
+  fi
   exit 0
 fi
 

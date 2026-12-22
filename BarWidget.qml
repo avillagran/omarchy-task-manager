@@ -3264,7 +3264,7 @@ BarWidget {
     }
   }
 
-  // --- optional upstream-merged drop-ins (+cpu #22607, +nice #23096) -------
+  // --- upstream-merged PRs (+cpu #22607, +nice #23096, I/O sched #23302) ---
   // Read-only status runs without sudo when Settings opens; apply/cleanup/revert
   // open an interactive terminal via bin/task-manager-os-setup.sh (zero curl|sh).
   readonly property string osSetupPath: root.binDir + "/task-manager-os-setup.sh"
@@ -3273,16 +3273,48 @@ BarWidget {
   property int sysMissingCount: 0
   property int sysInstalledCount: 0
   property int sysLegacyCount: 0
+  property int sysRedundantCount: 0
   property int sysSuspendedCount: 0
   property bool sysNeedsReboot: false
   property bool sysPatchesLoaded: false
+  property bool upstreamCpuInOmarchy: false
+  property bool upstreamNiceInOmarchy: false
+  property bool upstreamIoSchedInOmarchy: false
+  readonly property var upstreamPrBadges: [
+    {
+      pr: 22607,
+      url: "https://github.com/omacom/omarchy/pull/22607",
+      titleKey: "upstreamCpuTitle",
+      descKey: "upstreamCpuDesc",
+      inOmarchy: root.upstreamCpuInOmarchy,
+      state: root.sysCpuState
+    },
+    {
+      pr: 23096,
+      url: "https://github.com/omacom/omarchy/pull/23096",
+      titleKey: "upstreamNiceTitle",
+      descKey: "upstreamNiceDesc",
+      inOmarchy: root.upstreamNiceInOmarchy,
+      state: root.sysNiceState
+    },
+    {
+      pr: 23302,
+      url: "https://github.com/omacom/omarchy/pull/23302",
+      titleKey: "upstreamIoTitle",
+      descKey: "upstreamIoDesc",
+      inOmarchy: root.upstreamIoSchedInOmarchy,
+      state: root.upstreamIoSchedInOmarchy ? "active" : "older"
+    }
+  ]
   // Opt-ins whose upstream PRs were closed (#22644 Blur X-Ray, #22832
-  // two-tier zram): state and whether this machine would benefit.
+  // two-tier zram): kept only for status & clean removal if still installed.
   property string closedXrayState: ""
   property bool closedXraySuggest: false
   property string closedZramState: ""
   property bool closedZramSuggest: false
   property string closedZramPrimary: ""
+  readonly property bool hasActiveClosedOptIn: root.closedXrayState === "on"
+                                               || ["active", "installed", "legacy"].indexOf(root.closedZramState) >= 0
   function sysPatchPrefix(st) {
     return st === "active" ? "✓ " : (st === "installed" ? "↻ " : "○ ")
   }
@@ -3330,8 +3362,13 @@ BarWidget {
           root.sysMissingCount = s.missing_count > 0 ? Math.floor(s.missing_count) : 0
           root.sysInstalledCount = s.tm_installed_count > 0 ? Math.floor(s.tm_installed_count) : 0
           root.sysLegacyCount = s.legacy_count > 0 ? Math.floor(s.legacy_count) : 0
+          root.sysRedundantCount = s.redundant_count > 0 ? Math.floor(s.redundant_count) : 0
           root.sysSuspendedCount = s.suspended_count > 0 ? Math.floor(s.suspended_count) : 0
           root.sysNeedsReboot = s.needs_reboot === true
+          var u = (s.upstream && typeof s.upstream === "object") ? s.upstream : {}
+          root.upstreamCpuInOmarchy = !!(u.cpu && u.cpu.in_omarchy === true)
+          root.upstreamNiceInOmarchy = !!(u.nice && u.nice.in_omarchy === true)
+          root.upstreamIoSchedInOmarchy = !!(u.io_sched && u.io_sched.in_omarchy === true)
           var c = (s.closed && typeof s.closed === "object") ? s.closed : {}
           var cx = (c.xray && typeof c.xray === "object") ? c.xray : {}
           var cz = (c.zram_tier && typeof c.zram_tier === "object") ? c.zram_tier : {}
@@ -6057,37 +6094,150 @@ BarWidget {
                 }
               }
 
+              // Upstream-merged PR badges: showcases Task Manager improvements
+              // that now ship in Omarchy by default, with clickable GitHub PR links.
               PrefCard {
+                id: upstreamBadgesCard
                 visible: root.sysPatchesLoaded && root.launcherPathSafe
-                title: root.tr("sysPatchesTitle")
-                hint: root.tr("sysPatchesHint")
+                accentTitle: true
+                title: "★ " + root.tr("upstreamCardTitle")
+                hint: root.tr("upstreamCardHint")
 
-                Flow {
+                Text {
+                  textFormat: Text.PlainText
                   width: parent.width
-                  spacing: Style.space(4)
-                  Pill {
-                    visible: root.sysCpuState !== "" && root.sysCpuState !== "na"
-                    label: root.sysPatchPrefix(root.sysCpuState) + "+cpu"
-                    tint: root.sysPatchTint(root.sysCpuState)
-                  }
-                  Pill {
-                    visible: root.sysNiceState !== "" && root.sysNiceState !== "na"
-                    label: root.sysPatchPrefix(root.sysNiceState) + "+nice"
-                    tint: root.sysPatchTint(root.sysNiceState)
+                  text: root.tr("upstreamCardDesc")
+                  color: root.dimText(0.68)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                  wrapMode: Text.WordWrap
+                }
+
+                Column {
+                  width: parent.width
+                  spacing: Style.space(5)
+
+                  Repeater {
+                    model: root.upstreamPrBadges
+                    delegate: Rectangle {
+                      id: prBadgeRow
+                      required property var modelData
+                      readonly property bool shipped: modelData.inOmarchy === true
+                      readonly property bool activeBackport: !shipped && modelData.state === "active"
+                      readonly property bool needsReboot: !shipped && modelData.state === "installed"
+                      width: parent ? parent.width : 0
+                      implicitHeight: prRowLay.implicitHeight + 10
+                      height: implicitHeight
+                      radius: Math.max(0, Style.cornerRadius - 4)
+                      color: prRowMa.containsMouse
+                             ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.13)
+                             : (shipped
+                                ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.06)
+                                : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.03))
+                      border.width: 1
+                      border.color: prRowMa.containsMouse
+                                    ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.45)
+                                    : (shipped
+                                       ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22)
+                                       : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.10))
+
+                      RowLayout {
+                        id: prRowLay
+                        x: Style.space(6)
+                        y: 5
+                        width: parent.width - Style.space(12)
+                        spacing: Style.space(6)
+
+                        // Star + clickable PR# pill
+                        Rectangle {
+                          Layout.alignment: Qt.AlignVCenter
+                          implicitWidth: prPillText.implicitWidth + 12
+                          implicitHeight: 20
+                          radius: 4
+                          color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b,
+                                         prRowMa.containsMouse ? 0.28 : (prBadgeRow.shipped ? 0.18 : 0.10))
+                          border.width: 1
+                          border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b,
+                                                prBadgeRow.shipped ? 0.55 : 0.28)
+                          Text {
+                            id: prPillText
+                            textFormat: Text.PlainText
+                            anchors.centerIn: parent
+                            text: "★ #" + modelData.pr + " ↗"
+                            color: prBadgeRow.shipped ? Color.accent : Color.popups.text
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption - 1
+                            font.bold: true
+                          }
+                        }
+
+                        Column {
+                          Layout.fillWidth: true
+                          Layout.alignment: Qt.AlignVCenter
+                          spacing: 1
+                          Text {
+                            textFormat: Text.PlainText
+                            width: parent.width
+                            text: root.tr(modelData.titleKey)
+                            color: Color.popups.text
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                            elide: Text.ElideRight
+                          }
+                          Text {
+                            textFormat: Text.PlainText
+                            width: parent.width
+                            text: root.tr(modelData.descKey)
+                            color: root.dimText(0.62)
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption - 1
+                            wrapMode: Text.WordWrap
+                          }
+                        }
+
+                        Pill {
+                          Layout.alignment: Qt.AlignVCenter
+                          label: prBadgeRow.shipped
+                                 ? ("★ " + root.tr("upstreamStateDefault"))
+                                 : prBadgeRow.activeBackport
+                                   ? ("✓ " + root.tr("upstreamStateBackport"))
+                                   : prBadgeRow.needsReboot
+                                     ? ("↻ " + root.tr("closedReboot"))
+                                     : ("○ " + root.tr("upstreamStateOlder"))
+                          tint: (prBadgeRow.shipped || prBadgeRow.activeBackport)
+                                ? Color.accent
+                                : (prBadgeRow.needsReboot ? Color.warning : root.dimText(0.55))
+                        }
+                      }
+
+                      MouseArea {
+                        id: prRowMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Qt.openUrlExternally(modelData.url)
+                      }
+                    }
                   }
                 }
 
+                // Cleanup row: shown ONLY when redundant or retired TM files exist on disk.
                 PrefRow {
-                  visible: root.sysLegacyCount > 0
-                  title: root.trFmt("sysPatchesLegacy", root.sysLegacyCount)
+                  visible: (root.sysLegacyCount + root.sysRedundantCount) > 0
+                  title: root.trFmt("upstreamCleanupHint", root.sysLegacyCount + root.sysRedundantCount)
                   Chip {
-                    label: root.tr("sysPatchesCleanup")
+                    label: root.tr("upstreamCleanupBtn")
                     active: true
                     onClicked: root.runOsSetup("cleanup")
                   }
                 }
 
+                // Older Omarchy backport / revert row: hidden completely once Omarchy
+                // ships the drop-ins natively and no redundant TM copies remain.
                 PrefRow {
+                  visible: root.sysMissingCount > 0
+                           || (root.sysInstalledCount > 0 && root.sysLegacyCount === 0 && root.sysRedundantCount === 0)
                   title: root.sysMissingCount > 0
                          ? root.trFmt("sysPatchesMissing", root.sysMissingCount)
                          : (root.sysNeedsReboot
@@ -6107,102 +6257,32 @@ BarWidget {
                 }
               }
 
-              // Opt-ins whose upstream PRs were closed: kept here as explicit
-              // choices, marked with their PR number, and suggested only when
-              // this machine would benefit.
+              // Clean removal card for legacy closed-upstream opt-ins (#22644 / #22832):
+              // completely hidden unless one of them is currently active on this machine.
               PrefCard {
-                visible: root.sysPatchesLoaded && root.launcherPathSafe
-                         && (root.closedXrayState !== "" || root.closedZramState !== "")
+                visible: root.sysPatchesLoaded && root.launcherPathSafe && root.hasActiveClosedOptIn
                 title: root.tr("closedTitle")
                 hint: root.tr("closedHint")
 
-                Column {
-                  width: parent.width
-                  spacing: Style.space(3)
-                  visible: root.closedXrayState !== ""
-                  Flow {
-                    width: parent.width
-                    spacing: Style.space(4)
-                    Pill { label: root.trFmt("closedBadge", 22644); tint: Color.warning }
-                    Pill {
-                      visible: root.closedXraySuggest
-                      label: root.tr("closedSuggest")
-                      tint: Color.accent
-                    }
-                    Pill {
-                      visible: root.closedXrayState === "on"
-                      label: "✓ " + root.tr("closedActive")
-                      tint: Color.accent
-                    }
-                  }
-                  PrefRow {
-                    title: root.tr("closedXray")
-                    desc: root.tr("closedXrayDesc")
-                    Chip {
-                      label: root.closedXrayState === "on" ? root.tr("remove") : root.tr("apply")
-                      active: root.closedXrayState !== "on"
-                      onClicked: root.configure("xray", root.closedXrayState === "on" ? "remove" : "apply")
-                    }
+                PrefRow {
+                  visible: root.closedXrayState === "on"
+                  title: root.tr("closedXray") + " (#22644)"
+                  desc: root.tr("closedXrayDesc")
+                  Chip {
+                    label: root.tr("remove")
+                    onClicked: root.configure("xray", "remove")
                   }
                 }
 
-                Rectangle {
-                  visible: root.closedXrayState !== "" && root.closedZramState !== ""
-                  width: parent.width
-                  height: 1
-                  color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.10)
-                }
-
-                Column {
-                  width: parent.width
-                  spacing: Style.space(3)
-                  visible: root.closedZramState !== ""
-                  Flow {
-                    width: parent.width
-                    spacing: Style.space(4)
-                    Pill { label: root.trFmt("closedBadge", 22832); tint: Color.warning }
-                    Pill {
-                      visible: root.closedZramSuggest
-                      label: root.tr("closedSuggest")
-                      tint: Color.accent
-                    }
-                    Pill {
-                      visible: root.closedZramState === "active"
-                      label: "✓ " + root.tr("closedActive")
-                      tint: Color.accent
-                    }
-                    Pill {
-                      visible: root.closedZramState === "legacy"
-                      label: "✓ " + root.tr("closedLegacy")
-                      tint: Color.accent
-                    }
-                    Pill {
-                      visible: root.closedZramState === "installed"
-                      label: "↻ " + root.tr("closedReboot")
-                      tint: Color.warning
-                    }
-                  }
-                  PrefRow {
-                    title: root.tr("closedZram")
-                    desc: root.closedZramState === "na"
-                          ? root.tr("closedZramNa")
-                          : root.closedZramState === "legacy"
-                          ? root.tr("closedZramLegacy")
-                          : (!root.closedZramSuggest && root.closedZramState === "missing")
-                            ? root.trFmt("closedZramNoGain", root.closedZramPrimary || "zstd")
-                            : root.trFmt("closedZramDesc", root.closedZramPrimary || "lzo-rle")
-                    Chip {
-                      visible: ["active", "installed", "legacy"].indexOf(root.closedZramState) >= 0
-                      label: root.tr("remove")
-                      onClicked: root.runOsSetup("zram-remove")
-                    }
-                    Chip {
-                      visible: (root.closedZramState === "missing" && root.closedZramPrimary !== "zstd")
-                               || root.closedZramState === "legacy"
-                      label: root.closedZramState === "legacy" ? root.tr("closedMigrate") : root.tr("apply")
-                      active: true
-                      onClicked: root.runOsSetup("zram-apply")
-                    }
+                PrefRow {
+                  visible: ["active", "installed", "legacy"].indexOf(root.closedZramState) >= 0
+                  title: root.tr("closedZram") + " (#22832)"
+                  desc: root.closedZramState === "legacy"
+                        ? root.tr("closedZramLegacy")
+                        : root.trFmt("closedZramDesc", root.closedZramPrimary || "lzo-rle")
+                  Chip {
+                    label: root.tr("remove")
+                    onClicked: root.runOsSetup("zram-remove")
                   }
                 }
               }

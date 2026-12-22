@@ -318,6 +318,73 @@ class TestOsSetup(unittest.TestCase):
             self.assertEqual(st2["tm_installed_count"], 3)
             self.assertEqual(st2["suspended_count"], 0)
 
+    def test_upstream_badges_and_redundant_cleanup_preserve_official_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xdg = root / "xdg"
+            sys_root = root / "sysroot"
+
+            # Official Omarchy upstream files (#22607, #23096, #23302)
+            up_cpu = sys_root / "etc" / "systemd" / "user" / "app-.scope.d" / "10-omarchy.conf"
+            up_cpu.parent.mkdir(parents=True)
+            up_cpu.write_text("[Scope]\nCPUWeight=100\n", encoding="utf-8")
+
+            up_nice = sys_root / "etc" / "systemd" / "system" / "user@.service.d" / "28-omarchy-nice.conf"
+            up_nice.parent.mkdir(parents=True)
+            up_nice.write_text("[Service]\nLimitNICE=20\n", encoding="utf-8")
+
+            up_io = sys_root / "etc" / "udev" / "rules.d" / "60-omarchy-io-scheduler.rules"
+            up_io.parent.mkdir(parents=True)
+            up_io.write_text(
+                'ACTION=="add|change", KERNEL=="sd[a-z]*|vd[a-z]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="kyber"\n',
+                encoding="utf-8",
+            )
+
+            # Redundant local Task Manager duplicates
+            tm_cpu = xdg / "systemd" / "user" / "app-.scope.d" / "10-omarchy-cpu.conf"
+            tm_cpu.parent.mkdir(parents=True)
+            tm_cpu.write_text("[Scope]\nCPUWeight=100\n", encoding="utf-8")
+
+            tm_nice = sys_root / "etc" / "systemd" / "system" / "user@.service.d" / "28-omarchy-tm-nice.conf"
+            tm_nice.write_text("[Service]\nLimitNICE=20\n", encoding="utf-8")
+
+            limits = root / "limits"
+            limits.write_text("Max nice priority         20                   20                   \n", encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "XDG_CONFIG_HOME": str(xdg),
+                "TM_OS_SYS_ROOT": str(sys_root),
+                "TM_OS_PROC_LIMITS": str(limits),
+                "TM_OS_NONINTERACTIVE": "1",
+            }
+            st0 = run_status(env)
+            self.assertTrue(st0["upstream"]["cpu"]["in_omarchy"])
+            self.assertEqual(st0["upstream"]["cpu"]["pr"], 22607)
+            self.assertTrue(st0["upstream"]["nice"]["in_omarchy"])
+            self.assertEqual(st0["upstream"]["nice"]["pr"], 23096)
+            self.assertTrue(st0["upstream"]["io_sched"]["in_omarchy"])
+            self.assertEqual(st0["upstream"]["io_sched"]["pr"], 23302)
+            self.assertEqual(st0["redundant_count"], 2)
+            self.assertEqual(st0["legacy_count"], 0)
+
+            r = subprocess.run([str(OS_SETUP), "cleanup"], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            # Redundant TM copies removed; official Omarchy files untouched
+            self.assertFalse(tm_cpu.exists())
+            self.assertFalse(tm_nice.exists())
+            self.assertTrue(up_cpu.exists())
+            self.assertTrue(up_nice.exists())
+            self.assertTrue(up_io.exists())
+
+            st1 = run_status(env)
+            self.assertEqual(st1["redundant_count"], 0)
+            self.assertEqual(st1["tm_installed_count"], 0)
+            self.assertEqual(st1["missing_count"], 0)
+            self.assertTrue(st1["upstream"]["cpu"]["in_omarchy"])
+            self.assertTrue(st1["upstream"]["nice"]["in_omarchy"])
+            self.assertTrue(st1["upstream"]["io_sched"]["in_omarchy"])
+
 
 if __name__ == "__main__":
     unittest.main()
