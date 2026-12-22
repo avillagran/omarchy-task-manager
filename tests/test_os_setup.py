@@ -46,7 +46,8 @@ class TestOsSetup(unittest.TestCase):
             )
             self.assertEqual(st["cpu"], "missing")
             self.assertEqual(st["nice"], "missing")
-            self.assertEqual(st["missing_count"], 2)
+            self.assertEqual(st["io_sched"], "missing")
+            self.assertEqual(st["missing_count"], 3)
             self.assertEqual(st["tm_installed_count"], 0)
             self.assertEqual(st["legacy_count"], 0)
             self.assertFalse(st["needs_reboot"])
@@ -92,7 +93,8 @@ class TestOsSetup(unittest.TestCase):
             )
             self.assertEqual(st["cpu"], "active")
             self.assertEqual(st["nice"], "installed")
-            self.assertEqual(st["missing_count"], 0)
+            self.assertEqual(st["io_sched"], "missing")
+            self.assertEqual(st["missing_count"], 1)
             self.assertEqual(st["legacy_count"], 3)
             self.assertEqual(st["tm_installed_count"], 5)
             self.assertTrue(st["needs_reboot"])
@@ -111,6 +113,11 @@ class TestOsSetup(unittest.TestCase):
             (sys_root / "usr" / "lib" / "systemd" / "system" / "user@.service.d" / "28-omarchy-nice.conf").write_text(
                 "[Service]\nLimitNICE=20\n", encoding="utf-8"
             )
+            (sys_root / "etc" / "udev" / "rules.d").mkdir(parents=True)
+            (sys_root / "etc" / "udev" / "rules.d" / "60-omarchy-io-scheduler.rules").write_text(
+                'ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="kyber"\n',
+                encoding="utf-8",
+            )
             limits = root / "limits"
             limits.write_text(
                 "Max nice priority         20                   20                   \n",
@@ -126,6 +133,7 @@ class TestOsSetup(unittest.TestCase):
             )
             self.assertEqual(st["cpu"], "active")
             self.assertEqual(st["nice"], "active")
+            self.assertEqual(st["io_sched"], "active")
             self.assertEqual(st["missing_count"], 0)
             self.assertEqual(st["legacy_count"], 0)
             self.assertEqual(st["tm_installed_count"], 0)
@@ -219,7 +227,7 @@ class TestOsSetup(unittest.TestCase):
         st = self._closed_status(zram=algos, files=[legacy], recomp=real_recomp)["closed"]["zram_tier"]
         self.assertEqual((st["state"], st["suggest"]), ("legacy", False))
         # Optional opt-ins never count as missing upstream drop-ins.
-        self.assertEqual(full["missing_count"], 2)
+        self.assertEqual(full["missing_count"], 3)
 
     def test_closed_upstream_xray_state_and_suggestion(self):
         st = self._closed_status()["closed"]["xray"]
@@ -384,6 +392,65 @@ class TestOsSetup(unittest.TestCase):
             self.assertTrue(st1["upstream"]["cpu"]["in_omarchy"])
             self.assertTrue(st1["upstream"]["nice"]["in_omarchy"])
             self.assertTrue(st1["upstream"]["io_sched"]["in_omarchy"])
+
+    def test_apply_backports_all_three_on_older_omarchy_then_cleans_up_after_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xdg = root / "xdg"
+            xdg.mkdir()
+            sys_root = root / "sysroot"
+            sys_root.mkdir()
+            limits = root / "limits"
+            limits.write_text("Max nice priority         0                    0                    \n", encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "XDG_CONFIG_HOME": str(xdg),
+                "TM_OS_SYS_ROOT": str(sys_root),
+                "TM_OS_PROC_LIMITS": str(limits),
+                "TM_OS_NONINTERACTIVE": "1",
+            }
+            st0 = run_status(env)
+            self.assertEqual(st0["missing_count"], 3)
+            self.assertFalse(st0["upstream"]["io_sched"]["in_omarchy"])
+
+            r = subprocess.run([str(OS_SETUP), "apply"], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+            st1 = run_status(env)
+            self.assertEqual(st1["missing_count"], 0)
+            self.assertEqual(st1["cpu"], "active")
+            self.assertEqual(st1["nice"], "installed")
+            self.assertEqual(st1["io_sched"], "active")
+            self.assertEqual(st1["tm_installed_count"], 3)
+            self.assertEqual(st1["redundant_count"], 0)
+            self.assertFalse(st1["upstream"]["io_sched"]["in_omarchy"])
+
+            # Simulate user upgrading Omarchy so official upstream files land
+            up_cpu = sys_root / "etc" / "systemd" / "user" / "app-.scope.d" / "10-omarchy.conf"
+            up_cpu.parent.mkdir(parents=True, exist_ok=True)
+            up_cpu.write_text("[Scope]\nCPUWeight=100\n", encoding="utf-8")
+            up_nice = sys_root / "etc" / "systemd" / "system" / "user@.service.d" / "28-omarchy-nice.conf"
+            up_nice.parent.mkdir(parents=True, exist_ok=True)
+            up_nice.write_text("[Service]\nLimitNICE=20\n", encoding="utf-8")
+            up_io = sys_root / "etc" / "udev" / "rules.d" / "60-omarchy-io-scheduler.rules"
+            up_io.parent.mkdir(parents=True, exist_ok=True)
+            up_io.write_text(
+                'ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="kyber"\n',
+                encoding="utf-8",
+            )
+
+            st2 = run_status(env)
+            self.assertEqual(st2["redundant_count"], 3)
+            self.assertTrue(st2["upstream"]["io_sched"]["in_omarchy"])
+
+            rc = subprocess.run([str(OS_SETUP), "cleanup"], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+            st3 = run_status(env)
+            self.assertEqual(st3["redundant_count"], 0)
+            self.assertEqual(st3["tm_installed_count"], 0)
+            self.assertEqual(st3["missing_count"], 0)
+            self.assertTrue(up_io.exists())
 
 
 if __name__ == "__main__":

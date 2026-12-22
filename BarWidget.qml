@@ -3270,6 +3270,7 @@ BarWidget {
   readonly property string osSetupPath: root.binDir + "/task-manager-os-setup.sh"
   property string sysCpuState: ""
   property string sysNiceState: ""
+  property string sysIoSchedState: ""
   property int sysMissingCount: 0
   property int sysInstalledCount: 0
   property int sysLegacyCount: 0
@@ -3303,18 +3304,20 @@ BarWidget {
       titleKey: "upstreamIoTitle",
       descKey: "upstreamIoDesc",
       inOmarchy: root.upstreamIoSchedInOmarchy,
-      state: root.upstreamIoSchedInOmarchy ? "active" : "older"
+      state: root.sysIoSchedState
     }
   ]
   // Opt-ins whose upstream PRs were closed (#22644 Blur X-Ray, #22832
-  // two-tier zram): kept only for status & clean removal if still installed.
+  // two-tier zram): shown only when recommended on this machine or installed.
   property string closedXrayState: ""
   property bool closedXraySuggest: false
   property string closedZramState: ""
   property bool closedZramSuggest: false
   property string closedZramPrimary: ""
-  readonly property bool hasActiveClosedOptIn: root.closedXrayState === "on"
-                                               || ["active", "installed", "legacy"].indexOf(root.closedZramState) >= 0
+  readonly property bool showClosedXray: root.closedXrayState === "on" || root.closedXraySuggest
+  readonly property bool showClosedZram: ["active", "installed", "legacy"].indexOf(root.closedZramState) >= 0
+                                         || root.closedZramSuggest
+  readonly property bool showClosedCard: root.showClosedXray || root.showClosedZram
   function sysPatchPrefix(st) {
     return st === "active" ? "✓ " : (st === "installed" ? "↻ " : "○ ")
   }
@@ -3359,6 +3362,7 @@ BarWidget {
           var s = JSON.parse(root.clip(text, 4096) || "{}")
           root.sysCpuState = typeof s.cpu === "string" ? s.cpu : ""
           root.sysNiceState = typeof s.nice === "string" ? s.nice : ""
+          root.sysIoSchedState = typeof s.io_sched === "string" ? s.io_sched : ""
           root.sysMissingCount = s.missing_count > 0 ? Math.floor(s.missing_count) : 0
           root.sysInstalledCount = s.tm_installed_count > 0 ? Math.floor(s.tm_installed_count) : 0
           root.sysLegacyCount = s.legacy_count > 0 ? Math.floor(s.legacy_count) : 0
@@ -6257,32 +6261,147 @@ BarWidget {
                 }
               }
 
-              // Clean removal card for legacy closed-upstream opt-ins (#22644 / #22832):
-              // completely hidden unless one of them is currently active on this machine.
+              // Optional closed-upstream tweaks (#22644 Blur X-Ray / #22832 two-tier
+              // zram): completely hidden on machines where neither helps and neither
+              // is installed, and shown with Apply/Remove only where genuinely useful.
               PrefCard {
-                visible: root.sysPatchesLoaded && root.launcherPathSafe && root.hasActiveClosedOptIn
+                visible: root.sysPatchesLoaded && root.launcherPathSafe && root.showClosedCard
                 title: root.tr("closedTitle")
                 hint: root.tr("closedHint")
 
-                PrefRow {
-                  visible: root.closedXrayState === "on"
-                  title: root.tr("closedXray") + " (#22644)"
-                  desc: root.tr("closedXrayDesc")
-                  Chip {
-                    label: root.tr("remove")
-                    onClicked: root.configure("xray", "remove")
+                Column {
+                  width: parent.width
+                  spacing: Style.space(3)
+                  visible: root.showClosedXray
+                  Flow {
+                    width: parent.width
+                    spacing: Style.space(4)
+                    Rectangle {
+                      implicitWidth: xrayPrLbl.implicitWidth + 10
+                      implicitHeight: 18
+                      radius: 4
+                      color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b,
+                                     xrayPrMa.containsMouse ? 0.24 : 0.14)
+                      border.width: 1
+                      border.color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.45)
+                      Text {
+                        id: xrayPrLbl
+                        textFormat: Text.PlainText
+                        anchors.centerIn: parent
+                        text: root.trFmt("closedBadge", 22644) + " ↗"
+                        color: Color.warning
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption - 1
+                        font.bold: true
+                      }
+                      MouseArea {
+                        id: xrayPrMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Qt.openUrlExternally("https://github.com/omacom/omarchy/pull/22644")
+                      }
+                    }
+                    Pill {
+                      visible: root.closedXraySuggest
+                      label: root.tr("closedSuggest")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedXrayState === "on"
+                      label: "✓ " + root.tr("closedActive")
+                      tint: Color.accent
+                    }
+                  }
+                  PrefRow {
+                    title: root.tr("closedXray")
+                    desc: root.tr("closedXrayDesc")
+                    Chip {
+                      label: root.closedXrayState === "on" ? root.tr("remove") : root.tr("apply")
+                      active: root.closedXrayState !== "on"
+                      onClicked: root.configure("xray", root.closedXrayState === "on" ? "remove" : "apply")
+                    }
                   }
                 }
 
-                PrefRow {
-                  visible: ["active", "installed", "legacy"].indexOf(root.closedZramState) >= 0
-                  title: root.tr("closedZram") + " (#22832)"
-                  desc: root.closedZramState === "legacy"
-                        ? root.tr("closedZramLegacy")
-                        : root.trFmt("closedZramDesc", root.closedZramPrimary || "lzo-rle")
-                  Chip {
-                    label: root.tr("remove")
-                    onClicked: root.runOsSetup("zram-remove")
+                Rectangle {
+                  visible: root.showClosedXray && root.showClosedZram
+                  width: parent.width
+                  height: 1
+                  color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.10)
+                }
+
+                Column {
+                  width: parent.width
+                  spacing: Style.space(3)
+                  visible: root.showClosedZram
+                  Flow {
+                    width: parent.width
+                    spacing: Style.space(4)
+                    Rectangle {
+                      implicitWidth: zramPrLbl.implicitWidth + 10
+                      implicitHeight: 18
+                      radius: 4
+                      color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b,
+                                     zramPrMa.containsMouse ? 0.24 : 0.14)
+                      border.width: 1
+                      border.color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.45)
+                      Text {
+                        id: zramPrLbl
+                        textFormat: Text.PlainText
+                        anchors.centerIn: parent
+                        text: root.trFmt("closedBadge", 22832) + " ↗"
+                        color: Color.warning
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption - 1
+                        font.bold: true
+                      }
+                      MouseArea {
+                        id: zramPrMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Qt.openUrlExternally("https://github.com/omacom/omarchy/pull/22832")
+                      }
+                    }
+                    Pill {
+                      visible: root.closedZramSuggest
+                      label: root.tr("closedSuggest")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedZramState === "active"
+                      label: "✓ " + root.tr("closedActive")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedZramState === "legacy"
+                      label: "✓ " + root.tr("closedLegacy")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedZramState === "installed"
+                      label: "↻ " + root.tr("closedReboot")
+                      tint: Color.warning
+                    }
+                  }
+                  PrefRow {
+                    title: root.tr("closedZram")
+                    desc: root.closedZramState === "legacy"
+                          ? root.tr("closedZramLegacy")
+                          : root.trFmt("closedZramDesc", root.closedZramPrimary || "lzo-rle")
+                    Chip {
+                      visible: ["active", "installed", "legacy"].indexOf(root.closedZramState) >= 0
+                      label: root.tr("remove")
+                      onClicked: root.runOsSetup("zram-remove")
+                    }
+                    Chip {
+                      visible: (root.closedZramState === "missing" && root.closedZramPrimary !== "zstd")
+                               || root.closedZramState === "legacy"
+                      label: root.closedZramState === "legacy" ? root.tr("closedMigrate") : root.tr("apply")
+                      active: true
+                      onClicked: root.runOsSetup("zram-apply")
+                    }
                   }
                 }
               }

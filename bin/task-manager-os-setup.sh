@@ -53,8 +53,9 @@ UPSTREAM_SYS_NICE_LIB="${SYS_ROOT}/usr/lib/systemd/system/user@.service.d/28-oma
 UPSTREAM_IO_SCHED_ETC="${SYS_ROOT}/etc/udev/rules.d/60-omarchy-io-scheduler.rules"
 UPSTREAM_IO_SCHED_LIB="${SYS_ROOT}/usr/lib/udev/rules.d/60-omarchy-io-scheduler.rules"
 
-# Active Task Manager backport drop-ins (only for installs predating #22607 / #23096)
+# Active Task Manager backport drop-ins (only for installs predating #22607 / #23096 / #23302)
 SYS_NICE_CONF="${SYS_ROOT}/etc/systemd/system/user@.service.d/28-omarchy-tm-nice.conf"
+SYS_IO_SCHED_CONF="${SYS_ROOT}/etc/udev/rules.d/60-omarchy-tm-io-scheduler.rules"
 
 # Retired v0.9.x legacy patch files — NEVER installed anymore; kept ONLY for
 # detection (legacy_count) and clean removal via `cleanup` / `revert`.
@@ -153,9 +154,14 @@ detect_status() {
     fi
   done
   UPSTREAM_IO_SCHED_IN_OMARCHY=$( (( upstream_io_sched )) && echo true || echo false )
+  if (( upstream_io_sched )) || [[ -f $SYS_IO_SCHED_CONF ]]; then
+    ST_IO_SCHED="active"
+  else
+    ST_IO_SCHED="missing"
+  fi
 
   MISSING_COUNT=0
-  for s in "$ST_CPU" "$ST_NICE"; do
+  for s in "$ST_CPU" "$ST_NICE" "$ST_IO_SCHED"; do
     [[ $s == "missing" ]] && MISSING_COUNT=$((MISSING_COUNT + 1))
   done
 
@@ -175,10 +181,13 @@ detect_status() {
   if (( upstream_nice )); then
     [[ -f $SYS_NICE_CONF ]] && REDUNDANT_SYS_FILES+=("$SYS_NICE_CONF")
   fi
+  if (( upstream_io_sched )); then
+    [[ -f $SYS_IO_SCHED_CONF ]] && REDUNDANT_SYS_FILES+=("$SYS_IO_SCHED_CONF")
+  fi
   REDUNDANT_COUNT=$(( ${#REDUNDANT_USER_FILES[@]} + ${#REDUNDANT_SYS_FILES[@]} ))
 
   TM_INSTALLED_COUNT=$LEGACY_COUNT
-  for f in "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "$SYS_NICE_CONF"; do
+  for f in "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "$SYS_NICE_CONF" "$SYS_IO_SCHED_CONF"; do
     [[ -f $f ]] && TM_INSTALLED_COUNT=$((TM_INSTALLED_COUNT + 1))
   done
 
@@ -262,8 +271,8 @@ detect_status() {
 detect_status
 
 if [[ $action == "status" ]]; then
-  printf '{"cpu":"%s","nice":"%s","missing_count":%d,"tm_installed_count":%d,"legacy_count":%d,"redundant_count":%d,"suspended_count":%d,"needs_reboot":%s,' \
-    "$ST_CPU" "$ST_NICE" "$MISSING_COUNT" "$TM_INSTALLED_COUNT" "$LEGACY_COUNT" "$REDUNDANT_COUNT" "$SUSPENDED_COUNT" "$NEEDS_REBOOT"
+  printf '{"cpu":"%s","nice":"%s","io_sched":"%s","missing_count":%d,"tm_installed_count":%d,"legacy_count":%d,"redundant_count":%d,"suspended_count":%d,"needs_reboot":%s,' \
+    "$ST_CPU" "$ST_NICE" "$ST_IO_SCHED" "$MISSING_COUNT" "$TM_INSTALLED_COUNT" "$LEGACY_COUNT" "$REDUNDANT_COUNT" "$SUSPENDED_COUNT" "$NEEDS_REBOOT"
   printf '"upstream":{"cpu":{"pr":22607,"in_omarchy":%s},"nice":{"pr":23096,"in_omarchy":%s},"io_sched":{"pr":23302,"in_omarchy":%s}},' \
     "$UPSTREAM_CPU_IN_OMARCHY" "$UPSTREAM_NICE_IN_OMARCHY" "$UPSTREAM_IO_SCHED_IN_OMARCHY"
   printf '"closed":{"xray":{"pr":22644,"state":"%s","suggest":%s},"zram_tier":{"pr":22832,"state":"%s","suggest":%s,"primary":"%s"}}}\n' \
@@ -567,6 +576,7 @@ if [[ $action == "cleanup" ]]; then
     if [[ -z $SYS_ROOT ]]; then
       sudo rm -f "${REDUNDANT_SYS_FILES[@]}"
       sudo systemctl daemon-reload 2>/dev/null || true
+      sudo udevadm control --reload-rules 2>/dev/null || true
     else
       rm -f "${REDUNDANT_SYS_FILES[@]}"
     fi
@@ -604,7 +614,7 @@ if [[ $action == "revert" ]]; then
       "Task Manager — Annuler tous les drop-ins de Task Manager" \
       "Task Manager — Alle System-Drop-ins von Task Manager entfernen"
   echo
-  for f in "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "$SYS_NICE_CONF" "${ZRAM_TIER_FILES[@]}" "${LEGACY_USER_FILES[@]}" "${LEGACY_SYS_FILES[@]}"; do
+  for f in "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "$SYS_NICE_CONF" "$SYS_IO_SCHED_CONF" "${ZRAM_TIER_FILES[@]}" "${LEGACY_USER_FILES[@]}" "${LEGACY_SYS_FILES[@]}"; do
     [[ -f $f || -L $f ]] && printf '  - %s\n' "$f"
   done
 
@@ -619,9 +629,10 @@ if [[ $action == "revert" ]]; then
   rm -f "$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF"
   remove_zram_tier
   remove_legacy_files
-  if [[ -f $SYS_NICE_CONF ]]; then
-    sudo rm -f "$SYS_NICE_CONF"
+  if [[ -f $SYS_NICE_CONF || -f $SYS_IO_SCHED_CONF ]]; then
+    sudo rm -f "$SYS_NICE_CONF" "$SYS_IO_SCHED_CONF"
     sudo systemctl daemon-reload 2>/dev/null || true
+    sudo udevadm control --reload-rules 2>/dev/null || true
   fi
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload 2>/dev/null || true
@@ -646,7 +657,7 @@ fi
 # === action == "suspend" (reversible stash of ALL Task Manager patches) =====
 if [[ $action == "suspend" ]]; then
   ALL_USER_CANDS=("$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "${LEGACY_USER_FILES[@]}")
-  ALL_SYS_CANDS=("$SYS_NICE_CONF" "${ZRAM_TIER_FILES[@]}" "${LEGACY_SYS_FILES[@]}")
+  ALL_SYS_CANDS=("$SYS_NICE_CONF" "$SYS_IO_SCHED_CONF" "${ZRAM_TIER_FILES[@]}" "${LEGACY_SYS_FILES[@]}")
   FOUND_USER=()
   FOUND_SYS=()
   for f in "${ALL_USER_CANDS[@]}"; do
@@ -742,6 +753,7 @@ if [[ $action == "suspend" ]]; then
     fi
     if [[ -z $SYS_ROOT ]] && command -v systemctl >/dev/null 2>&1; then
       "${SUDO_CMD[@]}" systemctl daemon-reload 2>/dev/null || true
+      "${SUDO_CMD[@]}" udevadm control --reload-rules 2>/dev/null || true
     fi
   fi
 
@@ -832,6 +844,7 @@ if [[ $action == "restore" ]]; then
     done < "$SYS_STASH_DIR/manifest.sys"
     if [[ -z $SYS_ROOT ]] && command -v systemctl >/dev/null 2>&1; then
       "${SUDO_CMD[@]}" systemctl daemon-reload 2>/dev/null || true
+      "${SUDO_CMD[@]}" udevadm control --reload-rules 2>/dev/null || true
       if [[ -f $SYS_STASH_DIR/units.sys ]]; then
         while IFS= read -r unit; do
           [[ -n $unit ]] || continue
@@ -861,11 +874,11 @@ fi
 
 # === action == "apply" ======================================================
 if (( MISSING_COUNT == 0 )); then
-  say "All upstream-merged drop-ins (+cpu, +nice) are already active." \
-      "Todos los drop-ins ya fusionados upstream (+cpu, +nice) ya están activos." \
-      "Todos os drop-ins já mesclados upstream (+cpu, +nice) já estão ativos." \
-      "Tous les drop-ins fusionnés en amont (+cpu, +nice) sont déjà actifs." \
-      "Alle Upstream-Drop-ins (+cpu, +nice) sind bereits aktiv."
+  say "All upstream-merged drop-ins (+cpu, +nice, I/O scheduler) are already active." \
+      "Todos los drop-ins ya fusionados upstream (+cpu, +nice, I/O scheduler) ya están activos." \
+      "Todos os drop-ins já mesclados upstream (+cpu, +nice, I/O scheduler) já estão ativos." \
+      "Tous les drop-ins fusionnés en amont (+cpu, +nice, ordonnanceur I/O) sont déjà actifs." \
+      "Alle Upstream-Drop-ins (+cpu, +nice, I/O-Scheduler) sind bereits aktiv."
   exit 0
 fi
 
@@ -878,19 +891,25 @@ echo
 
 NEED_SUDO=0
 if [[ $ST_CPU == "missing" ]]; then
-  printf '  [user]  +cpu  : %s (CPUWeight=100, rootless — upstream #22607)\n' "$USER_CPU_CONF"
+  printf '  [user]  +cpu     : %s (CPUWeight=100, rootless — upstream #22607)\n' "$USER_CPU_CONF"
 fi
 if [[ $ST_NICE == "missing" ]]; then
-  printf '  [sudo]  +nice : %s (LimitNICE=20, browser bg tab renicing — upstream #23096)\n' "$SYS_NICE_CONF"
+  printf '  [sudo]  +nice    : %s (LimitNICE=20, browser bg tab renicing — upstream #23096)\n' "$SYS_NICE_CONF"
+  NEED_SUDO=1
+fi
+if [[ $ST_IO_SCHED == "missing" ]]; then
+  printf '  [sudo]  +io-sched: %s (Kyber for SSD/virtio, leaves NVMe/HDD default — upstream #23302)\n' "$SYS_IO_SCHED_CONF"
   NEED_SUDO=1
 fi
 
-if ! confirm "$(say "Install these drop-ins now?" \
-                    "¿Instalar estos drop-ins ahora?" \
-                    "Instalar estes drop-ins agora?" \
-                    "Installer ces drop-ins maintenant ?" \
-                    "Diese Drop-ins jetzt installieren?")"; then
-  exit 0
+if [[ ${TM_OS_NONINTERACTIVE:-0} != 1 ]]; then
+  if ! confirm "$(say "Install these drop-ins now?" \
+                      "¿Instalar estos drop-ins ahora?" \
+                      "Instalar estes drop-ins agora?" \
+                      "Installer ces drop-ins maintenant ?" \
+                      "Diese Drop-ins jetzt installieren?")"; then
+    exit 0
+  fi
 fi
 
 REBOOT_NOTE=0
@@ -902,27 +921,61 @@ if [[ $ST_CPU == "missing" ]]; then
 [Scope]
 CPUWeight=100
 EOF
-  printf '  +cpu  : installed\n'
+  printf '  +cpu     : installed\n'
 fi
 
-if command -v systemctl >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && [[ -z $SYS_ROOT ]]; then
   systemctl --user daemon-reload 2>/dev/null || true
 fi
 
 if (( NEED_SUDO )); then
   echo
-  sudo -v
+  if [[ -z $SYS_ROOT ]]; then
+    sudo -v
+  fi
 
   if [[ $ST_NICE == "missing" ]]; then
-    write_root_file "$SYS_NICE_CONF" 0644 <<'EOF'
+    if [[ -z $SYS_ROOT ]]; then
+      write_root_file "$SYS_NICE_CONF" 0644 <<'EOF'
 # Optional backport of upstream omacom/omarchy#23096: allow user session apps
 # (Chromium/Electron) to lower background tabs to nice +5 and restore to nice 0.
 [Service]
 LimitNICE=20
 EOF
-    sudo systemctl daemon-reload 2>/dev/null || true
-    printf '  +nice : installed (activates on next login)\n'
+      sudo systemctl daemon-reload 2>/dev/null || true
+    else
+      write_user_file "$SYS_NICE_CONF" <<'EOF'
+# Optional backport of upstream omacom/omarchy#23096: allow user session apps
+# (Chromium/Electron) to lower background tabs to nice +5 and restore to nice 0.
+[Service]
+LimitNICE=20
+EOF
+    fi
+    printf '  +nice    : installed (activates on next login)\n'
     REBOOT_NOTE=1
+  fi
+
+  if [[ $ST_IO_SCHED == "missing" ]]; then
+    if [[ -z $SYS_ROOT ]]; then
+      write_root_file "$SYS_IO_SCHED_CONF" 0644 <<'EOF'
+# Optional backport of upstream omacom/omarchy#23302: scope Kyber I/O scheduler
+# to non-rotational SATA SSD, MMC, and virtual disks (leaves NVMe and HDD on
+# the kernel default).
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="mmcblk*|vd*", ATTR{queue/scheduler}="kyber"
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="kyber"
+EOF
+      sudo udevadm control --reload-rules 2>/dev/null || true
+      sudo udevadm trigger --subsystem-match=block --property-match=DEVTYPE=disk 2>/dev/null || true
+    else
+      write_user_file "$SYS_IO_SCHED_CONF" <<'EOF'
+# Optional backport of upstream omacom/omarchy#23302: scope Kyber I/O scheduler
+# to non-rotational SATA SSD, MMC, and virtual disks (leaves NVMe and HDD on
+# the kernel default).
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="mmcblk*|vd*", ATTR{queue/scheduler}="kyber"
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="kyber"
+EOF
+    fi
+    printf '  +io-sched: installed (active now)\n'
   fi
 fi
 
