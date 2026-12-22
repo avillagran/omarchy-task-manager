@@ -3273,6 +3273,7 @@ BarWidget {
   property int sysMissingCount: 0
   property int sysInstalledCount: 0
   property int sysLegacyCount: 0
+  property int sysSuspendedCount: 0
   property bool sysNeedsReboot: false
   property bool sysPatchesLoaded: false
   // Opt-ins whose upstream PRs were closed (#22644 Blur X-Ray, #22832
@@ -3295,12 +3296,25 @@ BarWidget {
   }
   function runOsSetup(action) {
     if (!/^\/[A-Za-z0-9._\/+@-]+$/.test(root.osSetupPath)) return
-    if (["apply", "cleanup", "revert", "zram-apply", "zram-remove"].indexOf(action) < 0) return
+    if (["apply", "cleanup", "revert", "zram-apply", "zram-remove", "suspend", "restore"].indexOf(action) < 0) return
     root.closePopup()
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
                              root.osSetupPath + " " + action])
     sysPatchesRecheck.count = 0
     sysPatchesRecheck.restart()
+  }
+  function toggleDisableOptimizations() {
+    var next = !root.disableOptimizations
+    root.setPref("disableOptimizations", next)
+    if (next) {
+      if (root.sysInstalledCount > 0 || root.closedXrayState === "on") {
+        root.runOsSetup("suspend")
+      }
+    } else {
+      if (root.sysSuspendedCount > 0) {
+        root.runOsSetup("restore")
+      }
+    }
   }
   Process {
     id: sysPatchesProc
@@ -3316,6 +3330,7 @@ BarWidget {
           root.sysMissingCount = s.missing_count > 0 ? Math.floor(s.missing_count) : 0
           root.sysInstalledCount = s.tm_installed_count > 0 ? Math.floor(s.tm_installed_count) : 0
           root.sysLegacyCount = s.legacy_count > 0 ? Math.floor(s.legacy_count) : 0
+          root.sysSuspendedCount = s.suspended_count > 0 ? Math.floor(s.suspended_count) : 0
           root.sysNeedsReboot = s.needs_reboot === true
           var c = (s.closed && typeof s.closed === "object") ? s.closed : {}
           var cx = (c.xray && typeof c.xray === "object") ? c.xray : {}
@@ -5631,7 +5646,60 @@ BarWidget {
                   title: root.tr("disableOptimizationsTitle")
                   desc: root.tr("disableOptimizationsDesc")
                   checked: root.disableOptimizations
-                  onToggled: root.setPref("disableOptimizations", !root.disableOptimizations)
+                  onToggled: root.toggleDisableOptimizations()
+                }
+
+                // Inline OS-patch suspend / restore status & 1-click button
+                RowLayout {
+                  visible: (root.disableOptimizations && (root.sysInstalledCount > 0 || root.closedXrayState === "on" || root.sysSuspendedCount > 0))
+                           || (!root.disableOptimizations && root.sysSuspendedCount > 0)
+                  width: parent.width
+                  spacing: Style.space(6)
+                  Text {
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption - 1
+                    color: (!root.disableOptimizations && root.sysSuspendedCount > 0)
+                           ? Color.accent
+                           : (root.sysInstalledCount > 0 || root.closedXrayState === "on")
+                             ? Color.warning : root.dimText(0.75)
+                    text: (!root.disableOptimizations && root.sysSuspendedCount > 0)
+                          ? root.trFmt("disableOptsRestorePending", root.sysSuspendedCount)
+                          : (root.sysInstalledCount > 0 || root.closedXrayState === "on")
+                            ? root.trFmt("disableOptsOsStillActive", root.sysInstalledCount + (root.closedXrayState === "on" ? 1 : 0))
+                            : root.trFmt("disableOptsOsSuspended", root.sysSuspendedCount)
+                  }
+                  Rectangle {
+                    visible: (root.disableOptimizations && (root.sysInstalledCount > 0 || root.closedXrayState === "on"))
+                             || (!root.disableOptimizations && root.sysSuspendedCount > 0)
+                    implicitWidth: osToggleLbl.implicitWidth + 14
+                    implicitHeight: 22
+                    radius: 4
+                    color: osToggleMa.containsMouse
+                           ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.25)
+                           : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.14)
+                    border.width: 1
+                    border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.50)
+                    Text {
+                      id: osToggleLbl
+                      textFormat: Text.PlainText
+                      anchors.centerIn: parent
+                      text: root.disableOptimizations ? root.tr("disableOptsSuspendBtn") : root.tr("disableOptsRestoreBtn")
+                      color: Color.popups.text
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption - 1
+                      font.bold: true
+                    }
+                    MouseArea {
+                      id: osToggleMa
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.runOsSetup(root.disableOptimizations ? "suspend" : "restore")
+                    }
+                  }
                 }
               }
 

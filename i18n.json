@@ -365,7 +365,12 @@
     "shelfTrayTag": "background",
     "disableOptimizationsTitle": "Disable optimizations",
     "disableOptimizationsDesc": "Pause all live Task Manager optimizations (governor, reclaim, App Nap, boosts, timerslack, I/O QoS, Frame Guard, auto-pause, ANR) and release active holds for clean A/B comparison without erasing your settings.",
-    "disableOptimizationsActive": "Observer mode — optimizations paused"
+    "disableOptimizationsActive": "Observer mode — optimizations paused",
+    "disableOptsOsStillActive": "%1 OS/Hyprland patch(es) still active on disk — suspend them for pure stock A/B.",
+    "disableOptsOsSuspended": "✓ %1 OS/Hyprland patch(es) suspended in reversible backup (reboot once for pure stock).",
+    "disableOptsRestorePending": "%1 patch(es) are still suspended in backup — restore them to bring everything back.",
+    "disableOptsSuspendBtn": "Suspend patches",
+    "disableOptsRestoreBtn": "Restore patches"
   },
   "es": {
     "title": "Administrador de tareas",
@@ -733,7 +738,12 @@
     "shelfTrayTag": "2º plano",
     "disableOptimizationsTitle": "Desactivar optimizaciones",
     "disableOptimizationsDesc": "Pausa todas las optimizaciones en vivo del Task Manager (governor, reclaim, App Nap, boosts, timerslack, I/O QoS, Frame Guard, autopausa y ANR) y libera los límites activos para comparar A/B con stock sin borrar tu configuración.",
-    "disableOptimizationsActive": "Modo observación — optimizaciones pausadas"
+    "disableOptimizationsActive": "Modo observación — optimizaciones pausadas",
+    "disableOptsOsStillActive": "%1 parche(s) de sistema/Hyprland siguen activos en disco — suspéndelos para A/B 100 % stock.",
+    "disableOptsOsSuspended": "✓ %1 parche(s) de sistema/Hyprland suspendidos en respaldo reversible (reinicia una vez para stock puro).",
+    "disableOptsRestorePending": "%1 parche(s) siguen suspendidos en respaldo — restáuralos para volver todo como estaba.",
+    "disableOptsSuspendBtn": "Suspender parches",
+    "disableOptsRestoreBtn": "Restaurar parches"
   },
   "pt": {
     "title": "Gerenciador de tarefas",
@@ -1101,7 +1111,12 @@
     "shelfTrayTag": "2º plano",
     "disableOptimizationsTitle": "Desativar otimizações",
     "disableOptimizationsDesc": "Pausa todas as otimizações ao vivo do Task Manager (governor, reclaim, App Nap, boosts, timerslack, I/O QoS, Frame Guard, autopausa e ANR) e libera os limites ativos para teste A/B sem apagar suas opções.",
-    "disableOptimizationsActive": "Modo observação — otimizações pausadas"
+    "disableOptimizationsActive": "Modo observação — otimizações pausadas",
+    "disableOptsOsStillActive": "%1 patch(es) de sistema/Hyprland continuam ativos — suspenda-os para teste A/B 100% padrão.",
+    "disableOptsOsSuspended": "✓ %1 patch(es) suspensos em backup reversível (reinicie uma vez para padrão puro).",
+    "disableOptsRestorePending": "%1 patch(es) ainda estão suspensos — restaure-os para voltar tudo ao normal.",
+    "disableOptsSuspendBtn": "Suspender patches",
+    "disableOptsRestoreBtn": "Restaurar patches"
   },
   "fr": {
     "title": "Gestionnaire des tâches",
@@ -1469,7 +1484,12 @@
     "shelfTrayTag": "arrière-plan",
     "disableOptimizationsTitle": "Désactiver les optimisations",
     "disableOptimizationsDesc": "Suspend toutes les optimisations actives du Task Manager (governor, reclaim, App Nap, boosts, timerslack, I/O QoS, Frame Guard, mise en pause auto, ANR) et relâche les limites pour comparer A/B sans effacer vos réglages.",
-    "disableOptimizationsActive": "Mode observation — optimisations en pause"
+    "disableOptimizationsActive": "Mode observation — optimisations en pause",
+    "disableOptsOsStillActive": "%1 patch(s) système/Hyprland encore actifs — suspendez-les pour un test A/B 100 % stock.",
+    "disableOptsOsSuspended": "✓ %1 patch(s) suspendus en sauvegarde réversible (redémarrez une fois pour le mode stock).",
+    "disableOptsRestorePending": "%1 patch(s) sont encore suspendus — restaurez-les pour tout rétablir.",
+    "disableOptsSuspendBtn": "Suspendre patchs",
+    "disableOptsRestoreBtn": "Restaurer patchs"
   },
   "de": {
     "title": "Task-Manager",
@@ -1837,6 +1857,11 @@
     "shelfTrayTag": "Hintergrund",
     "disableOptimizationsTitle": "Optimierungen deaktivieren",
     "disableOptimizationsDesc": "Pausiert alle aktiven Task-Manager-Optimierungen (Governor, Reclaim, App Nap, Boosts, Timerslack, I/O QoS, Frame Guard, Auto-Pause, ANR) und gibt aktive Limits für A/B-Tests frei, ohne Einstellungen zu löschen.",
-    "disableOptimizationsActive": "Beobachtungsmodus — Optimierungen pausiert"
+    "disableOptimizationsActive": "Beobachtungsmodus — Optimierungen pausiert",
+    "disableOptsOsStillActive": "%1 System-/Hyprland-Patch(es) sind noch aktiv — für reinen Stock-A/B-Test aussetzen.",
+    "disableOptsOsSuspended": "✓ %1 Patch(es) reversibel gesichert (einmal neu starten für reines Stock-System).",
+    "disableOptsRestorePending": "%1 Patch(es) sind noch ausgesetzt — wiederherstellen, um alles zurückzuholen.",
+    "disableOptsSuspendBtn": "Patches aussetzen",
+    "disableOptsRestoreBtn": "Patches wiederherstellen"
   }
 }

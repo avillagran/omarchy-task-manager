@@ -8,6 +8,8 @@
 #   task-manager-os-setup.sh revert   # removes all Task Manager drop-ins + legacy files
 #   task-manager-os-setup.sh zram-apply   # opt-in: two-tier zram (closed upstream #22832)
 #   task-manager-os-setup.sh zram-remove  # removes the two-tier zram opt-in only
+#   task-manager-os-setup.sh suspend      # stashes all active Task Manager patches (100% reversible)
+#   task-manager-os-setup.sh restore      # restores all previously suspended patches verbatim
 #
 # `status` also reports the opt-ins whose upstream PRs were closed (Blur X-Ray
 # #22644, two-tier zram #22832) and whether this machine would benefit.
@@ -18,8 +20,8 @@ set -euo pipefail
 
 action="${1:-}"
 case "$action" in
-  status | apply | cleanup | revert | zram-apply | zram-remove) ;;
-  *) echo "usage: $0 <status|apply|cleanup|revert|zram-apply|zram-remove>" >&2; exit 2 ;;
+  status | apply | cleanup | revert | zram-apply | zram-remove | suspend | restore) ;;
+  *) echo "usage: $0 <status|apply|cleanup|revert|zram-apply|zram-remove|suspend|restore>" >&2; exit 2 ;;
 esac
 
 LANG_ID="${LANGUAGE:-${LANG:-en}}"
@@ -79,6 +81,10 @@ ZRAM_TIER_FILES=("$ZRAM_TIER_CONF" "$ZRAM_TIER_BIN" "$ZRAM_TIER_SVC" "$ZRAM_TIER
 # Blur X-Ray (#22644): a Hyprland module written by task-manager-configure.sh.
 HYPR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
 XRAY_MODULE="$HYPR_DIR/task-manager-blur-xray.lua"
+USER_STASH_DIR="${TM_OS_USER_STASH:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-task-manager/suspended-patches}"
+SYS_STASH_DIR="${SYS_ROOT}/var/lib/omarchy-task-manager/suspended-patches"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+CONFIGURE_SH="$SCRIPT_DIR/task-manager-configure.sh"
 
 LEGACY_USER_FILES=(
   "$LEGACY_USER_IO_CONF"
@@ -201,6 +207,21 @@ detect_status() {
     [[ -f $f ]] && TM_INSTALLED_COUNT=$((TM_INSTALLED_COUNT + 1))
   done
 
+  SUSPENDED_COUNT=0
+  if [[ -f $USER_STASH_DIR/manifest.user ]]; then
+    local n_u
+    n_u=$(grep -c '.' "$USER_STASH_DIR/manifest.user" 2>/dev/null || echo 0)
+    SUSPENDED_COUNT=$((SUSPENDED_COUNT + n_u))
+  fi
+  if [[ -f $USER_STASH_DIR/xray.was_on ]]; then
+    SUSPENDED_COUNT=$((SUSPENDED_COUNT + 1))
+  fi
+  if [[ -f $SYS_STASH_DIR/manifest.sys ]]; then
+    local n_s
+    n_s=$(grep -c '.' "$SYS_STASH_DIR/manifest.sys" 2>/dev/null || echo 0)
+    SUSPENDED_COUNT=$((SUSPENDED_COUNT + n_s))
+  fi
+
   NEEDS_REBOOT=false
   if [[ $ST_NICE == "installed" || $ST_ZRAM == "installed" ]]; then
     NEEDS_REBOOT=true
@@ -210,8 +231,8 @@ detect_status() {
 detect_status
 
 if [[ $action == "status" ]]; then
-  printf '{"cpu":"%s","nice":"%s","missing_count":%d,"tm_installed_count":%d,"legacy_count":%d,"needs_reboot":%s,' \
-    "$ST_CPU" "$ST_NICE" "$MISSING_COUNT" "$TM_INSTALLED_COUNT" "$LEGACY_COUNT" "$NEEDS_REBOOT"
+  printf '{"cpu":"%s","nice":"%s","missing_count":%d,"tm_installed_count":%d,"legacy_count":%d,"suspended_count":%d,"needs_reboot":%s,' \
+    "$ST_CPU" "$ST_NICE" "$MISSING_COUNT" "$TM_INSTALLED_COUNT" "$LEGACY_COUNT" "$SUSPENDED_COUNT" "$NEEDS_REBOOT"
   printf '"closed":{"xray":{"pr":22644,"state":"%s","suggest":%s},"zram_tier":{"pr":22832,"state":"%s","suggest":%s,"primary":"%s"}}}\n' \
     "$ST_XRAY" "$XRAY_SUGGEST" "$ST_ZRAM" "$ZRAM_SUGGEST" "$ZRAM_PRIMARY"
   exit 0
@@ -555,6 +576,217 @@ if [[ $action == "revert" ]]; then
         "Pronto: todos os drop-ins do Task Manager foram removidos." \
         "Terminé : tous les drop-ins de Task Manager ont été supprimés." \
         "Fertig: alle System-Drop-ins von Task Manager wurden sauber entfernt."
+  fi
+  exit 0
+fi
+
+# === action == "suspend" (reversible stash of ALL Task Manager patches) =====
+if [[ $action == "suspend" ]]; then
+  ALL_USER_CANDS=("$USER_CPU_CONF" "$LEGACY_USER_CPU_CONF" "${LEGACY_USER_FILES[@]}")
+  ALL_SYS_CANDS=("$SYS_NICE_CONF" "${ZRAM_TIER_FILES[@]}" "${LEGACY_SYS_FILES[@]}")
+  FOUND_USER=()
+  FOUND_SYS=()
+  for f in "${ALL_USER_CANDS[@]}"; do
+    [[ -f $f || -L $f ]] && FOUND_USER+=("$f")
+  done
+  for f in "${ALL_SYS_CANDS[@]}"; do
+    [[ -f $f || -L $f ]] && FOUND_SYS+=("$f")
+  done
+  HAS_XRAY=0
+  [[ $ST_XRAY == "on" ]] && HAS_XRAY=1
+
+  TOTAL_FOUND=$(( ${#FOUND_USER[@]} + ${#FOUND_SYS[@]} + HAS_XRAY ))
+  if (( TOTAL_FOUND == 0 )); then
+    say "No active Task Manager OS/Hyprland patches to suspend." \
+        "No hay parches activos de Task Manager en el sistema/Hyprland para suspender." \
+        "Nenhum patch ativo do Task Manager no sistema/Hyprland para suspender." \
+        "Aucun patch actif de Task Manager dans le système/Hyprland à suspendre." \
+        "Keine aktiven System-/Hyprland-Patches von Task Manager zum Aussetzen."
+    exit 0
+  fi
+
+  say "Task Manager — Suspend all active patches (100% reversible for A/B testing)" \
+      "Task Manager — Suspender todos los parches activos (100 % reversible para pruebas A/B)" \
+      "Task Manager — Suspender todos os patches ativos (100% reversível para testes A/B)" \
+      "Task Manager — Suspendre tous les patchs actifs (100 % réversible pour tests A/B)" \
+      "Task Manager — Alle aktiven Patches aussetzen (100 % reversibel für A/B-Tests)"
+  echo
+  for f in "${FOUND_USER[@]}"; do printf '  [user]  %s\n' "$f"; done
+  if (( HAS_XRAY )); then printf '  [hypr]  Blur X-Ray (%s)\n' "$XRAY_MODULE"; fi
+  for f in "${FOUND_SYS[@]}"; do printf '  [sudo]  %s\n' "$f"; done
+
+  if [[ ${TM_OS_NONINTERACTIVE:-0} != 1 ]]; then
+    if ! confirm "$(say "Move these patches to a reversible backup stash now?" \
+                        "¿Mover estos parches a un respaldo reversible ahora?" \
+                        "Mover estes patches para um backup reversível agora?" \
+                        "Déplacer ces patchs vers une sauvegarde réversible maintenant ?" \
+                        "Diese Patches jetzt reversibel zwischenspeichern?")"; then
+      exit 0
+    fi
+  fi
+
+  if (( ${#FOUND_USER[@]} > 0 || HAS_XRAY > 0 )); then
+    mkdir -p "$USER_STASH_DIR/files"
+    chmod 700 "$USER_STASH_DIR" 2>/dev/null || true
+    for f in "${FOUND_USER[@]}"; do
+      rel="${f#/}"
+      mkdir -p "$USER_STASH_DIR/files/$(dirname "$rel")"
+      mv -f "$f" "$USER_STASH_DIR/files/$rel"
+      grep -qxF "$f" "$USER_STASH_DIR/manifest.user" 2>/dev/null || printf '%s\n' "$f" >> "$USER_STASH_DIR/manifest.user"
+    done
+    if (( HAS_XRAY )); then
+      touch "$USER_STASH_DIR/xray.was_on"
+      if [[ -x $CONFIGURE_SH ]]; then
+        TM_CONFIGURE_YES=1 "$CONFIGURE_SH" xray remove </dev/null >/dev/null 2>&1 || rm -f "$XRAY_MODULE"
+      else
+        rm -f "$XRAY_MODULE"
+      fi
+    fi
+    if command -v systemctl >/dev/null 2>&1 && [[ -z $SYS_ROOT ]]; then
+      systemctl --user daemon-reload 2>/dev/null || true
+    fi
+  fi
+
+  if (( ${#FOUND_SYS[@]} > 0 )); then
+    if [[ -z $SYS_ROOT ]]; then
+      sudo -v
+      SUDO_CMD=(sudo)
+    else
+      SUDO_CMD=()
+    fi
+    "${SUDO_CMD[@]}" mkdir -p "$SYS_STASH_DIR/files"
+    "${SUDO_CMD[@]}" chmod 755 "$(dirname "$SYS_STASH_DIR")" "$SYS_STASH_DIR" 2>/dev/null || true
+    if [[ -z $SYS_ROOT ]] && command -v systemctl >/dev/null 2>&1; then
+      for unit in omarchy-tm-zram-tier.timer omarchy-tm-zram-recompress.timer omarchy-tm-thp.service; do
+        if systemctl is-enabled "$unit" >/dev/null 2>&1; then
+          "${SUDO_CMD[@]}" sh -c 'grep -qxF "$1" "$2" 2>/dev/null || printf "%s\n" "$1" >> "$2"' _ "$unit" "$SYS_STASH_DIR/units.sys"
+        fi
+        "${SUDO_CMD[@]}" systemctl disable --now "$unit" 2>/dev/null || true
+      done
+      "${SUDO_CMD[@]}" systemctl stop omarchy-tm-zram-tier.service omarchy-tm-zram-recompress.service 2>/dev/null || true
+    fi
+    for f in "${FOUND_SYS[@]}"; do
+      rel="${f#/}"
+      "${SUDO_CMD[@]}" mkdir -p "$SYS_STASH_DIR/files/$(dirname "$rel")"
+      "${SUDO_CMD[@]}" mv -f "$f" "$SYS_STASH_DIR/files/$rel"
+      "${SUDO_CMD[@]}" sh -c 'grep -qxF "$1" "$2" 2>/dev/null || printf "%s\n" "$1" >> "$2"' _ "$f" "$SYS_STASH_DIR/manifest.sys"
+    done
+    "${SUDO_CMD[@]}" chmod 644 "$SYS_STASH_DIR/manifest.sys" 2>/dev/null || true
+    if [[ -z $SYS_ROOT ]] && command -v systemctl >/dev/null 2>&1; then
+      "${SUDO_CMD[@]}" systemctl daemon-reload 2>/dev/null || true
+    fi
+  fi
+
+  echo
+  say "Done: $TOTAL_FOUND patch(es) suspended into reversible backup. Reboot once to test 100% pure stock Omarchy; turn 'Disable optimizations' off later to restore everything." \
+      "Listo: $TOTAL_FOUND parche(s) suspendidos en respaldo reversible. Reinicia una vez para probar Omarchy 100 % stock; al desactivar 'Desactivar optimizaciones' volverá todo exactamente igual." \
+      "Pronto: $TOTAL_FOUND patch(es) suspensos em backup reversível. Reinicie uma vez para testar o Omarchy 100% padrão; desative 'Desativar otimizações' depois para restaurar tudo." \
+      "Terminé : $TOTAL_FOUND patch(s) suspendus en sauvegarde réversible. Redémarrez une fois pour tester Omarchy 100 % stock ; désactivez ensuite 'Désactiver les optimisations' pour tout restaurer." \
+      "Fertig: $TOTAL_FOUND Patch(es) reversibel gesichert. Einmal neu starten für reines Stock-Omarchy; danach 'Optimierungen deaktivieren' ausschalten, um alles wiederherzustellen."
+  exit 0
+fi
+
+# === action == "restore" (put back every stashed Task Manager patch) ========
+if [[ $action == "restore" ]]; then
+  if (( SUSPENDED_COUNT == 0 )); then
+    say "No suspended Task Manager patches found to restore." \
+        "No hay parches suspendidos de Task Manager para restaurar." \
+        "Nenhum patch suspenso do Task Manager para restaurar." \
+        "Aucun patch suspendu de Task Manager à restaurer." \
+        "Keine ausgesetzten Task-Manager-Patches zum Wiederherstellen."
+    exit 0
+  fi
+
+  say "Task Manager — Restore all suspended patches ($SUSPENDED_COUNT item(s))" \
+      "Task Manager — Restaurar todos los parches suspendidos ($SUSPENDED_COUNT elemento(s))" \
+      "Task Manager — Restaurar todos os patches suspensos ($SUSPENDED_COUNT item(ns))" \
+      "Task Manager — Restaurer tous les patchs suspendus ($SUSPENDED_COUNT élément(s))" \
+      "Task Manager — Alle ausgesetzten Patches wiederherstellen ($SUSPENDED_COUNT Eintrag/Einträge)"
+  echo
+  if [[ -f $USER_STASH_DIR/manifest.user ]]; then
+    while IFS= read -r f; do [[ -n $f ]] && printf '  [user]  %s\n' "$f"; done < "$USER_STASH_DIR/manifest.user"
+  fi
+  if [[ -f $USER_STASH_DIR/xray.was_on ]]; then
+    printf '  [hypr]  Blur X-Ray (%s)\n' "$XRAY_MODULE"
+  fi
+  if [[ -f $SYS_STASH_DIR/manifest.sys ]]; then
+    while IFS= read -r f; do [[ -n $f ]] && printf '  [sudo]  %s\n' "$f"; done < "$SYS_STASH_DIR/manifest.sys"
+  fi
+
+  if [[ ${TM_OS_NONINTERACTIVE:-0} != 1 ]]; then
+    if ! confirm "$(say "Restore all these patches back to their original locations?" \
+                        "¿Restaurar todos estos parches a sus ubicaciones originales?" \
+                        "Restaurar todos estes patches para seus locais originais?" \
+                        "Restaurer tous ces patchs à leur emplacement d'origine ?" \
+                        "Alle diese Patches an ihren ursprünglichen Ort wiederherstellen?")"; then
+      exit 0
+    fi
+  fi
+
+  if [[ -f $USER_STASH_DIR/manifest.user ]]; then
+    while IFS= read -r f; do
+      [[ -n $f ]] || continue
+      rel="${f#/}"
+      if [[ -f "$USER_STASH_DIR/files/$rel" || -L "$USER_STASH_DIR/files/$rel" ]]; then
+        mkdir -p "$(dirname "$f")"
+        mv -f "$USER_STASH_DIR/files/$rel" "$f"
+      fi
+    done < "$USER_STASH_DIR/manifest.user"
+    rm -f "$USER_STASH_DIR/manifest.user"
+  fi
+  if [[ -f $USER_STASH_DIR/xray.was_on ]]; then
+    if [[ -x $CONFIGURE_SH ]]; then
+      TM_CONFIGURE_YES=1 "$CONFIGURE_SH" xray apply </dev/null >/dev/null 2>&1 || true
+    fi
+    rm -f "$USER_STASH_DIR/xray.was_on"
+  fi
+  rm -rf "$USER_STASH_DIR" 2>/dev/null || true
+  if command -v systemctl >/dev/null 2>&1 && [[ -z $SYS_ROOT ]]; then
+    systemctl --user daemon-reload 2>/dev/null || true
+  fi
+
+  NEED_REBOOT_RESTORE=0
+  if [[ -f $SYS_STASH_DIR/manifest.sys ]]; then
+    if [[ -z $SYS_ROOT ]]; then
+      sudo -v
+      SUDO_CMD=(sudo)
+    else
+      SUDO_CMD=()
+    fi
+    while IFS= read -r f; do
+      [[ -n $f ]] || continue
+      rel="${f#/}"
+      if [[ -f "$SYS_STASH_DIR/files/$rel" || -L "$SYS_STASH_DIR/files/$rel" ]]; then
+        "${SUDO_CMD[@]}" mkdir -p "$(dirname "$f")"
+        "${SUDO_CMD[@]}" mv -f "$SYS_STASH_DIR/files/$rel" "$f"
+        NEED_REBOOT_RESTORE=1
+      fi
+    done < "$SYS_STASH_DIR/manifest.sys"
+    if [[ -z $SYS_ROOT ]] && command -v systemctl >/dev/null 2>&1; then
+      "${SUDO_CMD[@]}" systemctl daemon-reload 2>/dev/null || true
+      if [[ -f $SYS_STASH_DIR/units.sys ]]; then
+        while IFS= read -r unit; do
+          [[ -n $unit ]] || continue
+          "${SUDO_CMD[@]}" systemctl enable --now "$unit" 2>/dev/null || true
+        done < "$SYS_STASH_DIR/units.sys"
+      fi
+    fi
+    "${SUDO_CMD[@]}" rm -rf "$SYS_STASH_DIR" 2>/dev/null || true
+  fi
+
+  echo
+  if (( NEED_REBOOT_RESTORE )); then
+    say "Done: all patches restored cleanly. Reboot once so boot-time drop-ins and zram become active again." \
+        "Listo: todos los parches fueron restaurados. Reinicia una vez para que los drop-ins de arranque y zram vuelvan a estar activos." \
+        "Pronto: todos os patches foram restaurados. Reinicie uma vez para reativar drop-ins de boot e zram." \
+        "Terminé : tous les patchs sont restaurés. Redémarrez une fois pour réactiver les drop-ins de démarrage et zram." \
+        "Fertig: alle Patches wiederhergestellt. Einmal neu starten, um Boot-Drop-ins und zram wieder zu aktivieren."
+  else
+    say "Done: all patches restored and active immediately." \
+        "Listo: todos los parches fueron restaurados y ya están activos." \
+        "Pronto: todos os patches foram restaurados e já estão ativos." \
+        "Terminé : tous les patchs sont restaurés et immédiatement actifs." \
+        "Fertig: alle Patches wiederhergestellt und sofort aktiv."
   fi
   exit 0
 fi

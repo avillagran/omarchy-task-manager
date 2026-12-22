@@ -258,6 +258,66 @@ class TestOsSetup(unittest.TestCase):
                 self.assertFalse((tools / "sudo.log").exists())
                 self.assertFalse((root / "sys").exists())
 
+    def test_suspend_and_restore_roundtrip_preserves_upstream_and_restores_all_tm_patches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xdg = root / "xdg"
+            sys_root = root / "sysroot"
+            user_stash = root / "user-stash"
+            # Upstream Omarchy file (must NEVER be touched by suspend/restore)
+            up_nice = sys_root / "etc" / "systemd" / "system" / "user@.service.d" / "28-omarchy-nice.conf"
+            up_nice.parent.mkdir(parents=True)
+            up_nice.write_text("[Service]\nLimitNICE=20\n", encoding="utf-8")
+
+            # Task Manager patches: user +cpu, root +nice, legacy zram, and zram-tier
+            tm_cpu = xdg / "systemd" / "user" / "app-.scope.d" / "10-omarchy-tm-cpu.conf"
+            tm_cpu.parent.mkdir(parents=True)
+            tm_cpu.write_text("[Scope]\nCPUWeight=100\n", encoding="utf-8")
+
+            tm_nice = sys_root / "etc" / "systemd" / "system" / "user@.service.d" / "28-omarchy-tm-nice.conf"
+            tm_nice.write_text("[Service]\nLimitNICE=20\n", encoding="utf-8")
+
+            tm_zram = sys_root / "etc" / "systemd" / "zram-generator.conf.d" / "92-omarchy-tm-recomp.conf"
+            tm_zram.parent.mkdir(parents=True)
+            tm_zram.write_text("[zram0]\ncompression-algorithm = lzo-rle\n", encoding="utf-8")
+
+            limits = root / "limits"
+            limits.write_text("Max nice priority         20                   20                   \n", encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "XDG_CONFIG_HOME": str(xdg),
+                "TM_OS_SYS_ROOT": str(sys_root),
+                "TM_OS_PROC_LIMITS": str(limits),
+                "TM_OS_USER_STASH": str(user_stash),
+                "TM_OS_NONINTERACTIVE": "1",
+            }
+            st0 = run_status(env)
+            self.assertEqual(st0["tm_installed_count"], 3)
+            self.assertEqual(st0["suspended_count"], 0)
+
+            r1 = subprocess.run([str(OS_SETUP), "suspend"], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            # Upstream file untouched; all 3 TM patches moved to reversible stash
+            self.assertTrue(up_nice.exists())
+            self.assertFalse(tm_cpu.exists())
+            self.assertFalse(tm_nice.exists())
+            self.assertFalse(tm_zram.exists())
+            st1 = run_status(env)
+            self.assertEqual(st1["tm_installed_count"], 0)
+            self.assertEqual(st1["suspended_count"], 3)
+
+            r2 = subprocess.run([str(OS_SETUP), "restore"], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            # Exact restoration of all 3 TM patches + upstream still untouched
+            self.assertTrue(up_nice.exists())
+            self.assertEqual(tm_cpu.read_text(encoding="utf-8"), "[Scope]\nCPUWeight=100\n")
+            self.assertEqual(tm_nice.read_text(encoding="utf-8"), "[Service]\nLimitNICE=20\n")
+            self.assertEqual(tm_zram.read_text(encoding="utf-8"), "[zram0]\ncompression-algorithm = lzo-rle\n")
+            st2 = run_status(env)
+            self.assertEqual(st2["tm_installed_count"], 3)
+            self.assertEqual(st2["suspended_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
