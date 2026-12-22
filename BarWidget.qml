@@ -79,6 +79,16 @@ BarWidget {
   // delegate across scans) plus addr -> window rect for the delegates.
   property var frozenWinAddrs: []
   property var frozenWinMap: ({})
+  // Persistent App Shelf ("Aparcar / Shelve") + optional Hyprland Ghost Windows.
+  property var shelfEntries: []
+  property var shelfGhostIds: []
+  property var shelfGhostMap: ({})
+  property string _lastShelfJson: ""
+  property bool parkGhostMode: false
+  property bool shelfCollapsed: false
+  property bool parkBusy: false
+  property var parkNotice: null
+  property var _wakeQueue: []
   // pressure.default_max_ram from the engine: the RAM-adaptive watchdog
   // threshold used while the user has not set one.
   property int defaultMaxRam: 94
@@ -2681,6 +2691,24 @@ BarWidget {
       root.govNappedByUnit = napMap
       root.govHasEcoNap = hasEc
       root.suggestions = data.suggestions || []
+      if (Array.isArray(data.shelf)) {
+        var shelfStr = JSON.stringify(data.shelf)
+        if (shelfStr !== root._lastShelfJson) {
+          root._lastShelfJson = shelfStr
+          root.shelfEntries = data.shelf
+          var gIds = [], gMap = {}
+          for (var si = 0; si < data.shelf.length; si++) {
+            var se = data.shelf[si]
+            if (se && se.ghost === true && typeof se.id === "string" && se.id !== "") {
+              gIds.push(se.id)
+              gMap[se.id] = se
+            }
+          }
+          root.shelfGhostMap = gMap
+          if (JSON.stringify(gIds) !== JSON.stringify(root.shelfGhostIds))
+            root.shelfGhostIds = gIds
+        }
+      }
       var nextPrefs = data.prefs || {}
       var prefsJson = JSON.stringify(nextPrefs)
       if (prefsJson !== root._lastPrefsJson) {
@@ -2750,6 +2778,169 @@ BarWidget {
       }
     }
     settleTimer.restart()
+  }
+
+  // --- App Parking ("Aparcar / Shelve") + Persistent Shelf -----------------
+  property string _shelfOpKind: ""
+  property string _shelfOpApp: ""
+  property bool _shelfOpGhost: false
+  Process {
+    id: shelfOpProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.parkBusy = false
+        var raw = root.clip(text, 65536).trim()
+        if (raw === "") { root.refresh(); return }
+        try {
+          var res = JSON.parse(raw)
+          var k = root._shelfOpKind
+          if (k === "park" || k === "park-quit") {
+            var st = res.status || ""
+            var appName = (res.entry && res.entry.app) || res.app || root._shelfOpApp || "App"
+            if (st === "parked" && res.entry) {
+              var freed = (res.entry.freed_ram_mb || 0) + (res.entry.freed_gpu_mb || 0)
+              root.parkNotice = {
+                kind: "parked",
+                text: root.trFmt("parkMsgParked", appName, root.fmtMem(freed)),
+                pid: 0, start: 0, app: appName, ghost: false, rebootArmed: false
+              }
+            } else if (st === "prompting") {
+              root.parkNotice = {
+                kind: "prompting",
+                text: root.trFmt("parkMsgPrompting", appName),
+                pid: res.pid || 0, start: 0, app: appName, ghost: false, rebootArmed: false
+              }
+            } else if (st === "tray_alive") {
+              var tMem = (res.rss_mb || 0) + (res.gpu_mb || 0)
+              root.parkNotice = {
+                kind: "tray_alive",
+                text: root.trFmt("parkMsgTray", appName, root.fmtMem(tMem)),
+                pid: res.pid || 0, start: 0, app: appName, ghost: root._shelfOpGhost, rebootArmed: false
+              }
+            } else {
+              root.parkNotice = {
+                kind: "error",
+                text: root.trFmt("parkMsgError", appName),
+                pid: 0, start: 0, app: appName, ghost: false, rebootArmed: false
+              }
+            }
+          } else if (k === "park-session") {
+            var pArr = Array.isArray(res.parked) ? res.parked : []
+            var bCnt = (Array.isArray(res.prompting) ? res.prompting.length : 0)
+                     + (Array.isArray(res.tray_alive) ? res.tray_alive.length : 0)
+            var totMb = (res.freed_ram_mb || 0) + (res.freed_gpu_mb || 0)
+            if (bCnt > 0) {
+              root.parkNotice = {
+                kind: "session_blocked",
+                text: root.trFmt("parkMsgSessionBlocked", bCnt),
+                pid: 0, start: 0, app: "", ghost: false, rebootArmed: false
+              }
+            } else if (pArr.length > 0) {
+              root.parkNotice = {
+                kind: "session_done",
+                text: root.trFmt("parkMsgSessionDone", pArr.length, root.fmtMem(totMb)),
+                pid: 0, start: 0, app: "", ghost: false, rebootArmed: false
+              }
+            }
+          }
+        } catch (e) {}
+        root.refresh()
+        settleTimer.restart()
+      }
+    }
+    onExited: { root.parkBusy = false }
+  }
+
+  function runShelfOp(kind, cmdArgs, appLabel, ghostFlag) {
+    if (!root.engineReady || shelfOpProc.running) return
+    root._shelfOpKind = kind
+    root._shelfOpApp = appLabel || ""
+    root._shelfOpGhost = !!ghostFlag
+    root.parkBusy = true
+    shelfOpProc.command = root.capped(65536, 30, cmdArgs)
+    shelfOpProc.running = true
+  }
+
+  function parkApp(target) {
+    if (!target || !root.engineReady) return
+    var args = [root.binPath, "park", root.tok(target)]
+    if (root.parkGhostMode) args.push("--ghost")
+    root.runShelfOp("park", args, target.name || "", root.parkGhostMode)
+  }
+
+  function parkQuitTray(pid, appLabel, ghostFlag) {
+    if (!pid || !root.engineReady) return
+    var args = [root.binPath, "park-quit", String(pid)]
+    if (ghostFlag) args.push("--ghost")
+    root.runShelfOp("park-quit", args, appLabel || "", ghostFlag)
+  }
+
+  function parkSession() {
+    if (!root.engineReady) return
+    var args = [root.binPath, "park-session"]
+    if (root.parkGhostMode) args.push("--ghost")
+    root.runShelfOp("park-session", args, "", root.parkGhostMode)
+  }
+
+  function wakeShelfEntry(entryId) {
+    if (!entryId || !root.engineReady) return
+    root.runShelfOp("wake", [root.binPath, "wake", String(entryId)], "", false)
+  }
+
+  function toggleShelfGhost(entryId, on) {
+    if (!entryId || !root.engineReady) return
+    root.runShelfOp("shelf-ghost", [root.binPath, "shelf-ghost", String(entryId), on ? "1" : "0"], "", on)
+  }
+
+  function dropShelfEntry(entryId) {
+    if (!entryId || !root.engineReady) return
+    root.runShelfOp("shelf-drop", [root.binPath, "shelf-drop", String(entryId)], "", false)
+  }
+
+  Timer {
+    id: wakeAllTimer
+    interval: 900
+    repeat: true
+    onTriggered: {
+      if (shelfOpProc.running) return
+      if (!root._wakeQueue || root._wakeQueue.length === 0) { stop(); return }
+      var nextId = root._wakeQueue[0]
+      root._wakeQueue = root._wakeQueue.slice(1)
+      root.wakeShelfEntry(nextId)
+      if (root._wakeQueue.length === 0) stop()
+    }
+  }
+
+  function wakeAllShelf() {
+    if (!root.shelfEntries || root.shelfEntries.length === 0) return
+    var q = []
+    for (var i = 0; i < root.shelfEntries.length; i++) {
+      if (root.shelfEntries[i] && root.shelfEntries[i].id) q.push(root.shelfEntries[i].id)
+    }
+    if (q.length === 0) return
+    root._wakeQueue = q.slice(1)
+    root.wakeShelfEntry(q[0])
+    if (root._wakeQueue.length > 0) wakeAllTimer.start()
+  }
+
+  function triggerSessionReboot() {
+    if (!root.parkNotice || root.parkNotice.kind !== "session_done") return
+    if (!root.parkNotice.rebootArmed) {
+      root.parkNotice = Object.assign({}, root.parkNotice, { rebootArmed: true })
+      return
+    }
+    root.parkNotice = null
+    Quickshell.execDetached(["systemctl", "reboot"])
+  }
+
+  function shelfTotalFreedMb() {
+    var sum = 0
+    for (var i = 0; i < root.shelfEntries.length; i++) {
+      var e = root.shelfEntries[i]
+      if (e) sum += (e.freed_ram_mb || 0) + (e.freed_gpu_mb || 0)
+    }
+    return sum
   }
 
   function monInfo(name) {
@@ -3711,6 +3902,151 @@ BarWidget {
     }
   }
 
+  // Optional Hyprland Ghost Windows for parked apps (ghost: true in shelf.json).
+  // Lightweight placeholder window on the app's original workspace: 0% app RAM,
+  // 0% GPU/UMA, click Omi to wake the real app back into this workspace.
+  Variants {
+    model: root.veilOwner ? root.shelfGhostIds : []
+    delegate: FloatingWindow {
+      id: ghostWin
+      required property var modelData
+      property var entry: root.shelfGhostMap[modelData]
+                          || ({ "id": String(modelData), "app": "", "title": "", "workspace": 1, "freed_ram_mb": 0, "freed_gpu_mb": 0, "size": [340, 220] })
+      title: "tm-ghost:" + String(modelData)
+      implicitWidth: Math.max(260, Math.min(460, (entry.size && entry.size[0]) ? Math.round(entry.size[0] * 0.55) : 340))
+      implicitHeight: Math.max(190, Math.min(300, (entry.size && entry.size[1]) ? Math.round(entry.size[1] * 0.45) : 220))
+      visible: true
+      color: "transparent"
+
+      Component.onCompleted: {
+        // Place the ghost on the parked app's saved workspace once mapped.
+        ghostPlaceTimer.start()
+      }
+      Timer {
+        id: ghostPlaceTimer
+        interval: 220
+        onTriggered: {
+          var ws = ghostWin.entry.workspace || 0
+          if (ws > 0) {
+            var safeTitle = String(ghostWin.title).replace(/[^a-zA-Z0-9_:-]/g, "")
+            Quickshell.execDetached(["hyprctl", "dispatch",
+              "hl.dsp.window.move({ workspace = \"" + ws + "\", follow = false, window = \"title:^" + safeTitle + "$\" })"])
+          }
+        }
+      }
+
+      Rectangle {
+        anchors.fill: parent
+        radius: Style.cornerRadius
+        color: Qt.rgba(Color.popups.background.r, Color.popups.background.g, Color.popups.background.b, 0.88)
+        border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.48)
+        border.width: 1
+
+        // Header drag strip + hide-ghost button (keeps entry safely on Shelf).
+        Item {
+          anchors.top: parent.top
+          anchors.left: parent.left
+          anchors.right: parent.right
+          height: 28
+          DragHandler {
+            target: null
+            onActiveChanged: if (active) ghostWin.startSystemMove()
+          }
+          Text {
+            anchors.left: parent.left
+            anchors.leftMargin: 10
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: "WS " + (ghostWin.entry.workspace || 1)
+            color: root.dimText(0.55)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption - 1
+            font.bold: true
+          }
+          Rectangle {
+            anchors.right: parent.right
+            anchors.rightMargin: 6
+            anchors.verticalCenter: parent.verticalCenter
+            width: 20; height: 20; radius: 4
+            color: ghostCloseMa.containsMouse ? root.dimText(0.14) : "transparent"
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: "\uDB80\uDD56"
+              color: root.dimText(0.70)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            MouseArea {
+              id: ghostCloseMa
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.toggleShelfGhost(ghostWin.entry.id, false)
+            }
+          }
+        }
+
+        Column {
+          anchors.centerIn: parent
+          spacing: Style.space(5)
+          Item {
+            width: 68; height: 68
+            anchors.horizontalCenter: parent.horizontalCenter
+            OmiFace {
+              anchors.fill: parent
+              cursorX: root.cursorX
+              cursorY: root.cursorY
+              cursorValid: root.cursorValid
+              playMorph: ghostWakeMa.containsMouse ? 1 : 0
+            }
+            MouseArea {
+              id: ghostWakeMa
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.wakeShelfEntry(ghostWin.entry.id)
+            }
+          }
+          Rectangle {
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: ghostNameTxt.implicitWidth + Style.space(18)
+            height: ghostNameTxt.implicitHeight + Style.space(6)
+            radius: Style.cornerRadius - 2
+            color: Color.accent
+            Text {
+              id: ghostNameTxt
+              textFormat: Text.PlainText
+              anchors.centerIn: parent
+              text: ghostWin.entry.app || ""
+              color: Color.popups.background
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body + 2
+              font.bold: true
+            }
+          }
+          Text {
+            textFormat: Text.PlainText
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: root.tr("shelfGhostTag") + "  ·  " + root.fmtMem((ghostWin.entry.freed_ram_mb || 0) + (ghostWin.entry.freed_gpu_mb || 0)) + " " + root.tr("shelfFreed")
+            color: root.dimText(0.82)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+          Text {
+            textFormat: Text.PlainText
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: root.tr("shelfGhostClickHint")
+            color: root.dimText(0.52)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption - 1
+          }
+        }
+      }
+    }
+  }
+
   // Event-driven sync: the helper streams Hyprland socket2 events so veils
   // react instantly (focus, workspace and monitor switches, fullscreen,
   // floating, pin, special workspaces, open/close) instead of waiting for
@@ -4161,6 +4497,13 @@ BarWidget {
               glyph: "\uF05B"
               hint: root.tr("killClickHint")
               onClicked: root.killByClick()
+            }
+            IconBtn {
+              id: parkSessionBtn
+              glyph: "\uF187"
+              active: root.shelfEntries.length > 0
+              hint: root.tr("parkSessionHint")
+              onClicked: root.parkSession()
             }
             IconBtn {
               id: shellResetBtn
@@ -6270,6 +6613,289 @@ BarWidget {
             }
           }
         }
+        // Inline feedback banner for Park / Session Park actions (parked,
+        // unsaved-changes prompt, tray-alive optional quit, or reboot ready).
+        Rectangle {
+          visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen && root.parkNotice !== null
+          Layout.fillWidth: true
+          Layout.fillHeight: false
+          implicitHeight: parkNoticeRow.implicitHeight + Style.space(10)
+          radius: Style.cornerRadius - 2
+          color: (root.parkNotice && (root.parkNotice.kind === "prompting" || root.parkNotice.kind === "tray_alive" || root.parkNotice.kind === "session_blocked"))
+                 ? Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.13)
+                 : (root.parkNotice && root.parkNotice.kind === "error")
+                   ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, 0.13)
+                   : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.11)
+          border.width: 1
+          border.color: (root.parkNotice && (root.parkNotice.kind === "prompting" || root.parkNotice.kind === "tray_alive" || root.parkNotice.kind === "session_blocked"))
+                        ? Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.45)
+                        : (root.parkNotice && root.parkNotice.kind === "error")
+                          ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, 0.45)
+                          : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.35)
+          RowLayout {
+            id: parkNoticeRow
+            width: parent.width - Style.space(14)
+            anchors.centerIn: parent
+            spacing: Style.space(6)
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.parkNotice ? root.parkNotice.text : ""
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Rectangle {
+              visible: root.parkNotice && root.parkNotice.kind === "tray_alive" && root.parkNotice.pid > 0
+              implicitWidth: quitTrayLbl.implicitWidth + 14
+              implicitHeight: 22
+              radius: 4
+              color: quitTrayMa.containsMouse ? Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.30)
+                                              : Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.18)
+              border.width: 1
+              border.color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.65)
+              Text {
+                id: quitTrayLbl
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: root.tr("parkMsgQuitBtn")
+                color: Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption - 1
+                font.bold: true
+              }
+              MouseArea {
+                id: quitTrayMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.parkQuitTray(root.parkNotice.pid, root.parkNotice.app, root.parkNotice.ghost)
+              }
+            }
+            Rectangle {
+              visible: root.parkNotice && root.parkNotice.kind === "session_done"
+              implicitWidth: rebootLbl.implicitWidth + 14
+              implicitHeight: 22
+              radius: 4
+              color: (root.parkNotice && root.parkNotice.rebootArmed)
+                     ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, 0.25)
+                     : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.20)
+              border.width: 1
+              border.color: (root.parkNotice && root.parkNotice.rebootArmed)
+                            ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, 0.70)
+                            : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.55)
+              Text {
+                id: rebootLbl
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: (root.parkNotice && root.parkNotice.rebootArmed) ? root.tr("parkMsgRebootConfirm") : root.tr("parkMsgRebootBtn")
+                color: Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption - 1
+                font.bold: true
+              }
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.triggerSessionReboot()
+              }
+            }
+            Rectangle {
+              implicitWidth: 20; implicitHeight: 20; radius: 4
+              color: dismissNoticeMa.containsMouse ? root.dimText(0.14) : "transparent"
+              Text {
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: "\uDB80\uDD56"
+                color: root.dimText(0.70)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption - 1
+              }
+              MouseArea {
+                id: dismissNoticeMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.parkNotice = null
+              }
+            }
+          }
+        }
+
+        // Persistent Shelf ("Repisa"): parked apps that freed 100% RAM+GPU and
+        // survive reboots. Click any row to wake lazily into its saved workspace.
+        Rectangle {
+          id: shelfCard
+          visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen && root.shelfEntries.length > 0
+          Layout.fillWidth: true
+          Layout.fillHeight: false
+          implicitHeight: shelfCol.implicitHeight + Style.space(12)
+          radius: Style.cornerRadius - 2
+          color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.05)
+          border.width: 1
+          border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22)
+          Column {
+            id: shelfCol
+            width: parent.width - Style.space(14)
+            anchors.centerIn: parent
+            spacing: Style.space(5)
+            RowLayout {
+              width: parent.width
+              spacing: Style.space(6)
+              Text {
+                textFormat: Text.PlainText
+                text: "\uF187  " + root.tr("shelfTitle") + "  ·  " + root.shelfEntries.length
+                      + "  ·  " + root.fmtMem(root.shelfTotalFreedMb()) + " " + root.tr("shelfFreed")
+                color: Color.accent
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.shelfCollapsed = !root.shelfCollapsed
+                }
+              }
+              // Ghost-on-park mode toggle pill
+              Rectangle {
+                implicitWidth: ghostModeTxt.implicitWidth + 12
+                implicitHeight: 20
+                radius: 4
+                color: root.parkGhostMode ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22) : root.dimText(0.06)
+                border.width: 1
+                border.color: root.parkGhostMode ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.55) : root.dimText(0.16)
+                Text {
+                  id: ghostModeTxt
+                  textFormat: Text.PlainText
+                  anchors.centerIn: parent
+                  text: "\uDB80\uDEA0 " + root.tr("shelfGhostMode")
+                  color: root.parkGhostMode ? Color.accent : root.dimText(0.75)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                  font.bold: root.parkGhostMode
+                }
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.parkGhostMode = !root.parkGhostMode
+                }
+              }
+              // Wake all (staggered)
+              Rectangle {
+                implicitWidth: wakeAllTxt.implicitWidth + 12
+                implicitHeight: 20
+                radius: 4
+                color: wakeAllMa.containsMouse ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.24)
+                                               : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.12)
+                border.width: 1
+                border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.40)
+                Text {
+                  id: wakeAllTxt
+                  textFormat: Text.PlainText
+                  anchors.centerIn: parent
+                  text: "\uDB81\uDC0A " + root.tr("shelfWakeAllBtn")
+                  color: Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                  font.bold: true
+                }
+                MouseArea {
+                  id: wakeAllMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.wakeAllShelf()
+                }
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: root.shelfCollapsed ? "▸" : "▾"
+                color: root.dimText(0.65)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.shelfCollapsed = !root.shelfCollapsed
+                }
+              }
+            }
+
+            Repeater {
+              model: root.shelfCollapsed ? [] : root.shelfEntries.slice(0, 6)
+              Rectangle {
+                required property var modelData
+                readonly property var item: modelData || ({})
+                readonly property int freedTotal: (item.freed_ram_mb || 0) + (item.freed_gpu_mb || 0)
+                readonly property string fidLabel: item.fidelity === "high" ? root.tr("shelfFidelityHigh")
+                                                   : (item.fidelity === "partial" ? root.tr("shelfFidelityPartial") : root.tr("shelfFidelityLow"))
+                width: shelfCol.width
+                height: 30
+                radius: Style.cornerRadius - 3
+                color: shelfRowMa.containsMouse ? root.dimText(0.08) : root.dimText(0.03)
+                MouseArea {
+                  id: shelfRowMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.wakeShelfEntry(item.id)
+                }
+                RowLayout {
+                  anchors.fill: parent
+                  anchors.leftMargin: 8
+                  anchors.rightMargin: 6
+                  spacing: 6
+                  AppIcon { name: item.app || ""; dim: true }
+                  Text {
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    text: (item.app || "") + (item.title && item.title !== item.app ? "  ·  " + item.title : "")
+                    color: Color.popups.text
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    elide: Text.ElideRight
+                  }
+                  Pill {
+                    label: "WS " + (item.workspace || 1)
+                    tint: root.dimText(0.70)
+                  }
+                  Pill {
+                    label: fidLabel
+                    tint: item.fidelity === "high" ? Color.accent : (item.fidelity === "partial" ? Color.warning : root.dimText(0.60))
+                  }
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.fmtMem(freedTotal)
+                    color: Color.accent
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+                  RowBtn {
+                    glyph: "\uDB80\uDEA0"
+                    accent: !!item.ghost
+                    onClicked: root.toggleShelfGhost(item.id, !item.ghost)
+                  }
+                  RowBtn {
+                    glyph: "\uDB81\uDC0A"
+                    accent: true
+                    onClicked: root.wakeShelfEntry(item.id)
+                  }
+                  RowBtn {
+                    glyph: "\uDB80\uDD56"
+                    danger: true
+                    onClicked: root.dropShelfEntry(item.id)
+                  }
+                }
+              }
+            }
+          }
+        }
+
         RowLayout {
           visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen
           Layout.fillWidth: true
@@ -6282,7 +6908,7 @@ BarWidget {
           Item { visible: root.pref("sparklines", false); Layout.preferredWidth: 54; height: 1 }
           ColHead { key: "cpu"; cellWidth: root.cpuColW }
           ColHead { key: "ram"; cellWidth: root.ramColW }
-          Item { Layout.preferredWidth: 44 + Style.space(8); height: 1 }
+          Item { Layout.preferredWidth: 66 + Style.space(12); height: 1 }
         }
 
         // The list FLEXES: it absorbs leftover card space, so the Activity
@@ -6512,6 +7138,11 @@ BarWidget {
                       color: app.frozen ? root.dimText(0.45) : root.memColor(totalMb)
                       font.pixelSize: Style.font.body
                       font.bold: true
+                    }
+                    RowBtn {
+                      glyph: "\uF187"
+                      accent: false
+                      onClicked: root.parkApp(app)
                     }
                     RowBtn {
                       glyph: app.frozen ? "\uDB81\uDC0A" : "\uDB80\uDFE4"

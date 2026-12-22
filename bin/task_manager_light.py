@@ -2700,6 +2700,7 @@ def cmd_state(brief=False):
         "background": background,
         "system": system,
         "suggestions": sug,
+        "shelf": shelf_read_entries(),
     })
 
 
@@ -10322,6 +10323,723 @@ def usage():
     sys.exit(1)
 
 
+# ---------- App Parking ("Aparcar / Shelve") + Persistent Shelf ----------
+
+_SHELF_FILE = "shelf.json"
+_SHELF_LOCK = "shelf.lock"
+_SHELF_CAP = 512 * 1024
+_SHELF_MAX_ENTRIES = 64
+_SHELF_SECRET_KEYS = (
+    "token", "password", "passwd", "secret", "api-key", "apikey",
+    "api_key", "auth", "bearer", "cookie", "session-key",
+    "private-key", "access-key",
+)
+
+
+def shelf_valid_id(entry_id):
+    return (
+        isinstance(entry_id, str)
+        and 0 < len(entry_id) <= 64
+        and all(c.isalnum() or c in "_-" for c in entry_id)
+        and entry_id.isascii()
+    )
+
+
+def shelf_sanitize_argv(raw):
+    out = []
+    skip_next = False
+    for idx, arg in enumerate(raw):
+        if skip_next:
+            skip_next = False
+            continue
+        if idx == 0:
+            out.append(str(arg))
+            continue
+        low = str(arg).lower()
+        if low.startswith("-"):
+            if "=" in low:
+                key = low.split("=", 1)[0]
+                if any(sk in key for sk in _SHELF_SECRET_KEYS):
+                    continue
+            elif any(sk in low for sk in _SHELF_SECRET_KEYS):
+                skip_next = True
+                continue
+        if len(out) >= 32:
+            break
+        out.append(str(arg)[:512])
+    return out
+
+
+def shelf_parse_desktop_exec(exec_line):
+    tokens = []
+    cur = []
+    in_s = False
+    in_d = False
+    esc = False
+    for ch in exec_line:
+        if esc:
+            cur.append(ch)
+            esc = False
+            continue
+        if in_s:
+            if ch == "'":
+                in_s = False
+            else:
+                cur.append(ch)
+            continue
+        if in_d:
+            if ch == '"':
+                in_d = False
+            elif ch == "\\":
+                esc = True
+            else:
+                cur.append(ch)
+            continue
+        if ch == "\\":
+            esc = True
+        elif ch == "'":
+            in_s = True
+        elif ch == '"':
+            in_d = True
+        elif ch.isspace():
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        tokens.append("".join(cur))
+    i = 0
+    if tokens and tokens[0] == "env":
+        i = 1
+        while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
+            i += 1
+    out = []
+    for tok in tokens[i:]:
+        if len(tok) == 2 and tok.startswith("%"):
+            continue
+        if tok == "%%":
+            out.append("%")
+            continue
+        out.append(tok)
+    return out
+
+
+def shelf_desktop_id_from_unit(unit):
+    if not unit or not unit.startswith("app-"):
+        return None
+    body = unit[4:]
+    if body.endswith(".scope"):
+        body = body[:-6]
+    elif body.endswith(".service"):
+        body = body[:-8]
+    else:
+        return None
+    if "-" in body:
+        head, tail = body.rsplit("-", 1)
+        if tail and all(c in "0123456789abcdefABCDEF" for c in tail):
+            body = head
+    body = body.split("@", 1)[0]
+    for pfx in ("uwsm-", "hyprland-", "gnome-"):
+        if body.startswith(pfx):
+            body = body[len(pfx):]
+            break
+    if not body:
+        return None
+    decoded = body.replace("\\x2d", "-")
+    return decoded if decoded.endswith(".desktop") else (decoded + ".desktop")
+
+
+def shelf_classify_app(cls, app, desktop_id):
+    c = (cls or "").lower()
+    a = (app or "").lower()
+    def has(keys):
+        return any(k in c or k in a for k in keys)
+    if has(("google-chrome", "chromium", "brave-browser", "brave", "vivaldi",
+            "microsoft-edge", "thorium", "helium", "opera")):
+        return "chromium", "high", "Restores browser windows & tabs"
+    if has(("firefox", "librewolf", "zen-browser", "zen", "waterfox", "floorp")):
+        return "firefox", "high", "Restores browser session"
+    if has(("t3code", "t3-code", "com.t3tools.t3code")):
+        return "editor", "partial", "Threads stay on disk; active agent runs stop"
+    if has(("code", "cursor", "zed", "obsidian", "neovide", "codium", "windsurf", "sublime_text")):
+        return "editor", "high", "App restores workspace & unsaved buffers"
+    if has(("ghostty", "alacritty", "kitty", "foot", "wezterm", "konsole", "gnome-terminal")):
+        return "terminal", "partial", "Reopens in working directory; live shell jobs stop"
+    if has(("spotify", "discord", "vesktop", "slack", "telegram", "signal", "whatsapp")):
+        return "desktop", "high", "Cloud/app state reloads on launch"
+    if desktop_id:
+        return "desktop", "partial", "Relaunches app; internal state is app-managed"
+    return "generic", "low", "Relaunches process without internal RAM state"
+
+
+def _shelf_desktop_dirs():
+    dirs = []
+    home = os.environ.get("HOME", "")
+    if home:
+        dirs.append(home + "/.local/share/applications")
+    xdg = os.environ.get("XDG_DATA_DIRS", "")
+    if xdg:
+        for p in xdg.split(":"):
+            if p:
+                dirs.append(p.rstrip("/") + "/applications")
+    else:
+        dirs.extend(["/usr/local/share/applications", "/usr/share/applications"])
+    return dirs
+
+
+def _shelf_extract_exec(text):
+    in_entry = False
+    for line in text.splitlines():
+        t = line.strip()
+        if t.startswith("["):
+            in_entry = (t == "[Desktop Entry]")
+            continue
+        if in_entry and t.startswith("Exec="):
+            argv = shelf_parse_desktop_exec(t[5:].strip())
+            if argv:
+                return argv
+    return None
+
+
+def _shelf_read_desktop_exec(desktop_id):
+    if not desktop_id or "/" in desktop_id or ".." in desktop_id:
+        return None
+    for d in _shelf_desktop_dirs():
+        path = os.path.join(d, desktop_id)
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                argv = _shelf_extract_exec(fh.read(65536))
+                if argv:
+                    return argv
+        except OSError:
+            continue
+    return None
+
+
+def _shelf_find_desktop(unit, cls, app):
+    did = shelf_desktop_id_from_unit(unit)
+    if did:
+        for cand in (did, did.lower()):
+            argv = _shelf_read_desktop_exec(cand)
+            if argv:
+                return cand, argv
+    for cand in (cls, app):
+        c = (cand or "").strip()
+        if not c or "/" in c:
+            continue
+        for name in (c + ".desktop", c.lower() + ".desktop"):
+            argv = _shelf_read_desktop_exec(name)
+            if argv:
+                return name, argv
+    target_c = (cls or "").lower()
+    if target_c:
+        scanned = 0
+        for d in _shelf_desktop_dirs():
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for name in names:
+                if scanned >= 400:
+                    break
+                if not name.endswith(".desktop"):
+                    continue
+                scanned += 1
+                try:
+                    with open(os.path.join(d, name), "r", encoding="utf-8", errors="replace") as fh:
+                        txt = fh.read(65536)
+                except OSError:
+                    continue
+                in_entry = False
+                matched = False
+                for line in txt.splitlines():
+                    t = line.strip()
+                    if t.startswith("["):
+                        in_entry = (t == "[Desktop Entry]")
+                        continue
+                    if in_entry and t.startswith("StartupWMClass="):
+                        if t[15:].strip().lower() == target_c:
+                            matched = True
+                            break
+                if matched:
+                    argv = _shelf_extract_exec(txt)
+                    if argv:
+                        return name, argv
+    return "", None
+
+
+def _shelf_validate_entry(raw):
+    if not isinstance(raw, dict):
+        return None
+    eid = raw.get("id")
+    app = raw.get("app")
+    if not shelf_valid_id(eid) or not isinstance(app, str) or not app or len(app) > 128:
+        return None
+    argv = raw.get("argv") if isinstance(raw.get("argv"), list) else []
+    at = raw.get("at") if isinstance(raw.get("at"), list) and len(raw.get("at")) >= 2 else [0, 0]
+    size = raw.get("size") if isinstance(raw.get("size"), list) and len(raw.get("size")) >= 2 else [960, 640]
+    return {
+        "id": eid,
+        "app": app,
+        "title": str(raw.get("title") or "")[:240],
+        "class": str(raw.get("class") or "")[:128],
+        "desktop_id": str(raw.get("desktop_id") or "")[:160],
+        "argv": [str(x)[:512] for x in argv[:32] if isinstance(x, str)],
+        "cwd": str(raw.get("cwd") or "")[:512],
+        "adapter": str(raw.get("adapter") or "generic"),
+        "fidelity": str(raw.get("fidelity") or "low"),
+        "workspace": int(raw.get("workspace") or 1),
+        "workspace_name": str(raw.get("workspace_name") or "")[:64],
+        "monitor": str(raw.get("monitor") or "")[:64],
+        "floating": bool(raw.get("floating", False)),
+        "fullscreen": int(raw.get("fullscreen") or 0),
+        "at": [int(at[0]), int(at[1])],
+        "size": [int(size[0]), int(size[1])],
+        "freed_ram_mb": max(0, int(raw.get("freed_ram_mb") or 0)),
+        "freed_gpu_mb": max(0, int(raw.get("freed_gpu_mb") or 0)),
+        "parked_at": max(0, int(raw.get("parked_at") or 0)),
+        "ghost": bool(raw.get("ghost", False)),
+        "note": str(raw.get("note") or "")[:240],
+    }
+
+
+def shelf_read_entries():
+    d = state_dir()
+    if not d:
+        return []
+    data = read_json(d, _SHELF_FILE)
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        return []
+    out = []
+    for item in data["entries"]:
+        v = _shelf_validate_entry(item)
+        if v:
+            out.append(v)
+        if len(out) >= _SHELF_MAX_ENTRIES:
+            break
+    return out
+
+
+def _shelf_write_entries(d, entries):
+    payload = json.dumps({"v": 1, "entries": entries[:_SHELF_MAX_ENTRIES]}, separators=(",", ":")).encode("utf-8")
+    if len(payload) > _SHELF_CAP:
+        return False
+    try:
+        d.write_atomic(_SHELF_FILE, payload)
+        return True
+    except OSError:
+        return False
+
+
+def _shelf_with_lock(fn):
+    d = state_dir()
+    if not d:
+        return None
+    deadline = time.monotonic() + 3.0
+    lock_fd = None
+    while True:
+        try:
+            lock_fd = d.try_lock(_SHELF_LOCK)
+        except OSError:
+            return None
+        if lock_fd is not None:
+            break
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.025)
+    try:
+        entries = shelf_read_entries()
+        return fn(d, entries)
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def _shelf_query_clients():
+    raw = hypr_query("j/clients")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for c in raw:
+        if not isinstance(c, dict):
+            continue
+        addr = str(c.get("address") or "")
+        if not valid_address(addr):
+            continue
+        title = str(c.get("title") or "")
+        if title.startswith("tm-veil:") or title.startswith("tm-ghost:"):
+            continue
+        ws = c.get("workspace") if isinstance(c.get("workspace"), dict) else {}
+        at = c.get("at") if isinstance(c.get("at"), list) and len(c.get("at")) >= 2 else [0, 0]
+        sz = c.get("size") if isinstance(c.get("size"), list) and len(c.get("size")) >= 2 else [960, 640]
+        out.append({
+            "address": addr,
+            "pid": int(c.get("pid") or 0),
+            "class": str(c.get("class") or ""),
+            "initialClass": str(c.get("initialClass") or ""),
+            "title": title,
+            "workspace": int(ws.get("id") or 1),
+            "workspace_name": str(ws.get("name") or ""),
+            "monitor_id": int(c.get("monitor") or 0),
+            "floating": bool(c.get("floating", False)),
+            "fullscreen": int(c.get("fullscreen") or 0),
+            "at": [int(at[0]), int(at[1])],
+            "size": [int(sz[0]), int(sz[1])],
+        })
+    return out
+
+
+def _shelf_pid_alive(pid):
+    st = read_trim("/proc/%d/stat" % pid)
+    if not st or ")" not in st:
+        return False
+    rest = st.rsplit(")", 1)[1].lstrip()
+    return bool(rest) and rest[0] not in ("Z", "X")
+
+
+def _shelf_family(pid):
+    cg = proc_cgroup(pid)
+    if cg and scope_safe_to_freeze(cg[0], cg[1]):
+        pids = scope_all_procs(cg[0]) or [pid]
+        return pids, cg[0], cg[1]
+    return [pid], None, (cg[1] if cg else "")
+
+
+def _shelf_alive_family(members, cgpath):
+    if cgpath:
+        pids = scope_all_procs(cgpath) or []
+        return [p for p in pids if _shelf_pid_alive(p)]
+    return [p for p in members if _shelf_pid_alive(p)]
+
+
+def _shelf_measure_mem(pids):
+    rss_kb = 0
+    for p in pids:
+        txt = read_trim("/proc/%d/status" % p) or ""
+        for line in txt.splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    rss_kb += int(parts[1])
+                break
+    return rss_kb // 1024, 0
+
+
+def _shelf_proc_argv(pid):
+    raw = read_kernel("/proc/%d/cmdline" % pid, 32768)
+    if not raw:
+        return []
+    parts = [x.decode("utf-8", "replace") for x in raw.split(b"\x00") if x]
+    return shelf_sanitize_argv(parts)
+
+
+def _shelf_proc_cwd(pid):
+    try:
+        p = os.readlink("/proc/%d/cwd" % pid)
+        return p if p.startswith("/") else ""
+    except OSError:
+        return ""
+
+
+def _shelf_terminal_cwd(pid):
+    try:
+        for t in os.listdir("/proc/%d/task" % pid):
+            kids = read_trim("/proc/%d/task/%s/children" % (pid, t)) or ""
+            for tok in kids.split():
+                if tok.isdigit():
+                    cwd = _shelf_proc_cwd(int(tok))
+                    if cwd and cwd != "/":
+                        return cwd
+    except OSError:
+        pass
+    return _shelf_proc_cwd(pid)
+
+
+def _shelf_build_candidate(pid, ghost):
+    members, cgpath, unit = _shelf_family(pid)
+    mset = set(members)
+    app_wins = [w for w in _shelf_query_clients() if w["pid"] in mset]
+    primary = app_wins[0] if app_wins else None
+    comm = fresh_comm(pid)
+    cls = (primary["class"] or primary["initialClass"]) if primary else ""
+    app = cls or comm or ("pid-%d" % pid)
+    low_c, low_a = cls.lower(), app.lower()
+    if (is_protected_pid(pid) or "quickshell" in low_c or "quickshell" in low_a
+            or low_c == "omarchy-task-manager" or low_a == "task-manager"):
+        return None, "protected_process"
+    desktop_id, desktop_argv = _shelf_find_desktop(unit, cls, app)
+    adapter, fidelity, note = shelf_classify_app(cls, app, desktop_id)
+    argv = list(desktop_argv) if desktop_argv else _shelf_proc_argv(pid)
+    if not argv and comm:
+        argv = [comm]
+    if adapter == "chromium" and "--restore-last-session" not in argv:
+        argv.append("--restore-last-session")
+    cwd = _shelf_terminal_cwd(pid) if adapter == "terminal" else _shelf_proc_cwd(pid)
+    mon_map = {}
+    mons = hypr_query("j/monitors")
+    if isinstance(mons, list):
+        for m in mons:
+            if isinstance(m, dict) and "id" in m and "name" in m:
+                mon_map[int(m["id"])] = str(m["name"])
+    ram_mb, gpu_mb = _shelf_measure_mem(members)
+    clean_tag = "".join(ch for ch in app.lower() if ch.isalnum())[:12] or "app"
+    entry = {
+        "id": "sh_%s_%d" % (clean_tag, int(time.time() * 1000)),
+        "app": app,
+        "title": primary["title"] if primary else app,
+        "class": cls,
+        "desktop_id": desktop_id,
+        "argv": argv,
+        "cwd": cwd,
+        "adapter": adapter,
+        "fidelity": fidelity,
+        "workspace": primary["workspace"] if primary else 1,
+        "workspace_name": primary["workspace_name"] if primary else "1",
+        "monitor": mon_map.get(primary["monitor_id"], "") if primary else "",
+        "floating": primary["floating"] if primary else False,
+        "fullscreen": primary["fullscreen"] if primary else 0,
+        "at": primary["at"] if primary else [0, 0],
+        "size": primary["size"] if primary else [960, 640],
+        "freed_ram_mb": ram_mb,
+        "freed_gpu_mb": gpu_mb,
+        "parked_at": int(time.time()),
+        "ghost": bool(ghost),
+        "note": note,
+    }
+    return (entry, app_wins, members, cgpath), None
+
+
+def _shelf_commit(entry):
+    def _op(d, entries):
+        entries = [e for e in entries if e["id"] != entry["id"]]
+        entries.insert(0, entry)
+        return _shelf_write_entries(d, entries[:_SHELF_MAX_ENTRIES])
+    return bool(_shelf_with_lock(_op))
+
+
+def _shelf_park_one(pid, ghost, force_tray_sigterm):
+    try:
+        thaw_family(pid)
+    except Exception:
+        pass
+    time.sleep(0.12)
+    built, err = _shelf_build_candidate(pid, ghost)
+    if err:
+        return {"ok": False, "status": "error", "reason": err}
+    entry, app_wins, members, cgpath = built
+    if not entry["argv"]:
+        return {"ok": False, "status": "error", "reason": "no_launch_recipe", "app": entry["app"]}
+    mset = set(members)
+
+    if force_tray_sigterm:
+        for p in members:
+            fd = pin(p)
+            if fd:
+                try:
+                    fd.signal(signal.SIGTERM)
+                finally:
+                    fd.close()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if not _shelf_alive_family(members, cgpath):
+                saved = _shelf_commit(entry)
+                return {"ok": saved, "status": "parked" if saved else "error", "entry": entry}
+            time.sleep(0.12)
+        alive = _shelf_alive_family(members, cgpath)
+        ram_mb, gpu_mb = _shelf_measure_mem(alive)
+        return {"ok": False, "status": "tray_alive", "pid": pid, "app": entry["app"],
+                "rss_mb": ram_mb, "gpu_mb": gpu_mb, "reason": "still_alive_after_sigterm"}
+
+    multi_browser = entry["adapter"] in ("chromium", "firefox") and len(app_wins) > 1
+    if multi_browser:
+        root_pid = min(members) if members else pid
+        fd = pin(root_pid)
+        if fd:
+            try:
+                fd.signal(signal.SIGTERM)
+            finally:
+                fd.close()
+    elif app_wins:
+        cmds = [
+            'dispatch hl.dsp.window.close({ window = "address:%s" })' % w["address"]
+            for w in app_wins if valid_address(w["address"])
+        ]
+        if cmds:
+            hypr_batch(cmds)
+    else:
+        return {"ok": False, "status": "tray_alive", "pid": pid, "app": entry["app"],
+                "rss_mb": entry["freed_ram_mb"], "gpu_mb": entry["freed_gpu_mb"], "entry": entry}
+
+    deadline = time.monotonic() + 4.0
+    while True:
+        if not _shelf_alive_family(members, cgpath):
+            saved = _shelf_commit(entry)
+            return {"ok": saved, "status": "parked" if saved else "error", "entry": entry}
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.12)
+
+    rem_wins = [w for w in _shelf_query_clients() if w["pid"] in mset]
+    if rem_wins:
+        w = rem_wins[0]
+        if valid_address(w["address"]):
+            hypr_dispatch('hl.dsp.focus({ window = "address:%s" })' % w["address"])
+        return {"ok": False, "status": "prompting", "pid": pid, "app": entry["app"],
+                "addr": w["address"], "title": w["title"], "reason": "window_still_open"}
+
+    alive = _shelf_alive_family(members, cgpath)
+    ram_mb, gpu_mb = _shelf_measure_mem(alive)
+    return {"ok": False, "status": "tray_alive", "pid": pid, "app": entry["app"],
+            "rss_mb": ram_mb, "gpu_mb": gpu_mb, "entry": entry}
+
+
+def cmd_shelf():
+    entries = shelf_read_entries()
+    out({
+        "entries": entries,
+        "total_ram_mb": sum(e["freed_ram_mb"] for e in entries),
+        "total_gpu_mb": sum(e["freed_gpu_mb"] for e in entries),
+    })
+
+
+def cmd_park(pid, ghost=False):
+    out(_shelf_park_one(pid, ghost, False))
+
+
+def cmd_park_quit(pid, ghost=False):
+    out(_shelf_park_one(pid, ghost, True))
+
+
+def cmd_park_session(ghost=False):
+    seen = set()
+    targets = []
+    for c in _shelf_query_clients():
+        p = c["pid"]
+        if p <= 1:
+            continue
+        app = c["class"] or c["initialClass"]
+        low_c, low_a = c["class"].lower(), app.lower()
+        if (is_protected_pid(p) or "quickshell" in low_c or "quickshell" in low_a
+                or low_c == "omarchy-task-manager"):
+            continue
+        cg = proc_cgroup(p)
+        key = cg[1] if (cg and scope_safe_to_freeze(cg[0], cg[1])) else ("pid:%d" % p)
+        if key not in seen:
+            seen.add(key)
+            targets.append(p)
+    parked, prompting, tray_alive = [], [], []
+    freed_ram = freed_gpu = 0
+    for p in targets:
+        r = _shelf_park_one(p, ghost, False)
+        st = r.get("status")
+        if st == "parked" and "entry" in r:
+            freed_ram += int(r["entry"].get("freed_ram_mb", 0))
+            freed_gpu += int(r["entry"].get("freed_gpu_mb", 0))
+            parked.append(r["entry"])
+        elif st == "prompting":
+            prompting.append(r)
+        elif st == "tray_alive":
+            tray_alive.append(r)
+    out({
+        "ok": not prompting and not tray_alive,
+        "parked": parked,
+        "prompting": prompting,
+        "tray_alive": tray_alive,
+        "freed_ram_mb": freed_ram,
+        "freed_gpu_mb": freed_gpu,
+    })
+
+
+def cmd_wake(entry_id):
+    if not shelf_valid_id(entry_id):
+        out({"ok": False, "reason": "bad_id"})
+        return
+    entry = next((e for e in shelf_read_entries() if e["id"] == entry_id), None)
+    if not entry:
+        out({"ok": False, "reason": "not_found"})
+        return
+    if not entry["argv"]:
+        out({"ok": False, "reason": "empty_argv"})
+        return
+    before_addrs = {c["address"] for c in _shelf_query_clients()}
+    cwd = entry["cwd"] if entry["cwd"] and os.path.isdir(entry["cwd"]) else None
+    try:
+        proc = subprocess.Popen(
+            entry["argv"],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as e:
+        out({"ok": False, "reason": "spawn_failed", "error": str(e)})
+        return
+    _shelf_with_lock(lambda d, es: _shelf_write_entries(d, [e for e in es if e["id"] != entry_id]))
+    target_c = (entry["class"] or "").lower()
+    placed = False
+    deadline = time.monotonic() + 2.4
+    while time.monotonic() < deadline:
+        time.sleep(0.15)
+        for c in _shelf_query_clients():
+            if c["address"] in before_addrs:
+                continue
+            if c["pid"] == proc.pid or (target_c and (c["class"].lower() == target_c or c["initialClass"].lower() == target_c)):
+                cmds = []
+                if entry["workspace"] > 0 and c["workspace"] != entry["workspace"]:
+                    cmds.append('dispatch hl.dsp.window.move({ workspace = "%d", follow = false, window = "address:%s" })'
+                                % (entry["workspace"], c["address"]))
+                if entry["floating"] and not c["floating"]:
+                    cmds.append('dispatch hl.dsp.window.float({ window = "address:%s", action = "toggle" })' % c["address"])
+                if entry["floating"] and entry["size"][0] > 60 and entry["size"][1] > 60:
+                    cmds.append('dispatch hl.dsp.window.resize({ window = "address:%s", x = %d, y = %d })'
+                                % (c["address"], entry["size"][0], entry["size"][1]))
+                    cmds.append('dispatch hl.dsp.window.move({ x = %d, y = %d, window = "address:%s" })'
+                                % (entry["at"][0], entry["at"][1], c["address"]))
+                if cmds:
+                    hypr_batch(cmds)
+                placed = True
+                break
+        if placed:
+            break
+    out({"ok": True, "id": entry_id, "app": entry["app"], "pid": proc.pid, "placed": placed})
+
+
+def cmd_shelf_ghost(entry_id, on):
+    if not shelf_valid_id(entry_id):
+        out({"ok": False, "reason": "bad_id"})
+        return
+    def _op(d, entries):
+        found = False
+        for e in entries:
+            if e["id"] == entry_id:
+                e["ghost"] = bool(on)
+                found = True
+                break
+        return found and _shelf_write_entries(d, entries)
+    ok = bool(_shelf_with_lock(_op))
+    out({"ok": ok, "id": entry_id, "ghost": bool(on)})
+
+
+def cmd_shelf_drop(entry_id):
+    if not shelf_valid_id(entry_id):
+        out({"ok": False, "reason": "bad_id"})
+        return
+    def _op(d, entries):
+        nxt = [e for e in entries if e["id"] != entry_id]
+        return len(nxt) != len(entries) and _shelf_write_entries(d, nxt)
+    ok = bool(_shelf_with_lock(_op))
+    out({"ok": ok, "id": entry_id})
+
+
+def cmd_shelf_clear():
+    ok = bool(_shelf_with_lock(lambda d, _: _shelf_write_entries(d, [])))
+    out({"ok": ok})
+
+
 def main(args):
     if not args:
         usage()
@@ -10349,6 +11067,30 @@ def main(args):
         targeted[cmd](one())
     elif cmd == "search" and len(args) == 2:
         cmd_search(args[1])
+    elif cmd == "shelf" and len(args) == 1:
+        cmd_shelf()
+    elif cmd == "park" and (len(args) == 2 or (len(args) == 3 and args[2] == "--ghost")):
+        t = parse_target(args[1])
+        if t is None:
+            usage()
+        verify(t)
+        cmd_park(t[0], len(args) == 3)
+    elif cmd == "park-quit" and (len(args) == 2 or (len(args) == 3 and args[2] == "--ghost")):
+        t = parse_target(args[1])
+        if t is None:
+            usage()
+        verify(t)
+        cmd_park_quit(t[0], len(args) == 3)
+    elif cmd == "park-session" and (len(args) == 1 or (len(args) == 2 and args[1] == "--ghost")):
+        cmd_park_session(len(args) == 2)
+    elif cmd == "wake" and len(args) == 2:
+        cmd_wake(args[1])
+    elif cmd == "shelf-ghost" and len(args) == 3 and args[2] in ("0", "1"):
+        cmd_shelf_ghost(args[1], args[2] == "1")
+    elif cmd == "shelf-drop" and len(args) == 2:
+        cmd_shelf_drop(args[1])
+    elif cmd == "shelf-clear" and len(args) == 1:
+        cmd_shelf_clear()
     elif cmd == "governor-release":
         print("released %d" % governor_release())
     elif cmd == "governor-explain":

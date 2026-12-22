@@ -26,6 +26,7 @@ mod gpu;
 mod hypr;
 mod probe;
 mod safefs;
+mod shelf;
 mod shell;
 mod sys;
 mod veil;
@@ -3308,11 +3309,12 @@ fn build_state_json(brief: bool) -> String {
         );
     }
     let sug_json = format!("\"suggestions\":[{}]", sug.join(","));
+    let shelf_json = shelf::cached_entries_json();
     let gov_json = if gov.is_null() { "null".to_string() } else { gov.to_string() };
     let swappiness = vm_swappiness();
     let default_max_ram = governor::MemProfile::for_total_mb(total).default_max_ram_pct;
     format!(
-        "{{\"engine\":\"rust\",\"brief\":{brief},\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"effective_avail_pct\":{eff_avail_pct:.1},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swap_disk_used_mb\":{swap_disk_used},\"uma_gpu_mb\":{uma_gpu},\"comp\":{comp_json},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json}}}",
+        "{{\"engine\":\"rust\",\"brief\":{brief},\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"effective_avail_pct\":{eff_avail_pct:.1},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swap_disk_used_mb\":{swap_disk_used},\"uma_gpu_mb\":{uma_gpu},\"comp\":{comp_json},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json},\"shelf\":{shelf_json}}}",
         mons_json.join(",")
     )
 }
@@ -6991,10 +6993,11 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                     });
                     let gov_json = governor::status_json_cached();
                     let prefs_json = with_prefs(|v| v.to_string());
+                    let shelf_json = shelf::cached_entries_json();
                     let default_max_ram = governor::MemProfile::for_total_mb(total).default_max_ram_pct;
                     let mons_part = last_brief_mons_json.as_deref().unwrap_or("");
                     let frame = format!(
-                        "{{\"engine\":\"rust\",\"brief\":true,\"lite\":true,\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"psi_some10\":{psi_some:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used}}},\"pressure\":{{\"avail_pct\":{pct:.1},\"critical\":{crit},\"default_max_ram\":{default_max_ram}}},\"governor\":{gov_json},\"now\":{{\"cpu\":{cpu_last:.1},\"mem\":{mem_last:.1}}},\"prefs\":{prefs_json}{mons_part}}}"
+                        "{{\"engine\":\"rust\",\"brief\":true,\"lite\":true,\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"psi_some10\":{psi_some:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used}}},\"pressure\":{{\"avail_pct\":{pct:.1},\"critical\":{crit},\"default_max_ram\":{default_max_ram}}},\"governor\":{gov_json},\"now\":{{\"cpu\":{cpu_last:.1},\"mem\":{mem_last:.1}}},\"prefs\":{prefs_json},\"shelf\":{shelf_json}{mons_part}}}"
                     );
                     if let Ok(mut g) = sc.0.lock() {
                         g.state_lite = Some(frame);
@@ -7231,6 +7234,26 @@ fn main() {
         "inspect" if args.len() == 4 && args[2] == "--name" => cmd_inspect_by_name(&args[3]),
         "inspect" => cmd_inspect(one()),
         "search" if args.len() == 3 => cmd_search(&args[2]),
+        "shelf" if args.len() == 2 => shelf::cmd_shelf(),
+        "park" if args.len() == 3 || (args.len() == 4 && args[3] == "--ghost") => {
+            let t = target_arg(&args[2]);
+            let _ = verify(t);
+            shelf::cmd_park(t.pid, args.len() == 4);
+        }
+        "park-quit" if args.len() == 3 || (args.len() == 4 && args[3] == "--ghost") => {
+            let t = target_arg(&args[2]);
+            let _ = verify(t);
+            shelf::cmd_park_quit(t.pid, args.len() == 4);
+        }
+        "park-session" if args.len() == 2 || (args.len() == 3 && args[2] == "--ghost") => {
+            shelf::cmd_park_session(args.len() == 3);
+        }
+        "wake" if args.len() == 3 => shelf::cmd_wake(&args[2]),
+        "shelf-ghost" if args.len() == 4 && (args[3] == "0" || args[3] == "1") => {
+            shelf::cmd_shelf_ghost(&args[2], args[3] == "1");
+        }
+        "shelf-drop" if args.len() == 3 => shelf::cmd_shelf_drop(&args[2]),
+        "shelf-clear" if args.len() == 2 => shelf::cmd_shelf_clear(),
         "governor-explain" => governor::cmd_explain(),
         "governor-release" => {
             let n = governor::release_all();
