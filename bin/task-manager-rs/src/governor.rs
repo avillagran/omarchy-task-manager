@@ -162,6 +162,11 @@ pub const PROTECT_COMMS: &[&str] = &[
     "dbus-daemon",
     "task-manager",
     "hyprland-dialog",
+    "omarchy-ambient",
+    "hyprpaper",
+    "swww-daemon",
+    "waybar",
+    "walker",
 ];
 
 /// Compilers, linkers, bundlers and coding agents: a windowless leaf running
@@ -217,6 +222,8 @@ const RECLAIM_ALLOWANCE_MIN: u64 = 8 * MIB;
 const RECLAIM_ALLOWANCE_STEP: u64 = 16 * MIB;
 const INCOMPRESSIBLE_COOLDOWN: Duration = Duration::from_secs(300);
 const REFAULT_BACKOFF_COOLDOWN: Duration = Duration::from_secs(20);
+const SQUEEZE_STORM_COOLDOWN: Duration = Duration::from_secs(60);
+const SQUEEZE_STORM_RATE: f64 = 2000.0;
 const EVENT_RING_MAX: usize = 12;
 
 /// Lockless per-scope counters parsed from `<cgroup>/memory.stat`.
@@ -227,6 +234,8 @@ pub struct ScopeStat {
     pub active_anon: u64,
     pub file: u64,
     pub inactive_file: u64,
+    pub shmem: u64,
+    pub unevictable: u64,
     pub refault_anon: u64,
     pub restore_anon: u64,
     pub pgscan_proactive: u64,
@@ -248,6 +257,8 @@ pub fn parse_memory_stat(text: &str) -> ScopeStat {
             "active_anon" => s.active_anon = n,
             "file" => s.file = n,
             "inactive_file" => s.inactive_file = n,
+            "shmem" => s.shmem = n,
+            "unevictable" => s.unevictable = n,
             "workingset_refault_anon" => s.refault_anon = n,
             "workingset_restore_anon" => s.restore_anon = n,
             "pgscan_proactive" => s.pgscan_proactive = n,
@@ -256,6 +267,29 @@ pub fn parse_memory_stat(text: &str) -> ScopeStat {
         }
     }
     s
+}
+
+/// Bytes in a cgroup that cannot be reclaimed by `memory.high` throttling
+/// (Apple Silicon / DRM GEM buffers account under `unevictable` and/or `shmem`).
+pub fn scope_unreclaimable_bytes(stat: &ScopeStat) -> u64 {
+    stat.unevictable.max(stat.shmem)
+}
+
+pub fn parse_memory_events_high(text: &str) -> u64 {
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("high ") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                return n;
+            }
+        }
+    }
+    0
+}
+
+fn read_high_events(rel: &str) -> u64 {
+    read_trim(&format!("{CGROOT}{rel}/memory.events"))
+        .map(|s| parse_memory_events_high(&s))
+        .unwrap_or(0)
 }
 
 fn read_scope_stat(rel: &str) -> ScopeStat {
@@ -560,7 +594,7 @@ pub fn level(p: &MemProfile, avail_pct: f64, psi_some: f64, prev: Level) -> Leve
     }
     let elevated = match prev {
         Level::Calm => avail_pct < p.elevated_enter || (avail_pct < p.elevated_enter + 8.0 && psi_some >= 20.0),
-        _ => avail_pct < p.elevated_exit || psi_some >= 10.0,
+        _ => avail_pct < p.elevated_exit || (avail_pct < p.elevated_exit + 8.0 && psi_some >= 10.0),
     };
     if elevated {
         Level::Elevated
@@ -593,9 +627,11 @@ fn worker_unit(unit: &str) -> bool {
 /// some window's pid. `win_comm`: it shares a (non-generic) comm with a
 /// window living elsewhere (the browser-renderer split).
 pub fn classify(path: &str, comms: &[String], focus_pid: bool, win_pid: bool, win_comm: bool) -> Class {
+    let unit = path.rsplit('/').next().unwrap_or(path);
     if path.contains("/session.slice/")
         || path.ends_with("/init.scope")
         || path.contains("omarchy-task-manager")
+        || (unit.starts_with("omarchy-ambient-web-") && unit.ends_with(".scope"))
         || comms.iter().any(|c| PROTECT_COMMS.contains(&c.as_str()))
     {
         return Class::Protected;
@@ -606,7 +642,6 @@ pub fn classify(path: &str, comms: &[String], focus_pid: bool, win_pid: bool, wi
     if win_pid {
         return Class::Interactive;
     }
-    let unit = path.rsplit('/').next().unwrap_or(path);
     if unit.ends_with(".service") {
         // Omarchy's prewarmed browser service holds the browser's live
         // renderer tabs: treat it as that browser's Helper (never memory.high
@@ -862,8 +897,8 @@ pub fn next_high(
 }
 
 /// Windup-free `memory.high` variant: adds a cold-page floor
-/// `cur - (inactive_anon / 2 + inactive_file)` so `memory.high` never winds up
-/// below a scope's active working set when `memory.stat` is available.
+/// `cur - (inactive_anon / 2 + inactive_file)` AND an unreclaimable GEM/shmem
+/// floor so `memory.high` never pins a GPU/layer scope into a reclaim livelock.
 pub fn next_high_v2(
     cur: u64,
     high: Option<u64>,
@@ -874,6 +909,27 @@ pub fn next_high_v2(
     stat: &ScopeStat,
     p: &MemProfile,
 ) -> HighAction {
+    let unrec = scope_unreclaimable_bytes(stat);
+    let evictable_cur = cur.saturating_sub(unrec);
+    if squeeze && high.is_none() && unrec > 0 && evictable_cur < p.min_leaf_bytes() {
+        return HighAction::Keep;
+    }
+    let hard_floor = if unrec > 0 {
+        unrec.saturating_add(p.min_leaf_bytes().min(p.floor_bytes()).max(64 * MIB))
+    } else {
+        0
+    };
+    if hard_floor > 0 {
+        if let Some(h) = high {
+            if h < hard_floor {
+                return if hard_floor >= cur.saturating_add(64 * MIB) {
+                    HighAction::Release
+                } else {
+                    HighAction::Set(hard_floor)
+                };
+            }
+        }
+    }
     let act = next_high(cur, high, level, squeeze, self_psi, peak, p);
     if !squeeze || self_psi >= SELF_PSI_HOLD {
         return act;
@@ -881,11 +937,15 @@ pub fn next_high_v2(
     let HighAction::Set(target) = act else {
         return act;
     };
-    if stat.anon == 0 && stat.file == 0 {
+    if stat.anon == 0 && stat.file == 0 && hard_floor == 0 {
         return HighAction::Set(target);
     }
-    let cold = (stat.inactive_anon / 2).saturating_add(stat.inactive_file);
-    let ws_floor = cur.saturating_sub(cold);
+    let ws_floor = if stat.anon == 0 && stat.file == 0 {
+        hard_floor
+    } else {
+        let cold = (stat.inactive_anon / 2).saturating_add(stat.inactive_file);
+        cur.saturating_sub(cold).max(hard_floor)
+    };
     let clamped = target.max(ws_floor);
     match high {
         Some(h) if clamped >= h => HighAction::Keep,
@@ -908,6 +968,10 @@ pub struct ScopeLoopState {
     pub backoff_until: Option<Instant>,
     pub incomp_until: Option<Instant>,
     pub working_set_bytes: u64,
+    pub prev_high_events: u64,
+    pub last_high_sample: Option<Instant>,
+    pub high_events_per_s: f64,
+    pub squeeze_cooldown_until: Option<Instant>,
 }
 
 impl Default for ScopeLoopState {
@@ -924,11 +988,34 @@ impl Default for ScopeLoopState {
             backoff_until: None,
             incomp_until: None,
             working_set_bytes: 0,
+            prev_high_events: 0,
+            last_high_sample: None,
+            high_events_per_s: 0.0,
+            squeeze_cooldown_until: None,
         }
     }
 }
 
 impl ScopeLoopState {
+    /// Detect `memory.events:high` livelock storms (>= 2,000 events/s) and trip
+    /// a 60 s squeeze-release circuit breaker.
+    pub fn observe_high_events(&mut self, high_events: u64, now: Instant) {
+        if let Some(prev_at) = self.last_high_sample {
+            let dt = now.duration_since(prev_at).as_secs_f64().max(0.25);
+            let d = high_events.saturating_sub(self.prev_high_events);
+            let rate = (d as f64) / dt;
+            self.high_events_per_s = rate;
+            if rate >= SQUEEZE_STORM_RATE {
+                self.squeeze_cooldown_until = Some(now + SQUEEZE_STORM_COOLDOWN);
+            }
+        }
+        self.prev_high_events = high_events;
+        self.last_high_sample = Some(now);
+    }
+
+    pub fn in_squeeze_cooldown(&self, now: Instant) -> bool {
+        self.squeeze_cooldown_until.is_some_and(|t| now < t)
+    }
     /// Update two-speed EWMA anonymous refault telemetry (in MiB/s) from `memory.stat`.
     /// Uses `workingset_refault_anon` converted by OS page size (4 KiB x86_64, 16 KiB Apple Silicon)
     /// so a single 16 KiB fault on a 50-process browser never triggers false backoff.
@@ -2375,6 +2462,22 @@ fn frozen(rel: &str) -> bool {
         || read_trim(&format!("{CGROOT}{rel}/cgroup.freeze")).as_deref() == Some("1")
 }
 
+/// True when `/proc/<pid>/stat` reports a stopped (`T`) or tracing-stop (`t`)
+/// process state (e.g. `SIGSTOP` pause). Handles arbitrary spaces/parens in comm.
+pub fn parse_stat_stopped(stat: &str) -> bool {
+    let Some(pos) = stat.rfind(')') else {
+        return false;
+    };
+    matches!(stat[pos + 1..].split_whitespace().next(), Some("T" | "t"))
+}
+
+fn all_stopped(pids: &[u64]) -> bool {
+    !pids.is_empty()
+        && pids
+            .iter()
+            .all(|p| read_trim(&format!("/proc/{p}/stat")).is_some_and(|s| parse_stat_stopped(&s)))
+}
+
 fn write_high(rel: &str, value: &str) -> bool {
     cg_write(rel, "memory.high", value)
 }
@@ -2626,10 +2729,37 @@ struct Desktop {
     focus_comm: Option<String>,
 }
 
+/// Extract active Wayland layer-shell PIDs from Hyprland `j/layers` JSON so
+/// layer surfaces (wallpapers, bars, docks) are not misclassified as Batch.
+pub fn parse_layer_pids(v: &crate::json::Value) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    let Some(mons) = v.as_object() else {
+        return out;
+    };
+    for mv in mons.values() {
+        let Some(levels) = mv.get("levels").and_then(crate::json::Value::as_object) else {
+            continue;
+        };
+        for items in levels.values() {
+            let Some(arr) = items.as_array() else {
+                continue;
+            };
+            for s in arr {
+                if let Some(pid) = s.get("pid").and_then(crate::json::Value::as_u64) {
+                    if pid > 0 {
+                        out.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn desktop() -> Desktop {
     let mons = monitors();
     let wins = clients(&mons);
-    let windowed: BTreeSet<u64> = wins.iter().map(|w| w.pid).collect();
+    let mut windowed: BTreeSet<u64> = wins.iter().map(|w| w.pid).collect();
     let mut focus_rank: BTreeMap<u64, i64> = BTreeMap::new();
     let mut focus_rank_comm: BTreeMap<String, i64> = BTreeMap::new();
     for w in &wins {
@@ -2646,11 +2776,17 @@ fn desktop() -> Desktop {
         }
     }
     let active: Vec<(i64, i64)> = mons.iter().map(|m| (m.ws, m.special_ws)).collect();
-    let visible: BTreeSet<u64> = wins
+    let mut visible: BTreeSet<u64> = wins
         .iter()
         .filter(|w| window_shown(w.ws, w.pinned, &active))
         .map(|w| w.pid)
         .collect();
+    if let Some(lv) = crate::hypr::query("layers") {
+        for pid in parse_layer_pids(&lv) {
+            windowed.insert(pid);
+            visible.insert(pid);
+        }
+    }
     let visible_comms: BTreeSet<String> = visible
         .iter()
         .map(|p| comm(*p))
@@ -2658,7 +2794,7 @@ fn desktop() -> Desktop {
         .collect();
     // No compositor answer (restarting, hung, stale signature) = we cannot
     // tell windows from background: everything would look like batch.
-    let blind = mons.is_empty() || windowed.is_empty();
+    let blind = mons.is_empty() || wins.is_empty();
     // A browser splits across scopes (window pid moved to its own scope,
     // renderers left in the launcher's): sharing a comm with a window marks
     // a windowless leaf as that app's helper.
@@ -5349,13 +5485,16 @@ impl Governor {
             let rule = leaf_rule(&comms, &rules);
             let browser_electron = is_browser_or_electron(&comms, &unit_of(&rel));
             let stat = read_scope_stat(&rel);
-            {
+            let high_ev = read_high_events(&rel);
+            let squeeze_cooldown = {
                 let ls = self.scope_loop.entry(rel.clone()).or_default();
                 ls.observe(&stat, now);
+                ls.observe_high_events(high_ev, now);
                 if app_focused && stat.active_anon > 0 {
                     ls.working_set_bytes = stat.active_anon;
                 }
-            }
+                ls.in_squeeze_cooldown(now)
+            };
             if app_focused {
                 self.last_focus.insert(rel.clone(), now);
                 if !(class == Class::Helper && lvl == Level::Critical) {
@@ -5363,6 +5502,16 @@ impl Governor {
                 }
             }
             if frozen(&rel) || ours_frozen.contains(&unit_of(&rel)) {
+                continue;
+            }
+            if all_stopped(&pids) {
+                if let Some((orig, wrote)) = self.saved.get(&rel).cloned() {
+                    if read_high(&rel) == Some(wrote) && write_high(&rel, &orig) {
+                        self.saved.remove(&rel);
+                        let _ = self.persist();
+                        eprintln!("governor: released stopped scope {}", unit_of(&rel));
+                    }
+                }
                 continue;
             }
             let cur = read_u64(&rel, "memory.current");
@@ -5565,14 +5714,17 @@ impl Governor {
             if !squeeze && !ours {
                 continue;
             }
-            // Leaving an eligible class (e.g. the user focused or pinned it):
-            // free it at once, the user is waiting on it. Helpers are never
-            // squeezed (a throttled renderer livelocks the browser).
+            // Leaving an eligible class (e.g. the user focused or pinned it) or
+            // hitting a memory.events:high livelock storm: free it at once.
+            // Helpers are never squeezed (a throttled renderer livelocks the browser).
             let action = if ours
-                && (rule == Some("pin")
+                && (squeeze_cooldown
+                    || rule == Some("pin")
                     || matches!(class, Class::Foreground | Class::Interactive | Class::Helper | Class::Protected))
             {
                 HighAction::Release
+            } else if !ours && squeeze_cooldown {
+                HighAction::Keep
             } else {
                 let peak = self.peak(&rel, cur, now);
                 next_high_v2(cur, high, lvl, squeeze, psi, peak, &stat, &p)
@@ -9435,5 +9587,100 @@ mod lab_tests {
         // Removing the napped scope PID restores calm skip eligibility.
         g.saved_timerslack_tids.remove("9999:9999:200");
         assert!(g.only_bg_renderer_timerslack());
+    }
+
+    #[test]
+    fn unevictable_gem_vram_never_squeezed_and_rescues_existing_limit() {
+        let p = MemProfile::for_total_mb(15360);
+        // M2 Pro crime scene: 290 MiB scope where 197 MiB is unevictable GEM VRAM
+        // (only 93 MiB evictable < 128 MiB min_leaf_bytes).
+        let stat = parse_memory_stat(
+            "anon 16777216\nfile 4194304\nshmem 197132288\nunevictable 197132288\ninactive_anon 8388608\n",
+        );
+        assert_eq!(scope_unreclaimable_bytes(&stat), 197_132_288);
+        assert_eq!(
+            next_high_v2(290 * MIB, None, Level::Elevated, true, 0.0, 290 * MIB, &stat, &p),
+            HighAction::Keep
+        );
+        // Existing 213 MiB memory.high below hard_floor (~316 MiB) must rescue immediately.
+        let rescue = next_high_v2(210 * MIB, Some(213 * MIB), Level::Elevated, true, 17.0, 290 * MIB, &stat, &p);
+        assert_eq!(rescue, HighAction::Release);
+        // When cur is high (500 MiB) and limit is below hard_floor, jump straight to hard_floor.
+        let hard_floor = 197_132_288 + 128 * MIB;
+        let raise = next_high_v2(500 * MIB, Some(213 * MIB), Level::Elevated, true, 0.0, 500 * MIB, &stat, &p);
+        assert_eq!(raise, HighAction::Set(hard_floor));
+    }
+
+    #[test]
+    fn classify_protects_ambient_and_layer_shell_comms() {
+        assert_eq!(
+            classify(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/omarchy-ambient-web-eDP-1-1234.scope",
+                &["omarchy-ambient-jsgl".into()],
+                false,
+                false,
+                false,
+            ),
+            Class::Protected
+        );
+        for c in ["omarchy-ambient", "hyprpaper", "swww-daemon", "waybar", "walker"] {
+            assert_eq!(
+                classify(
+                    "/user.slice/user-1000.slice/user@1000.service/app.slice/custom.scope",
+                    &[c.into()],
+                    false,
+                    false,
+                    false,
+                ),
+                Class::Protected,
+                "comm {c} must be Protected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_stat_stopped_handles_t_states_and_parens() {
+        assert!(parse_stat_stopped("12345 (omarchy-ambient) T 1 2 3"));
+        assert!(parse_stat_stopped("12345 (foo (bar) baz) t 1 2 3"));
+        assert!(!parse_stat_stopped("12345 (omarchy-ambient) S 1 2 3"));
+        assert!(!parse_stat_stopped("12345 (omarchy-ambient) R 1 2 3"));
+        assert!(!parse_stat_stopped("12345 (omarchy-ambient) D 1 2 3"));
+        assert!(!parse_stat_stopped("malformed"));
+    }
+
+    #[test]
+    fn high_events_storm_trips_squeeze_cooldown() {
+        let mut ls = ScopeLoopState::default();
+        let t0 = Instant::now();
+        ls.observe_high_events(100, t0);
+        assert!(!ls.in_squeeze_cooldown(t0));
+        // 5,000 events over 2 s = 2,500/s >= 2,000/s -> trips 60 s cooldown.
+        let t1 = t0 + Duration::from_secs(2);
+        ls.observe_high_events(5_100, t1);
+        assert!(ls.high_events_per_s >= 2000.0);
+        assert!(ls.in_squeeze_cooldown(t1));
+        assert!(ls.in_squeeze_cooldown(t1 + Duration::from_secs(30)));
+        assert!(!ls.in_squeeze_cooldown(t1 + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn level_exits_elevated_with_abundant_ram_despite_local_psi() {
+        let p = MemProfile::for_total_mb(15360); // elevated_exit = 30.0
+        // Abundant RAM (45% available) must exit Elevated even if one throttled scope drives PSI 35%.
+        assert_eq!(level(&p, 45.0, 35.0, Level::Elevated), Level::Calm);
+        // Near elevated_exit (35% < 38%), elevated PSI still holds Elevated.
+        assert_eq!(level(&p, 35.0, 15.0, Level::Elevated), Level::Elevated);
+    }
+
+    #[test]
+    fn parse_layer_pids_extracts_pids_across_monitors_and_levels() {
+        let v = crate::json::from_str(
+            r#"{"eDP-1":{"levels":{"0":[{"pid":4242,"namespace":"omarchy-ambient"}],"2":[{"pid":5151,"namespace":"waybar"},{"pid":0,"namespace":"anon"}]}}}"#,
+        )
+        .unwrap();
+        let pids = parse_layer_pids(&v);
+        assert!(pids.contains(&4242));
+        assert!(pids.contains(&5151));
+        assert!(!pids.contains(&0));
     }
 }

@@ -4998,7 +4998,8 @@ GENERIC_COMMS = {"bash", "sh", "dash", "zsh", "fish", "env", "nice", "timeout", 
                  "python", "python3", "node", "bun", "deno", "perl", "ruby", "java", "uwsm"}
 PROTECT_COMMS = {"Hyprland", "quickshell", "qs", "pipewire", "pipewire-pulse", "wireplumber",
                  "hyprlock", "hypridle", "uwsm", "dbus-broker", "dbus-daemon",
-                 "task-manager", "hyprland-dialog"}
+                 "task-manager", "hyprland-dialog", "omarchy-ambient", "hyprpaper",
+                 "swww-daemon", "waybar", "walker"}
 # Compilers, linkers, bundlers and coding agents: a windowless leaf running
 # one is batch work even when it shares a name with some window.
 BUILD_COMMS = {"rustc", "cargo", "cc1", "cc1plus", "clang", "clang++", "ld", "lld", "mold",
@@ -5105,7 +5106,7 @@ def gov_level(p, avail_pct, psi_some, prev):
     if prev == "calm":
         elevated = avail_pct < p.elevated_enter or (avail_pct < p.elevated_enter + 8.0 and psi_some >= 20.0)
     else:
-        elevated = avail_pct < p.elevated_exit or psi_some >= 10.0
+        elevated = avail_pct < p.elevated_exit or (avail_pct < p.elevated_exit + 8.0 and psi_some >= 10.0)
     return "elevated" if elevated else "calm"
 
 
@@ -5117,14 +5118,16 @@ def gov_classify(path, comms, focus_pid, win_pid, win_comm):
     """focus_pid: the leaf holds the focused window's pid; win_pid: some
     window's pid; win_comm: it shares a non-generic comm with a window
     elsewhere (a browser's renderers)."""
+    unit = path.rsplit("/", 1)[-1]
     if ("/session.slice/" in path or path.endswith("/init.scope")
-            or "omarchy-task-manager" in path or any(c in PROTECT_COMMS for c in comms)):
+            or "omarchy-task-manager" in path
+            or (unit.startswith("omarchy-ambient-web-") and unit.endswith(".scope"))
+            or any(c in PROTECT_COMMS for c in comms)):
         return "protected"
     if focus_pid:
         return "foreground"
     if win_pid:
         return "interactive"
-    unit = path.rsplit("/", 1)[-1]
     if unit.endswith(".service"):
         if win_comm and "browser-prewarm" in unit:
             return "helper"
