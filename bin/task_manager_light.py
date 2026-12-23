@@ -10437,6 +10437,7 @@ def _park_validate_entry(raw):
         "ram_mb": max(0, int(raw.get("ram_mb") or 0)),
         "saved_ram_mb": max(0, int(raw.get("saved_ram_mb") or 0)),
         "parked_at": max(0, int(raw.get("parked_at") or 0)),
+        "parked_at_ticks": max(0, int(raw.get("parked_at_ticks") or 0)),
         "window_count": len(wins),
         "thumb": p0["thumb"],
         "workspace": p0["ws"],
@@ -10668,6 +10669,7 @@ def cmd_park(pid):
         "ram_mb": 0,
         "saved_ram_mb": 0,
         "parked_at": int(time.time()),
+        "parked_at_ticks": int(round(float((read_trim("/proc/uptime", 64) or "0").split()[0]) * (os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100))),
         "windows": pwins,
     })
     if not _park_with_lock(lambda d, es: _park_write_entries(d, [entry] + [x for x in es if not (x["pid"] == pid and x["start"] == st)])):

@@ -87,6 +87,7 @@ pub struct ParkedEntry {
     pub ram_mb: u64,
     pub saved_ram_mb: u64,
     pub parked_at: u64,
+    pub parked_at_ticks: u64,
     pub windows: Vec<ParkedWindow>,
 }
 
@@ -207,6 +208,7 @@ impl ParkedEntry {
             "ram_mb": self.ram_mb,
             "saved_ram_mb": self.saved_ram_mb,
             "parked_at": self.parked_at,
+            "parked_at_ticks": self.parked_at_ticks,
             "window_count": self.windows.len() as u64,
             "thumb": thumb,
             "workspace": ws,
@@ -262,6 +264,7 @@ impl ParkedEntry {
         let ram_mb = v.get("ram_mb").and_then(Value::as_u64).unwrap_or(0);
         let saved_ram_mb = v.get("saved_ram_mb").and_then(Value::as_u64).unwrap_or(0);
         let parked_at = v.get("parked_at").and_then(Value::as_u64).unwrap_or(0);
+        let parked_at_ticks = v.get("parked_at_ticks").and_then(Value::as_u64).unwrap_or(0);
         let windows: Vec<ParkedWindow> = v
             .get("windows")
             .and_then(Value::as_array)
@@ -284,6 +287,7 @@ impl ParkedEntry {
             ram_mb,
             saved_ram_mb,
             parked_at,
+            parked_at_ticks,
             windows,
         })
     }
@@ -345,6 +349,17 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Current kernel uptime in clock ticks (same monotonic clock as `/proc/<pid>/stat`
+/// field 22 `starttime`), so relaunch detection can strictly ignore any process
+/// that already existed before the app was parked!
+fn now_boot_ticks() -> u64 {
+    let up = fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    (up * (sys::clk_tck() as f64)).round() as u64
 }
 
 fn make_id(app: &str, pid: u64) -> String {
@@ -1093,6 +1108,7 @@ pub fn cmd_park(pid: u64) {
         ram_mb: ram_before,
         saved_ram_mb: 0,
         parked_at: now_secs(),
+        parked_at_ticks: now_boot_ticks(),
         windows: parked_wins.clone(),
     };
 
@@ -1627,7 +1643,26 @@ pub fn poll_single_instance_relaunch(
             continue;
         }
         seen_pids.insert((p, st));
-        if let Some(entry) = frozen_entries.iter().find(|e| e.exe == exe) {
+        // Only treat processes spawned STRICTLY AFTER the app was parked (with a
+        // 1 s margin for helpers still finishing startup) as a user relaunch,
+        // and ignore child workers forked by an existing process of the same exe!
+        let margin = sys::clk_tck();
+        let ppid_same_exe = fs::read_to_string(format!("/proc/{p}/stat"))
+            .ok()
+            .and_then(|s| {
+                let rp = s.rfind(')')?;
+                let ppid = s[rp + 1..].split_whitespace().nth(1)?.parse::<u64>().ok()?;
+                Some(proc_exe(ppid) == exe)
+            })
+            .unwrap_or(false);
+        if ppid_same_exe {
+            continue;
+        }
+        if let Some(entry) = frozen_entries.iter().find(|e| {
+            e.exe == exe
+                && e.parked_at_ticks > 0
+                && st > e.parked_at_ticks.saturating_add(margin)
+        }) {
             if !ask_mode {
                 let _ = unpark_entry(&entry.id, true);
                 return None;
@@ -1730,6 +1765,7 @@ mod tests {
             ram_mb: 1500,
             saved_ram_mb: 900,
             parked_at: 1700000000,
+            parked_at_ticks: 500000,
             windows: vec![ParkedWindow {
                 address: "0x1234abcd".to_string(),
                 stable_id: "win-1".to_string(),
