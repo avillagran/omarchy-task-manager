@@ -26,7 +26,7 @@ mod gpu;
 mod hypr;
 mod probe;
 mod safefs;
-mod shelf;
+mod park;
 mod shell;
 mod sys;
 mod veil;
@@ -1880,13 +1880,18 @@ fn frozen_window_addrs(wins: &[(u64, String)]) -> std::collections::BTreeSet<Str
     let Some(m) = marker_load() else {
         return std::collections::BTreeSet::new();
     };
-    frozen_addrs_pure(
+    let mut addrs = frozen_addrs_pure(
         wins,
         &m,
         pid_fully_stopped,
         |p| proc_cgroup(p).map(|(cg, _)| cg),
         scope_fully_frozen,
-    )
+    );
+    let parked = park::parked_window_addrs();
+    if !parked.is_empty() {
+        addrs.retain(|a| !parked.contains(a));
+    }
+    addrs
 }
 
 fn mem_current(cgpath: &str) -> u64 {
@@ -3309,12 +3314,12 @@ fn build_state_json(brief: bool) -> String {
         );
     }
     let sug_json = format!("\"suggestions\":[{}]", sug.join(","));
-    let shelf_json = shelf::cached_entries_json();
+    let parked_json = park::cached_entries_json();
     let gov_json = if gov.is_null() { "null".to_string() } else { gov.to_string() };
     let swappiness = vm_swappiness();
     let default_max_ram = governor::MemProfile::for_total_mb(total).default_max_ram_pct;
     format!(
-        "{{\"engine\":\"rust\",\"brief\":{brief},\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"effective_avail_pct\":{eff_avail_pct:.1},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swap_disk_used_mb\":{swap_disk_used},\"uma_gpu_mb\":{uma_gpu},\"comp\":{comp_json},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json},\"shelf\":{shelf_json}}}",
+        "{{\"engine\":\"rust\",\"brief\":{brief},\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"file_cache_mb\":{file_cache},\"effective_avail_pct\":{eff_avail_pct:.1},\"psi_some10\":{psi:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used},\"swap_disk_used_mb\":{swap_disk_used},\"uma_gpu_mb\":{uma_gpu},\"comp\":{comp_json},\"swappiness\":{swappiness}}},\"pressure\":{{\"avail_pct\":{avail_pct:.1},\"critical\":{critical},\"default_max_ram\":{default_max_ram}}},\"zswap\":{{\"available\":{zswap_avail},\"enabled\":{zswap_on},\"zram\":{zram_backed}}},\"governor\":{gov_json},\"now\":{now_json},\"prefs\":{prefs},\"monitors\":[{}],{out},{bg_json},{sys_json},{sug_json},\"parked\":{parked_json}}}",
         mons_json.join(",")
     )
 }
@@ -3675,6 +3680,90 @@ fn thaw_family(pid: u64) -> bool {
         && ok
 }
 
+pub(crate) fn is_freeze_excluded(comm: &str) -> bool {
+    EXCLUDE_COMMS.contains(&comm) || governor::PROTECT_COMMS.contains(&comm)
+}
+
+pub(crate) fn proc_uid(pid: u64) -> Option<u32> {
+    let status = read_capped(&format!("/proc/{pid}/status"), CAP_STATUS)?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+pub(crate) fn freeze_exact_scope(
+    pid: u64,
+    st: u64,
+    comm: &str,
+    scope_cg: Option<&str>,
+    scope_pids: &[u64],
+) -> bool {
+    let scopes: Vec<(String, String)> = scope_cg
+        .map(|cg| {
+            let name = cg.rsplit('/').next().unwrap_or(cg).to_string();
+            vec![(cg.to_string(), name)]
+        })
+        .unwrap_or_default();
+    let got = freeze_members(&mut LiveOps { async_drain: true, emergency: false }, comm, || {
+        let _ = anr::suppress_once();
+        if start_time(pid) != Some(st) || is_protected_pid(pid) {
+            return None;
+        }
+        let fam = if scopes.is_empty() {
+            scope_pids.to_vec()
+        } else {
+            Vec::new()
+        };
+        Some((fam, scopes.clone()))
+    });
+    let ok = !got.scopes.is_empty() || !got.pids.is_empty();
+    if !ok {
+        anr::restore_if_unwatched();
+    }
+    ok
+}
+
+pub(crate) fn thaw_specific_scope(cg: &str) -> bool {
+    let Some(_g) = state_lock() else {
+        return false;
+    };
+    let Some(m) = marker_load() else {
+        return false;
+    };
+    let ok = thaw_scope_confirmed(cg, &m);
+    if ok {
+        let _ = marker_update(|mm| {
+            mm.scopes.retain(|s| s != cg);
+        });
+        anr::restore_if_unwatched();
+    }
+    ok
+}
+
+pub(crate) fn thaw_exact_pids(pid: u64, start: u64) -> bool {
+    let Some(_g) = state_lock() else {
+        return false;
+    };
+    let ok = cont_pid_confirmed(pid, start);
+    if ok {
+        let _ = marker_update(|mm| {
+            mm.pids.retain(|&(p, s)| !(p == pid && s == start));
+        });
+        anr::restore_if_unwatched();
+    }
+    ok
+}
+
+pub(crate) fn drain_scope_zram_only(cg: &str) -> u64 {
+    let (total, _, _, _, _, _) = mem_info();
+    let floor = governor::MemProfile::for_total_mb(total).freeze_floor_mb << 20;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    drain_frozen(cg, floor, deadline, true)
+}
+
 fn cmd_freeze(t: Target) {
     let (_pin, st) = verify(t);
     refuse_protected(t.pid);
@@ -3886,6 +3975,7 @@ const PREF_KEYS: &[(&str, &str)] = &[
     ("smoothGraphs", "bool"),
     ("graphStyle", "graph_style"),
     ("anrMode", "anr_mode"),
+    ("parkRelaunchMode", "park_relaunch"),
     ("monitorSurface", "surface"),
     ("monitorLabels", "bool"),
     ("checkUpdates", "bool"),
@@ -3940,6 +4030,7 @@ fn pref_value(kind: &str, value: &str) -> Option<Value> {
         "session_boost" => ["auto", "on", "off"].contains(&value).then(|| json!(value)),
         // ANR guard mode: auto (tolerant on <=16 GB + suppress on freeze/pressure) / freeze / off.
         "anr_mode" => ["auto", "freeze", "off"].contains(&value).then(|| json!(value)),
+        "park_relaunch" => ["restore", "ask"].contains(&value).then(|| json!(value)),
         // Visual monitor window surface: glass / solid / clear.
         "surface" => ["glass", "solid", "clear"].contains(&value).then(|| json!(value)),
         // Graph frame/background style: clean / border / fill / both.
@@ -4034,7 +4125,7 @@ fn read_prefs_rc(force: bool) -> std::rc::Rc<Value> {
         let ok = match (*kind, x) {
             ("bool", Value::Bool(_)) => true,
             (
-                "mode" | "sort" | "px" | "engine" | "gov_profile" | "session_boost" | "anr_mode" | "surface" | "graph_style",
+                "mode" | "sort" | "px" | "engine" | "gov_profile" | "session_boost" | "anr_mode" | "park_relaunch" | "surface" | "graph_style",
                 Value::String(s),
             ) => pref_value(kind, s).is_some(),
             ("ram" | "cpu", n) => n.as_u64().is_some_and(|n| pref_value(kind, &n.to_string()).is_some()),
@@ -5883,13 +5974,19 @@ fn cont_pid_confirmed(pid: u64, st: u64) -> bool {
 /// by the thaw, may be the governor's value), and the ANR dialog only when
 /// nothing is left frozen.
 fn release_everything() {
+    let parked_scopes = park::parked_scopes();
+    if !parked_scopes.is_empty() {
+        park::arm_disconnect_recovery_guard();
+    }
     // Thaw, memory.high restore, confirmation and the frozen.json update all
     // under the state lock (no lock: nothing is thawed unlocked, everything
     // stays recorded and the ANR dialog stays off).
     let (scopes, pids, left, locked) = match state_lock() {
         Some(_g) => match marker_load() {
             Some(m) => {
-                let (scopes, pids) = release_marked(&m, |cg| thaw_scope_confirmed(cg, &m), cont_pid_confirmed);
+                let mut m_non_parked = m.clone();
+                m_non_parked.scopes.retain(|cg| !parked_scopes.contains(cg));
+                let (scopes, pids) = release_marked(&m_non_parked, |cg| thaw_scope_confirmed(cg, &m), cont_pid_confirmed);
                 // Re-read under the lock: entries another engine added before we
                 // took it must survive.
                 match marker_update(|mm| {
@@ -6262,8 +6359,12 @@ fn cmd_watch(lifeline: bool, stream: bool) {
             stream_ctrl.clone(),
         );
     }
+    // Reconcile any live-parked entries from before a shell restart.
+    let _ = park::reconcile();
+
     let focus_tx = wake_tx.clone();
     let focus_fps = fps_ctrl.clone();
+    let focus_stream = stream;
     let hypr_reload_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let focus_reload_gen = hypr_reload_gen.clone();
     let _focus_thread = std::thread::Builder::new()
@@ -6284,6 +6385,33 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                         || line.starts_with("fullscreen>>")
                     {
                         let _ = tx.try_send(Wake::Focus);
+                    } else if line.starts_with("activespecial>>")
+                        || line.starts_with("openwindow>>")
+                        || line.starts_with("closewindow>>")
+                        || line.starts_with("openlayer>>omarchy-shutdown")
+                    {
+                        let ask = pref_str("parkRelaunchMode", "restore") == "ask";
+                        if let Some(notice) = park::handle_hypr_relaunch_event(line, ask) {
+                            if focus_stream {
+                                use std::io::Write;
+                                let data = json!({
+                                    "id": notice.id,
+                                    "app": notice.app,
+                                    "title": notice.title,
+                                    "thumb": notice.thumb,
+                                    "new_pid": notice.new_pid,
+                                    "new_start": notice.new_start,
+                                    "countdown_s": notice.countdown_s
+                                });
+                                let ev = json!({
+                                    "type": "park_relaunch",
+                                    "data": data
+                                });
+                                let mut out = std::io::stdout().lock();
+                                let _ = writeln!(out, "{ev}");
+                                let _ = out.flush();
+                            }
+                        }
                     } else if line.starts_with("configreloaded>>") {
                         rel_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if let Some(fc) = &fps_c {
@@ -6309,6 +6437,46 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                     backoff_ms = (backoff_ms * 2).min(5000);
                 }
                 nap(backoff_ms);
+            }
+        });
+
+    // Fast single-instance relaunch watcher (0% idle CPU when nothing is parked;
+    // catches Chromium/Electron/Firefox relaunches within 500 ms — long before
+    // Chromium's 20 s SingletonSocket SIGKILL timer can fire).
+    let park_stream = stream;
+    let _park_relaunch_thread = std::thread::Builder::new()
+        .name("tm-park-relaunch".into())
+        .spawn(move || {
+            let mut seen_pids = std::collections::BTreeSet::new();
+            while !stopping() {
+                if park::has_parked() {
+                    let ask = pref_str("parkRelaunchMode", "restore") == "ask";
+                    if let Some(notice) = park::poll_single_instance_relaunch(&mut seen_pids, ask) {
+                        if park_stream {
+                            use std::io::Write;
+                            let data = json!({
+                                "id": notice.id,
+                                "app": notice.app,
+                                "title": notice.title,
+                                "thumb": notice.thumb,
+                                "new_pid": notice.new_pid,
+                                "new_start": notice.new_start,
+                                "countdown_s": notice.countdown_s
+                            });
+                            let ev = json!({
+                                "type": "park_relaunch",
+                                "data": data
+                            });
+                            let mut out = std::io::stdout().lock();
+                            let _ = writeln!(out, "{ev}");
+                            let _ = out.flush();
+                        }
+                    }
+                    nap(500);
+                } else {
+                    seen_pids.clear();
+                    nap(1500);
+                }
             }
         });
 
@@ -6998,11 +7166,11 @@ fn cmd_watch(lifeline: bool, stream: bool) {
                     });
                     let gov_json = governor::status_json_cached();
                     let prefs_json = with_prefs(|v| v.to_string());
-                    let shelf_json = shelf::cached_entries_json();
+                    let parked_json = park::cached_entries_json();
                     let default_max_ram = governor::MemProfile::for_total_mb(total).default_max_ram_pct;
                     let mons_part = last_brief_mons_json.as_deref().unwrap_or("");
                     let frame = format!(
-                        "{{\"engine\":\"rust\",\"brief\":true,\"lite\":true,\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"psi_some10\":{psi_some:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used}}},\"pressure\":{{\"avail_pct\":{pct:.1},\"critical\":{crit},\"default_max_ram\":{default_max_ram}}},\"governor\":{gov_json},\"now\":{{\"cpu\":{cpu_last:.1},\"mem\":{mem_last:.1}}},\"prefs\":{prefs_json},\"shelf\":{shelf_json}{mons_part}}}"
+                        "{{\"engine\":\"rust\",\"brief\":true,\"lite\":true,\"mem\":{{\"total_mb\":{total},\"avail_mb\":{avail},\"psi_some10\":{psi_some:.2},\"swap_total_mb\":{swap_total},\"swap_used_mb\":{swap_used}}},\"pressure\":{{\"avail_pct\":{pct:.1},\"critical\":{crit},\"default_max_ram\":{default_max_ram}}},\"governor\":{gov_json},\"now\":{{\"cpu\":{cpu_last:.1},\"mem\":{mem_last:.1}}},\"prefs\":{prefs_json},\"parked\":{parked_json}{mons_part}}}"
                     );
                     if let Ok(mut g) = sc.0.lock() {
                         g.state_lite = Some(frame);
@@ -7239,29 +7407,23 @@ fn main() {
         "inspect" if args.len() == 4 && args[2] == "--name" => cmd_inspect_by_name(&args[3]),
         "inspect" => cmd_inspect(one()),
         "search" if args.len() == 3 => cmd_search(&args[2]),
-        "shelf" if args.len() == 2 => shelf::cmd_shelf(),
-        "park" if args.len() == 3 || (args.len() == 4 && args[3] == "--ghost") => {
+        "parked" if args.len() == 2 => park::cmd_parked(),
+        "park" if args.len() == 3 => {
             let t = target_arg(&args[2]);
             let _ = verify(t);
-            shelf::cmd_park(t.pid, args.len() == 4);
+            park::cmd_park(t.pid);
         }
-        "park-quit" if args.len() == 3 && shelf::valid_id(&args[2]) && !args[2].bytes().all(|b| b.is_ascii_digit()) => {
-            shelf::cmd_park_quit_entry(&args[2]);
+        "unpark" if args.len() == 3 => park::cmd_unpark(&args[2]),
+        "park-close" if args.len() == 3 => park::cmd_park_close(&args[2]),
+        "park-relaunch-resolve" if args.len() == 4 || args.len() == 5 => {
+            let new_pid = args.get(4).and_then(|s| {
+                let mut sp = s.split(':');
+                let p = sp.next()?.parse::<u64>().ok()?;
+                let st = sp.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+                Some((p, st))
+            });
+            park::cmd_relaunch_resolve(&args[2], &args[3], new_pid);
         }
-        "park-quit" if args.len() == 3 || (args.len() == 4 && args[3] == "--ghost") => {
-            let t = target_arg(&args[2]);
-            let _ = verify(t);
-            shelf::cmd_park_quit(t.pid, args.len() == 4);
-        }
-        "park-session" if args.len() == 2 || (args.len() == 3 && args[2] == "--ghost") => {
-            shelf::cmd_park_session(args.len() == 3);
-        }
-        "wake" if args.len() == 3 => shelf::cmd_wake(&args[2]),
-        "shelf-ghost" if args.len() == 4 && (args[3] == "0" || args[3] == "1") => {
-            shelf::cmd_shelf_ghost(&args[2], args[3] == "1");
-        }
-        "shelf-drop" if args.len() == 3 => shelf::cmd_shelf_drop(&args[2]),
-        "shelf-clear" if args.len() == 2 => shelf::cmd_shelf_clear(),
         "governor-explain" => governor::cmd_explain(),
         "governor-release" => {
             let n = governor::release_all();

@@ -83,6 +83,7 @@ PREF_KEYS = {
     "govFrameGuard": "bool", "govFocusBoost": "bool",
     "disableOptimizations": "bool",
     "smoothGraphs": "bool", "graphStyle": "graph_style", "anrMode": "anr_mode",
+    "parkRelaunchMode": "park_relaunch",
     "monitorSurface": "surface", "monitorLabels": "bool",
     "checkUpdates": "bool",
     "memRules": "rules_map",
@@ -1713,8 +1714,10 @@ def frozen_window_addrs(wins):
     m = marker_load_opt()
     if m is None:
         return set()
-    return frozen_addrs_pure(wins, m, pid_fully_stopped,
-                             lambda p: (proc_cgroup(p) or (None,))[0], scope_fully_frozen)
+    addrs = frozen_addrs_pure(wins, m, pid_fully_stopped,
+                              lambda p: (proc_cgroup(p) or (None,))[0], scope_fully_frozen)
+    pk = park_window_addrs()
+    return (addrs - pk) if pk else addrs
 
 
 # ---------- Hyprland ----------
@@ -2405,7 +2408,7 @@ def read_prefs():
             if cleaned:
                 outp[k] = cleaned
             continue
-        elif kind in ("mode", "sort", "px", "engine", "gov_profile", "session_boost", "anr_mode", "surface", "graph_style"):
+        elif kind in ("mode", "sort", "px", "engine", "gov_profile", "session_boost", "anr_mode", "park_relaunch", "surface", "graph_style"):
             ok = isinstance(x, str) and pref_value(kind, x) is not None
         else:
             ok = (isinstance(x, int) and not isinstance(x, bool)
@@ -2432,6 +2435,8 @@ def pref_value(kind, value):
         return value if value in ("auto", "on", "off") else None
     if kind == "anr_mode":
         return value if value in ("auto", "freeze", "off") else None
+    if kind == "park_relaunch":
+        return value if value in ("restore", "ask") else None
     if kind == "surface":
         return value if value in ("glass", "solid", "clear") else None
     if not value.isdigit() or len(value) > 6:
@@ -2701,7 +2706,7 @@ def cmd_state(brief=False):
         "background": background,
         "system": system,
         "suggestions": sug,
-        "shelf": shelf_read_entries(),
+        "parked": park_read_entries(),
     })
 
 
@@ -10330,773 +10335,467 @@ def usage():
 
 # ---------- App Parking ("Aparcar / Shelve") + Persistent Shelf ----------
 
-_SHELF_FILE = "shelf.json"
-_SHELF_LOCK = "shelf.lock"
-_SHELF_CAP = 512 * 1024
-_SHELF_MAX_ENTRIES = 64
-_SHELF_SECRET_KEYS = (
-    "token", "password", "passwd", "secret", "api-key", "apikey",
-    "api_key", "auth", "bearer", "cookie", "session-key",
-    "private-key", "access-key",
-)
+_PARK_FILE = "parked.json"
+_PARK_LOCK = "parked.lock"
+_PARK_THUMBS = "parked-thumbs"
+_PARK_MAX = 48
+_PARK_SPECIAL_PREFIX = "special:tm-parked-"
 
 
-def shelf_valid_id(entry_id):
+def park_valid_id(entry_id):
     return (
         isinstance(entry_id, str)
-        and 0 < len(entry_id) <= 64
+        and 1 <= len(entry_id) <= 48
         and all(c.isalnum() or c in "_-" for c in entry_id)
-        and entry_id.isascii()
     )
 
 
-def shelf_sanitize_argv(raw):
-    out = []
-    skip_next = False
-    for idx, arg in enumerate(raw):
-        if skip_next:
-            skip_next = False
-            continue
-        if idx == 0:
-            out.append(str(arg))
-            continue
-        low = str(arg).lower()
-        if low.startswith("-"):
-            if "=" in low:
-                key = low.split("=", 1)[0]
-                if any(sk in key for sk in _SHELF_SECRET_KEYS):
-                    continue
-            elif any(sk in low for sk in _SHELF_SECRET_KEYS):
-                skip_next = True
-                continue
-        if len(out) >= 32:
-            break
-        out.append(str(arg)[:512])
-    return out
+def _park_valid_special(name):
+    if not isinstance(name, str) or len(name) > 72 or not name.startswith(_PARK_SPECIAL_PREFIX):
+        return False
+    rest = name[len(_PARK_SPECIAL_PREFIX):]
+    return bool(rest) and all(c.isalnum() or c in "_-" for c in rest)
 
 
-def shelf_parse_desktop_exec(exec_line):
-    tokens = []
-    cur = []
-    in_s = False
-    in_d = False
-    esc = False
-    for ch in exec_line:
-        if esc:
-            cur.append(ch)
-            esc = False
-            continue
-        if in_s:
-            if ch == "'":
-                in_s = False
-            else:
-                cur.append(ch)
-            continue
-        if in_d:
-            if ch == '"':
-                in_d = False
-            elif ch == "\\":
-                esc = True
-            else:
-                cur.append(ch)
-            continue
-        if ch == "\\":
-            esc = True
-        elif ch == "'":
-            in_s = True
-        elif ch == '"':
-            in_d = True
-        elif ch.isspace():
-            if cur:
-                tokens.append("".join(cur))
-                cur = []
-        else:
-            cur.append(ch)
-    if cur:
-        tokens.append("".join(cur))
-    i = 0
-    if tokens and tokens[0] == "env":
-        i = 1
-        while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
-            i += 1
-    out = []
-    for tok in tokens[i:]:
-        if len(tok) == 2 and tok.startswith("%"):
-            continue
-        if tok == "%%":
-            out.append("%")
-            continue
-        out.append(tok)
-    return out
-
-
-def shelf_desktop_id_from_unit(unit):
-    if not unit or not unit.startswith("app-"):
+def _park_thumbs_dir():
+    rt = xdg_runtime()
+    if not rt:
         return None
-    body = unit[4:]
-    if body.endswith(".scope"):
-        body = body[:-6]
-    elif body.endswith(".service"):
-        body = body[:-8]
-    else:
+    base = os.path.join(rt, "omarchy-task-manager")
+    tdir = os.path.join(base, _PARK_THUMBS)
+    try:
+        os.makedirs(tdir, mode=0o700, exist_ok=True)
+        os.chmod(tdir, 0o700)
+        return tdir
+    except OSError:
         return None
-    if "-" in body:
-        head, tail = body.rsplit("-", 1)
-        if tail and all(c in "0123456789abcdefABCDEF" for c in tail):
-            body = head
-    body = body.split("@", 1)[0]
-    for pfx in ("uwsm-", "hyprland-", "gnome-"):
-        if body.startswith(pfx):
-            body = body[len(pfx):]
-            break
-    if not body:
+
+
+def _park_valid_thumb(path):
+    rt = xdg_runtime()
+    if not rt or not isinstance(path, str):
+        return False
+    prefix = os.path.join(rt, "omarchy-task-manager", _PARK_THUMBS, "thumb-")
+    return path.startswith(prefix) and path.endswith(".png") and ".." not in path and "\0" not in path
+
+
+def _park_validate_window(w):
+    if not isinstance(w, dict):
         return None
-    decoded = body.replace("\\x2d", "-")
-    return decoded if decoded.endswith(".desktop") else (decoded + ".desktop")
-
-
-def shelf_classify_app(cls, app, desktop_id):
-    c = (cls or "").lower()
-    a = (app or "").lower()
-    def has(keys):
-        return any(k in c or k in a for k in keys)
-    if has(("google-chrome", "chromium", "brave-browser", "brave", "vivaldi",
-            "microsoft-edge", "thorium", "helium", "opera")):
-        return "chromium", "high", "Restores browser windows & tabs"
-    if has(("firefox", "librewolf", "zen-browser", "zen", "waterfox", "floorp")):
-        return "firefox", "high", "Restores browser session"
-    if has(("t3code", "t3-code", "com.t3tools.t3code")):
-        return "editor", "partial", "Threads stay on disk; active agent runs stop"
-    if has(("code", "cursor", "zed", "obsidian", "neovide", "codium", "windsurf", "sublime_text")):
-        return "editor", "high", "App restores workspace & unsaved buffers"
-    if has(("ghostty", "alacritty", "kitty", "foot", "wezterm", "konsole", "gnome-terminal")):
-        return "terminal", "partial", "Reopens in working directory; live shell jobs stop"
-    if has(("spotify", "discord", "vesktop", "slack", "telegram", "signal", "whatsapp")):
-        return "desktop", "high", "Cloud/app state reloads on launch"
-    if desktop_id:
-        return "desktop", "partial", "Relaunches app; internal state is app-managed"
-    return "generic", "low", "Relaunches process without internal RAM state"
-
-
-def _shelf_desktop_dirs():
-    dirs = []
-    home = os.environ.get("HOME", "")
-    if home:
-        dirs.append(home + "/.local/share/applications")
-    xdg = os.environ.get("XDG_DATA_DIRS", "")
-    if xdg:
-        for p in xdg.split(":"):
-            if p:
-                dirs.append(p.rstrip("/") + "/applications")
-    else:
-        dirs.extend(["/usr/local/share/applications", "/usr/share/applications"])
-    return dirs
-
-
-def _shelf_extract_exec(text):
-    in_entry = False
-    for line in text.splitlines():
-        t = line.strip()
-        if t.startswith("["):
-            in_entry = (t == "[Desktop Entry]")
-            continue
-        if in_entry and t.startswith("Exec="):
-            argv = shelf_parse_desktop_exec(t[5:].strip())
-            if argv:
-                return argv
-    return None
-
-
-def _shelf_read_desktop_exec(desktop_id):
-    if not desktop_id or "/" in desktop_id or ".." in desktop_id:
+    addr = w.get("address", "")
+    sws = w.get("special_ws", "")
+    if not valid_address(addr) or not _park_valid_special(sws):
         return None
-    for d in _shelf_desktop_dirs():
-        path = os.path.join(d, desktop_id)
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                argv = _shelf_extract_exec(fh.read(65536))
-                if argv:
-                    return argv
-        except OSError:
-            continue
-    return None
-
-
-def _shelf_find_desktop(unit, cls, app):
-    did = shelf_desktop_id_from_unit(unit)
-    if did:
-        for cand in (did, did.lower()):
-            argv = _shelf_read_desktop_exec(cand)
-            if argv:
-                return cand, argv
-    for cand in (cls, app):
-        c = (cand or "").strip()
-        if not c or "/" in c:
-            continue
-        for name in (c + ".desktop", c.lower() + ".desktop"):
-            argv = _shelf_read_desktop_exec(name)
-            if argv:
-                return name, argv
-    target_c = (cls or "").lower()
-    if target_c:
-        scanned = 0
-        for d in _shelf_desktop_dirs():
-            try:
-                names = os.listdir(d)
-            except OSError:
-                continue
-            for name in names:
-                if scanned >= 400:
-                    break
-                if not name.endswith(".desktop"):
-                    continue
-                scanned += 1
-                try:
-                    with open(os.path.join(d, name), "r", encoding="utf-8", errors="replace") as fh:
-                        txt = fh.read(65536)
-                except OSError:
-                    continue
-                in_entry = False
-                matched = False
-                for line in txt.splitlines():
-                    t = line.strip()
-                    if t.startswith("["):
-                        in_entry = (t == "[Desktop Entry]")
-                        continue
-                    if in_entry and t.startswith("StartupWMClass="):
-                        if t[15:].strip().lower() == target_c:
-                            matched = True
-                            break
-                if matched:
-                    argv = _shelf_extract_exec(txt)
-                    if argv:
-                        return name, argv
-    return "", None
-
-
-def _shelf_validate_entry(raw):
-    if not isinstance(raw, dict):
-        return None
-    eid = raw.get("id")
-    app = raw.get("app")
-    if not shelf_valid_id(eid) or not isinstance(app, str) or not app or len(app) > 128:
-        return None
-    argv = raw.get("argv") if isinstance(raw.get("argv"), list) else []
-    at = raw.get("at") if isinstance(raw.get("at"), list) and len(raw.get("at")) >= 2 else [0, 0]
-    size = raw.get("size") if isinstance(raw.get("size"), list) and len(raw.get("size")) >= 2 else [960, 640]
-    tray_alive = bool(raw.get("tray_alive", False))
-    tray_pid = max(0, int(raw.get("tray_pid") or 0))
-    if tray_alive and (tray_pid == 0 or not _shelf_pid_alive(tray_pid)):
-        tray_alive = False
-        tray_pid = 0
+    thumb = w.get("thumb", "")
+    if thumb and not _park_valid_thumb(thumb):
+        thumb = ""
+    at = w.get("at") if isinstance(w.get("at"), list) and len(w.get("at")) == 2 else [0, 0]
+    sz = w.get("size") if isinstance(w.get("size"), list) and len(w.get("size")) == 2 else [0, 0]
+    mr = w.get("mon_rect") if isinstance(w.get("mon_rect"), list) and len(w.get("mon_rect")) == 4 else [0, 0, 1920, 1080]
     return {
-        "id": eid,
-        "app": app,
-        "title": str(raw.get("title") or "")[:240],
-        "class": str(raw.get("class") or "")[:128],
-        "desktop_id": str(raw.get("desktop_id") or "")[:160],
-        "argv": [str(x)[:512] for x in argv[:32] if isinstance(x, str)],
-        "cwd": str(raw.get("cwd") or "")[:512],
-        "adapter": str(raw.get("adapter") or "generic"),
-        "fidelity": str(raw.get("fidelity") or "low"),
-        "workspace": int(raw.get("workspace") or 1),
-        "workspace_name": str(raw.get("workspace_name") or "")[:64],
-        "monitor": str(raw.get("monitor") or "")[:64],
-        "floating": bool(raw.get("floating", False)),
-        "fullscreen": int(raw.get("fullscreen") or 0),
+        "address": addr,
+        "stable_id": str(w.get("stable_id") or "")[:64],
+        "special_ws": sws,
+        "title": str(w.get("title") or "")[:240],
+        "class": str(w.get("class") or "")[:128],
+        "ws": int(w.get("ws") or 1),
+        "monitor": str(w.get("monitor") or "")[:64],
+        "mon_rect": [int(x) for x in mr],
+        "floating": bool(w.get("floating", False)),
+        "pinned": bool(w.get("pinned", False)),
+        "fullscreen": max(0, min(3, int(w.get("fullscreen") or 0))),
+        "fullscreen_client": max(0, min(3, int(w.get("fullscreen_client") or 0))),
         "at": [int(at[0]), int(at[1])],
-        "size": [int(size[0]), int(size[1])],
-        "freed_ram_mb": max(0, int(raw.get("freed_ram_mb") or 0)),
-        "freed_gpu_mb": max(0, int(raw.get("freed_gpu_mb") or 0)),
-        "parked_at": max(0, int(raw.get("parked_at") or 0)),
-        "ghost": bool(raw.get("ghost", False)),
-        "tray_alive": tray_alive,
-        "tray_pid": tray_pid,
-        "note": str(raw.get("note") or "")[:240],
+        "size": [int(sz[0]), int(sz[1])],
+        "thumb": thumb,
     }
 
 
-def shelf_read_entries():
-    d = state_dir()
+def _park_validate_entry(raw):
+    if not isinstance(raw, dict):
+        return None
+    eid = raw.get("id", "")
+    app = raw.get("app", "")
+    if not park_valid_id(eid) or not isinstance(app, str) or not app or len(app) > 128:
+        return None
+    wins = [_park_validate_window(w) for w in (raw.get("windows") or [])[:64]]
+    wins = [w for w in wins if w is not None]
+    if not wins:
+        return None
+    p0 = wins[0]
+    return {
+        "id": eid,
+        "app": app,
+        "title": str(raw.get("title") or p0["title"])[:240],
+        "class": str(raw.get("class") or p0["class"])[:128],
+        "desktop_id": str(raw.get("desktop_id") or "")[:128],
+        "pid": max(0, int(raw.get("pid") or 0)),
+        "start": max(0, int(raw.get("start") or 0)),
+        "exe": str(raw.get("exe") or "")[:512],
+        "cgroup": str(raw.get("cgroup") or "")[:512],
+        "frozen": bool(raw.get("frozen", False)),
+        "ram_mb": max(0, int(raw.get("ram_mb") or 0)),
+        "saved_ram_mb": max(0, int(raw.get("saved_ram_mb") or 0)),
+        "parked_at": max(0, int(raw.get("parked_at") or 0)),
+        "window_count": len(wins),
+        "thumb": p0["thumb"],
+        "workspace": p0["ws"],
+        "monitor": p0["monitor"],
+        "at": p0["at"],
+        "size": p0["size"],
+        "mon_rect": p0["mon_rect"],
+        "windows": wins,
+    }
+
+
+def park_read_entries():
+    d = runtime()
     if not d:
         return []
-    data = read_json(d, _SHELF_FILE)
-    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+    raw = d.read_string(_PARK_FILE)
+    if not raw:
         return []
-    out = []
-    for item in data["entries"]:
-        v = _shelf_validate_entry(item)
-        if v:
-            out.append(v)
-        if len(out) >= _SHELF_MAX_ENTRIES:
-            break
-    return out
-
-
-def _shelf_write_entries(d, entries):
-    payload = json.dumps({"v": 1, "entries": entries[:_SHELF_MAX_ENTRIES]}, separators=(",", ":")).encode("utf-8")
-    if len(payload) > _SHELF_CAP:
-        return False
     try:
-        d.write_atomic(_SHELF_FILE, payload)
+        doc = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(doc, dict):
+        return []
+    cur_sig = hypr_instance_signature() if "hypr_instance_signature" in globals() else os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    saved_sig = doc.get("instance", "")
+    if saved_sig and cur_sig and saved_sig != cur_sig:
+        return []
+    out_entries = []
+    for item in (doc.get("entries") or [])[:_PARK_MAX]:
+        v = _park_validate_entry(item)
+        if v is not None:
+            out_entries.append(v)
+    return out_entries
+
+
+def park_window_addrs():
+    addrs = set()
+    for e in park_read_entries():
+        for w in e["windows"]:
+            addrs.add(w["address"])
+    return addrs
+
+
+def _park_write_entries(d, entries):
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    payload = {"v": 1, "instance": sig, "entries": entries[:_PARK_MAX]}
+    try:
+        d.write_atomic(_PARK_FILE, (json.dumps(payload, separators=(",", ":")) + "\n").encode())
         return True
     except OSError:
         return False
 
 
-def _shelf_with_lock(fn):
-    d = state_dir()
+def _park_with_lock(fn):
+    d = runtime()
     if not d:
         return None
-    deadline = time.monotonic() + 3.0
-    lock_fd = None
-    while True:
-        try:
-            lock_fd = d.try_lock(_SHELF_LOCK)
-        except OSError:
-            return None
-        if lock_fd is not None:
-            break
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(0.025)
+    fd = None
+    deadline = time.monotonic() + 2.0
     try:
-        entries = shelf_read_entries()
-        return fn(d, entries)
+        while fd is None:
+            fd = d.try_lock(_PARK_LOCK)
+            if fd is None:
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.02)
+        return fn(d, park_read_entries())
+    except OSError:
+        return None
     finally:
-        try:
-            os.close(lock_fd)
-        except OSError:
-            pass
+        if fd is not None:
+            os.close(fd)
 
 
-def _shelf_query_clients():
-    raw = hypr_query("j/clients")
-    if not isinstance(raw, list):
-        return []
-    out = []
-    for c in raw:
-        if not isinstance(c, dict):
-            continue
-        addr = str(c.get("address") or "")
-        if not valid_address(addr):
-            continue
-        title = str(c.get("title") or "")
-        if title.startswith("tm-veil:") or title.startswith("tm-ghost:"):
-            continue
-        ws = c.get("workspace") if isinstance(c.get("workspace"), dict) else {}
-        at = c.get("at") if isinstance(c.get("at"), list) and len(c.get("at")) >= 2 else [0, 0]
-        sz = c.get("size") if isinstance(c.get("size"), list) and len(c.get("size")) >= 2 else [960, 640]
-        out.append({
-            "address": addr,
-            "pid": int(c.get("pid") or 0),
-            "class": str(c.get("class") or ""),
-            "initialClass": str(c.get("initialClass") or ""),
-            "title": title,
-            "workspace": int(ws.get("id") or 1),
-            "workspace_name": str(ws.get("name") or ""),
-            "monitor_id": int(c.get("monitor") or 0),
-            "floating": bool(c.get("floating", False)),
-            "fullscreen": int(c.get("fullscreen") or 0),
-            "at": [int(at[0]), int(at[1])],
-            "size": [int(sz[0]), int(sz[1])],
-        })
-    return out
+def _park_remove_thumbs(entry):
+    for w in entry.get("windows", []):
+        t = w.get("thumb", "")
+        if t and _park_valid_thumb(t):
+            try:
+                os.unlink(t)
+            except OSError:
+                pass
 
 
-def _shelf_pid_alive(pid):
-    st = read_trim("/proc/%d/stat" % pid)
-    if not st or ")" not in st:
+def _park_capture_thumb(stable_id, dest):
+    if not stable_id or len(stable_id) > 64 or not all(c.isalnum() or c in "-_." for c in stable_id):
         return False
-    rest = st.rsplit(")", 1)[1].lstrip()
-    return bool(rest) and rest[0] not in ("Z", "X")
-
-
-def _shelf_family(pid):
-    cg = proc_cgroup(pid)
-    if cg and scope_safe_to_freeze(cg[0], cg[1]):
-        pids = scope_all_procs(cg[0]) or [pid]
-        return pids, cg[0], cg[1]
-    return [pid], None, (cg[1] if cg else "")
-
-
-def _shelf_is_crashpad(pid):
-    return "crashpad" in (fresh_comm(pid) or "").lower()
-
-
-def _shelf_alive_family(members, cgpath):
-    pids = (scope_all_procs(cgpath) or members) if cgpath else members
-    return [p for p in pids if _shelf_pid_alive(p) and not _shelf_is_crashpad(p)]
-
-
-def _shelf_measure_mem(pids):
-    rss_kb = 0
-    for p in pids:
-        txt = read_trim("/proc/%d/status" % p) or ""
-        for line in txt.splitlines():
-            if line.startswith("VmRSS:"):
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].isdigit():
-                    rss_kb += int(parts[1])
-                break
-    return rss_kb // 1024, 0
-
-
-def _shelf_proc_argv(pid):
-    raw = read_kernel("/proc/%d/cmdline" % pid, 32768)
-    if not raw:
-        return []
-    parts = [x.decode("utf-8", "replace") for x in raw.split(b"\x00") if x]
-    return shelf_sanitize_argv(parts)
-
-
-def _shelf_proc_cwd(pid):
+    tmp = dest + ".tmp.png"
     try:
-        p = os.readlink("/proc/%d/cwd" % pid)
-        return p if p.startswith("/") else ""
-    except OSError:
-        return ""
-
-
-def _shelf_terminal_cwd(pid):
-    try:
-        for t in os.listdir("/proc/%d/task" % pid):
-            kids = read_trim("/proc/%d/task/%s/children" % (pid, t)) or ""
-            for tok in kids.split():
-                if tok.isdigit():
-                    cwd = _shelf_proc_cwd(int(tok))
-                    if cwd and cwd != "/":
-                        return cwd
-    except OSError:
-        pass
-    return _shelf_proc_cwd(pid)
-
-
-def _shelf_build_candidate(pid, ghost):
-    members, cgpath, unit = _shelf_family(pid)
-    mset = set(members)
-    app_wins = [w for w in _shelf_query_clients() if w["pid"] in mset]
-    primary = app_wins[0] if app_wins else None
-    comm = fresh_comm(pid)
-    cls = (primary["class"] or primary["initialClass"]) if primary else ""
-    app = cls or comm or ("pid-%d" % pid)
-    low_c, low_a = cls.lower(), app.lower()
-    if (is_protected_pid(pid) or "quickshell" in low_c or "quickshell" in low_a
-            or low_c == "omarchy-task-manager" or low_a == "task-manager"):
-        return None, "protected_process"
-    desktop_id, desktop_argv = _shelf_find_desktop(unit, cls, app)
-    adapter, fidelity, note = shelf_classify_app(cls, app, desktop_id)
-    argv = list(desktop_argv) if desktop_argv else _shelf_proc_argv(pid)
-    if not argv and comm:
-        argv = [comm]
-    if adapter == "chromium" and "--restore-last-session" not in argv:
-        argv.append("--restore-last-session")
-    cwd = _shelf_terminal_cwd(pid) if adapter == "terminal" else _shelf_proc_cwd(pid)
-    mon_map = {}
-    mons = hypr_query("j/monitors")
-    if isinstance(mons, list):
-        for m in mons:
-            if isinstance(m, dict) and "id" in m and "name" in m:
-                mon_map[int(m["id"])] = str(m["name"])
-    ram_mb, gpu_mb = _shelf_measure_mem(members)
-    clean_tag = "".join(ch for ch in app.lower() if ch.isalnum())[:12] or "app"
-    entry = {
-        "id": "sh_%s_%d" % (clean_tag, int(time.time() * 1000)),
-        "app": app,
-        "title": primary["title"] if primary else app,
-        "class": cls,
-        "desktop_id": desktop_id,
-        "argv": argv,
-        "cwd": cwd,
-        "adapter": adapter,
-        "fidelity": fidelity,
-        "workspace": primary["workspace"] if primary else 1,
-        "workspace_name": primary["workspace_name"] if primary else "1",
-        "monitor": mon_map.get(primary["monitor_id"], "") if primary else "",
-        "floating": primary["floating"] if primary else False,
-        "fullscreen": primary["fullscreen"] if primary else 0,
-        "at": primary["at"] if primary else [0, 0],
-        "size": primary["size"] if primary else [960, 640],
-        "freed_ram_mb": ram_mb,
-        "freed_gpu_mb": gpu_mb,
-        "parked_at": int(time.time()),
-        "ghost": bool(ghost),
-        "tray_alive": False,
-        "tray_pid": 0,
-        "note": note,
-    }
-    return (entry, app_wins, members, cgpath), None
-
-
-def _shelf_commit(entry):
-    def _op(d, entries):
-        entries = [e for e in entries if e["id"] != entry["id"]]
-        entries.insert(0, entry)
-        return _shelf_write_entries(d, entries[:_SHELF_MAX_ENTRIES])
-    return bool(_shelf_with_lock(_op))
-
-
-def _shelf_park_one(pid, ghost, force_tray_sigterm):
-    try:
-        thaw_family(pid)
+        res = subprocess.run(
+            ["grim", "-T", stable_id, "-s", "0.5", "-l", "1", tmp],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=0.7,
+        )
+        if res.returncode == 0 and os.path.exists(tmp):
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dest)
+            return True
     except Exception:
         pass
-    time.sleep(0.12)
-    built, err = _shelf_build_candidate(pid, ghost)
-    if err:
-        return {"ok": False, "status": "error", "reason": err}
-    entry, app_wins, members, cgpath = built
-    if not entry["argv"]:
-        return {"ok": False, "status": "error", "reason": "no_launch_recipe", "app": entry["app"]}
-    mset = set(members)
-
-    if force_tray_sigterm:
-        for p in members:
-            fd = pin(p)
-            if fd:
-                try:
-                    fd.signal(signal.SIGTERM)
-                finally:
-                    fd.close()
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            if not _shelf_alive_family(members, cgpath):
-                saved = _shelf_commit(entry)
-                return {"ok": saved, "status": "parked" if saved else "error", "entry": entry}
-            time.sleep(0.12)
-        alive = _shelf_alive_family(members, cgpath)
-        ram_mb, gpu_mb = _shelf_measure_mem(alive)
-        return {"ok": False, "status": "tray_alive", "pid": pid, "app": entry["app"],
-                "rss_mb": ram_mb, "gpu_mb": gpu_mb, "reason": "still_alive_after_sigterm"}
-
-    multi_browser = entry["adapter"] in ("chromium", "firefox") and len(app_wins) > 1
-    if multi_browser:
-        root_pid = min(members) if members else pid
-        fd = pin(root_pid)
-        if fd:
-            try:
-                fd.signal(signal.SIGTERM)
-            finally:
-                fd.close()
-    elif app_wins:
-        cmds = [
-            'dispatch hl.dsp.window.close({ window = "address:%s" })' % w["address"]
-            for w in app_wins if valid_address(w["address"])
-        ]
-        if cmds:
-            hypr_batch(cmds)
-    else:
-        return {"ok": False, "status": "tray_alive", "pid": pid, "app": entry["app"],
-                "rss_mb": entry["freed_ram_mb"], "gpu_mb": entry["freed_gpu_mb"], "entry": entry}
-
-    win_deadline = time.monotonic() + 4.0
-    wins_closed_at = None
-    while True:
-        alive = _shelf_alive_family(members, cgpath)
-        if not alive:
-            entry["tray_alive"] = False
-            entry["tray_pid"] = 0
-            saved = _shelf_commit(entry)
-            return {"ok": saved, "status": "parked" if saved else "error", "entry": entry}
-        rem_wins = [w for w in _shelf_query_clients() if w["pid"] in mset]
-        if not rem_wins:
-            if wins_closed_at is None:
-                wins_closed_at = time.monotonic()
-            if (time.monotonic() - wins_closed_at) >= 7.5:
-                ram_mb, gpu_mb = _shelf_measure_mem(alive)
-                entry["tray_alive"] = True
-                entry["tray_pid"] = min(alive)
-                _shelf_commit(entry)
-                return {"ok": False, "status": "tray_alive", "id": entry["id"], "pid": entry["tray_pid"],
-                        "app": entry["app"], "rss_mb": ram_mb, "gpu_mb": gpu_mb, "entry": entry}
-        elif time.monotonic() >= win_deadline:
-            w = rem_wins[0]
-            if valid_address(w["address"]):
-                hypr_dispatch('hl.dsp.focus({ window = "address:%s" })' % w["address"])
-            return {"ok": False, "status": "prompting", "pid": pid, "app": entry["app"],
-                    "addr": w["address"], "title": w["title"], "reason": "window_still_open"}
-        time.sleep(0.12)
-
-
-def cmd_park_quit_entry(entry_id):
-    if not shelf_valid_id(entry_id):
-        out({"ok": False, "status": "error", "reason": "bad_id"})
-        return
-    entry = next((e for e in shelf_read_entries() if e["id"] == entry_id), None)
-    if not entry:
-        out({"ok": False, "status": "error", "reason": "not_found"})
-        return
-    tpid = entry.get("tray_pid", 0)
-    if tpid > 1 and _shelf_pid_alive(tpid):
-        members, cgpath, _ = _shelf_family(tpid)
-        for p in members:
-            fd = pin(p)
-            if fd:
-                try:
-                    fd.signal(signal.SIGTERM)
-                finally:
-                    fd.close()
-        deadline = time.monotonic() + 3.5
-        while time.monotonic() < deadline:
-            if not _shelf_alive_family(members, cgpath):
-                break
-            time.sleep(0.12)
-        alive = _shelf_alive_family(members, cgpath)
-        if alive:
-            ram_mb, gpu_mb = _shelf_measure_mem(alive)
-            out({"ok": False, "status": "tray_alive", "id": entry_id, "pid": tpid,
-                 "app": entry["app"], "rss_mb": ram_mb, "gpu_mb": gpu_mb,
-                 "reason": "still_alive_after_sigterm"})
-            return
-    entry["tray_alive"] = False
-    entry["tray_pid"] = 0
-    saved = _shelf_commit(entry)
-    out({"ok": saved, "status": "parked" if saved else "error", "entry": entry})
-
-
-def cmd_shelf():
-    entries = shelf_read_entries()
-    out({
-        "entries": entries,
-        "total_ram_mb": sum(e["freed_ram_mb"] for e in entries),
-        "total_gpu_mb": sum(e["freed_gpu_mb"] for e in entries),
-    })
-
-
-def cmd_park(pid, ghost=False):
-    out(_shelf_park_one(pid, ghost, False))
-
-
-def cmd_park_quit(pid, ghost=False):
-    out(_shelf_park_one(pid, ghost, True))
-
-
-def cmd_park_session(ghost=False):
-    seen = set()
-    targets = []
-    for c in _shelf_query_clients():
-        p = c["pid"]
-        if p <= 1:
-            continue
-        app = c["class"] or c["initialClass"]
-        low_c, low_a = c["class"].lower(), app.lower()
-        if (is_protected_pid(p) or "quickshell" in low_c or "quickshell" in low_a
-                or low_c == "omarchy-task-manager"):
-            continue
-        cg = proc_cgroup(p)
-        key = cg[1] if (cg and scope_safe_to_freeze(cg[0], cg[1])) else ("pid:%d" % p)
-        if key not in seen:
-            seen.add(key)
-            targets.append(p)
-    parked, prompting, tray_alive = [], [], []
-    freed_ram = freed_gpu = 0
-    for p in targets:
-        r = _shelf_park_one(p, ghost, False)
-        st = r.get("status")
-        if st == "parked" and "entry" in r:
-            freed_ram += int(r["entry"].get("freed_ram_mb", 0))
-            freed_gpu += int(r["entry"].get("freed_gpu_mb", 0))
-            parked.append(r["entry"])
-        elif st == "prompting":
-            prompting.append(r)
-        elif st == "tray_alive":
-            tray_alive.append(r)
-    out({
-        "ok": not prompting and not tray_alive,
-        "parked": parked,
-        "prompting": prompting,
-        "tray_alive": tray_alive,
-        "freed_ram_mb": freed_ram,
-        "freed_gpu_mb": freed_gpu,
-    })
-
-
-def cmd_wake(entry_id):
-    if not shelf_valid_id(entry_id):
-        out({"ok": False, "reason": "bad_id"})
-        return
-    entry = next((e for e in shelf_read_entries() if e["id"] == entry_id), None)
-    if not entry:
-        out({"ok": False, "reason": "not_found"})
-        return
-    if not entry["argv"]:
-        out({"ok": False, "reason": "empty_argv"})
-        return
-    before_addrs = {c["address"] for c in _shelf_query_clients()}
-    cwd = entry["cwd"] if entry["cwd"] and os.path.isdir(entry["cwd"]) else None
     try:
-        proc = subprocess.Popen(
-            entry["argv"],
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError as e:
-        out({"ok": False, "reason": "spawn_failed", "error": str(e)})
-        return
-    _shelf_with_lock(lambda d, es: _shelf_write_entries(d, [e for e in es if e["id"] != entry_id]))
-    target_c = (entry["class"] or "").lower()
-    placed = False
-    deadline = time.monotonic() + 2.4
-    while time.monotonic() < deadline:
-        time.sleep(0.15)
-        for c in _shelf_query_clients():
-            if c["address"] in before_addrs:
-                continue
-            if c["pid"] == proc.pid or (target_c and (c["class"].lower() == target_c or c["initialClass"].lower() == target_c)):
-                cmds = []
-                if entry["workspace"] > 0 and c["workspace"] != entry["workspace"]:
-                    cmds.append('dispatch hl.dsp.window.move({ workspace = "%d", follow = false, window = "address:%s" })'
-                                % (entry["workspace"], c["address"]))
-                if entry["floating"] and not c["floating"]:
-                    cmds.append('dispatch hl.dsp.window.float({ window = "address:%s", action = "toggle" })' % c["address"])
-                if entry["floating"] and entry["size"][0] > 60 and entry["size"][1] > 60:
-                    cmds.append('dispatch hl.dsp.window.resize({ window = "address:%s", x = %d, y = %d })'
-                                % (c["address"], entry["size"][0], entry["size"][1]))
-                    cmds.append('dispatch hl.dsp.window.move({ x = %d, y = %d, window = "address:%s" })'
-                                % (entry["at"][0], entry["at"][1], c["address"]))
-                if cmds:
-                    hypr_batch(cmds)
-                placed = True
-                break
-        if placed:
-            break
-    out({"ok": True, "id": entry_id, "app": entry["app"], "pid": proc.pid, "placed": placed})
+        os.unlink(tmp)
+    except OSError:
+        pass
+    return False
 
 
-def cmd_shelf_ghost(entry_id, on):
-    if not shelf_valid_id(entry_id):
-        out({"ok": False, "reason": "bad_id"})
-        return
+def _park_reconcile():
     def _op(d, entries):
-        found = False
+        if not entries:
+            return []
+        clients = hypr_query("clients") or []
+        live_addrs = {c.get("address") for c in clients if isinstance(c, dict)}
+        kept = []
+        changed = False
         for e in entries:
-            if e["id"] == entry_id:
-                e["ghost"] = bool(on)
-                found = True
-                break
-        return found and _shelf_write_entries(d, entries)
-    ok = bool(_shelf_with_lock(_op))
-    out({"ok": ok, "id": entry_id, "ghost": bool(on)})
+            alive = start_time(e["pid"]) == e["start"]
+            e["windows"] = [w for w in e["windows"] if w["address"] in live_addrs]
+            if not alive or not e["windows"]:
+                _park_remove_thumbs(e)
+                changed = True
+            else:
+                kept.append(e)
+        if changed:
+            _park_write_entries(d, kept)
+        return kept
+    res = _park_with_lock(_op)
+    return res if res is not None else park_read_entries()
 
 
-def cmd_shelf_drop(entry_id):
-    if not shelf_valid_id(entry_id):
-        out({"ok": False, "reason": "bad_id"})
+def cmd_parked():
+    out(_park_reconcile())
+
+
+def cmd_park(pid):
+    st = start_time(pid)
+    if st is None:
+        out({"ok": False, "status": "gone"})
         return
-    def _op(d, entries):
-        nxt = [e for e in entries if e["id"] != entry_id]
-        return len(nxt) != len(entries) and _shelf_write_entries(d, nxt)
-    ok = bool(_shelf_with_lock(_op))
-    out({"ok": ok, "id": entry_id})
+    if is_protected_pid(pid):
+        out({"ok": False, "status": "protected"})
+        return
+    app = fresh_comm(pid)
+    cg_info = proc_cgroup(pid)
+    scope_cg = ""
+    if cg_info and scope_safe_to_freeze(cg_info[0], cg_info[1]):
+        scope_cg = cg_info[0]
+        pids = scope_all_procs(scope_cg) or [pid]
+    else:
+        pids = [pid]
+    pid_set = set(pids)
+    clients = hypr_query("clients") or []
+    mons_raw = hypr_query("monitors") or []
+    mons = {}
+    for m in mons_raw:
+        if isinstance(m, dict):
+            sc = max(0.5, float(m.get("scale") or 1.0))
+            mons[int(m.get("id") or 0)] = (
+                str(m.get("name") or ""),
+                [int(m.get("x") or 0), int(m.get("y") or 0), int(round(int(m.get("width") or 1920) / sc)), int(round(int(m.get("height") or 1080) / sc))],
+            )
+    act_ws = hypr_query("activeworkspace")
+    active_ws = int(act_ws.get("id") or 1) if isinstance(act_ws, dict) and int(act_ws.get("id") or 0) > 0 else 1
+    matched = [
+        c for c in clients
+        if isinstance(c, dict)
+        and c.get("mapped", True)
+        and int(c.get("pid") or 0) in pid_set
+        and not str((c.get("workspace") or {}).get("name") or "").startswith(_PARK_SPECIAL_PREFIX)
+    ]
+    if not matched:
+        out({"ok": False, "status": "no_window"})
+        return
+    matched.sort(key=lambda c: int(c.get("focusHistoryID") or 999999))
+    slug = "".join(ch for ch in app.lower() if ch.isalnum())[:10] or "app"
+    eid = f"pk_{slug}_{pid}_{int(time.time() * 1000) % 1000000:06d}"
+    tdir = _park_thumbs_dir()
+    pwins = []
+    for idx, c in enumerate(matched):
+        addr = c.get("address", "")
+        if not valid_address(addr):
+            continue
+        sid = str(c.get("stableId") or "")
+        ws = int((c.get("workspace") or {}).get("id") or active_ws)
+        if ws <= 0:
+            ws = active_ws
+        mname, mrect = mons.get(int(c.get("monitor") or 0), ("", [0, 0, 1920, 1080]))
+        thumb = ""
+        if idx < 4 and tdir:
+            tp = os.path.join(tdir, f"thumb-{eid}-{idx}.png")
+            if _park_capture_thumb(sid, tp):
+                thumb = tp
+        pwins.append({
+            "address": addr,
+            "stable_id": sid,
+            "special_ws": f"{_PARK_SPECIAL_PREFIX}{eid}-{idx}",
+            "title": str(c.get("title") or app)[:240],
+            "class": str(c.get("class") or app)[:128],
+            "ws": ws,
+            "monitor": mname,
+            "mon_rect": mrect,
+            "floating": bool(c.get("floating", False)),
+            "pinned": bool(c.get("pinned", False)),
+            "fullscreen": max(0, min(3, int(c.get("fullscreen") or 0))),
+            "fullscreen_client": max(0, min(3, int(c.get("fullscreenClient") or 0))),
+            "at": [int((c.get("at") or [0, 0])[0]), int((c.get("at") or [0, 0])[1])],
+            "size": [int((c.get("size") or [0, 0])[0]), int((c.get("size") or [0, 0])[1])],
+            "thumb": thumb,
+        })
+    if not pwins:
+        out({"ok": False, "status": "no_window"})
+        return
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        exe = ""
+    entry = _park_validate_entry({
+        "id": eid,
+        "app": app,
+        "title": pwins[0]["title"],
+        "class": pwins[0]["class"],
+        "desktop_id": pwins[0]["class"],
+        "pid": pid,
+        "start": st,
+        "exe": exe,
+        "cgroup": scope_cg,
+        "frozen": False,
+        "ram_mb": 0,
+        "saved_ram_mb": 0,
+        "parked_at": int(time.time()),
+        "windows": pwins,
+    })
+    if not _park_with_lock(lambda d, es: _park_write_entries(d, [entry] + [x for x in es if not (x["pid"] == pid and x["start"] == st)])):
+        _park_remove_thumbs(entry)
+        out({"ok": False, "status": "save_error"})
+        return
+    can_freeze = app not in EXCLUDE_COMMS and app not in PROTECT_COMMS
+    if can_freeze and scope_cg:
+        anr_suppress_once()
+        if cg_write(scope_cg, "cgroup.freeze", "1"):
+            entry["frozen"] = True
+            _park_with_lock(lambda d, es: _park_write_entries(d, [entry if x["id"] == eid else x for x in es]))
+    cmds = []
+    for w in pwins:
+        cmds.append(f'dispatch hl.dsp.window.set_prop({{ prop = "no_anim", value = "1", window = "address:{w["address"]}" }})')
+        if w["pinned"]:
+            cmds.append(f'dispatch hl.dsp.window.pin({{ window = "address:{w["address"]}" }})')
+        if w["fullscreen"] > 0:
+            cmds.append(f'dispatch hl.dsp.window.fullscreen({{ mode = 0, window = "address:{w["address"]}" }})')
+        cmds.append(f'dispatch hl.dsp.window.move({{ workspace = "{w["special_ws"]}", follow = false, window = "address:{w["address"]}" }})')
+    cmds.append(f'dispatch hl.dsp.focus({{ workspace = "{active_ws}" }})')
+    hypr_batch(cmds)
+    out({"ok": True, "status": "parked", "entry": entry})
 
 
-def cmd_shelf_clear():
-    ok = bool(_shelf_with_lock(lambda d, _: _shelf_write_entries(d, [])))
-    out({"ok": ok})
+def _park_unpark_one(eid, focus_origin=True):
+    if not park_valid_id(eid):
+        return None
+    entries = park_read_entries()
+    entry = next((e for e in entries if e["id"] == eid), None)
+    if entry is None:
+        return None
+    cmds = []
+    for idx, w in enumerate(entry["windows"]):
+        addr = w["address"]
+        cmds.append(f'dispatch hl.dsp.window.set_prop({{ prop = "no_anim", value = "1", window = "address:{addr}" }})')
+        cmds.append(f'dispatch hl.dsp.window.move({{ workspace = "{max(1, w["ws"])}", follow = false, window = "address:{addr}" }})')
+        if w["floating"]:
+            cmds.append(f'dispatch hl.dsp.window.resize({{ window = "address:{addr}", x = {max(120, w["size"][0])}, y = {max(80, w["size"][1])} }})')
+            cmds.append(f'dispatch hl.dsp.window.move({{ window = "address:{addr}", x = {w["at"][0]}, y = {w["at"][1]} }})')
+        if w["pinned"]:
+            cmds.append(f'dispatch hl.dsp.window.pin({{ window = "address:{addr}" }})')
+        if w["fullscreen"] > 0:
+            mode = 0 if w["fullscreen"] >= 2 else 1
+            cmds.append(f'dispatch hl.dsp.window.fullscreen({{ mode = {mode}, window = "address:{addr}" }})')
+    if focus_origin and entry["windows"]:
+        p0 = entry["windows"][0]
+        cmds.append(f'dispatch hl.dsp.focus({{ workspace = "{max(1, p0["ws"])}" }})')
+        cmds.append(f'dispatch hl.dsp.window.focus({{ window = "address:{p0["address"]}" }})')
+        cmds.append(f'dispatch hl.dsp.window.alter_zorder({{ mode = "top", window = "address:{p0["address"]}" }})')
+    if cmds:
+        hypr_batch(cmds)
+    if entry["frozen"] and entry["cgroup"]:
+        cg_write(entry["cgroup"], "cgroup.freeze", "0")
+    _park_remove_thumbs(entry)
+    _park_with_lock(lambda d, es: _park_write_entries(d, [x for x in es if x["id"] != eid]))
+    return entry
 
+
+def cmd_unpark(arg):
+    if arg == "--all":
+        ids = [e["id"] for e in park_read_entries()]
+        restored = [e for e in (_park_unpark_one(i, False) for i in ids) if e]
+        out({"ok": True, "status": "unparked_all", "entries": restored})
+        return
+    e = _park_unpark_one(arg, True)
+    if e:
+        out({"ok": True, "status": "unparked", "entry": e})
+    else:
+        out({"ok": False, "status": "not_found"})
+
+
+def cmd_park_close(eid):
+    if not park_valid_id(eid):
+        out({"ok": False, "status": "invalid_id"})
+        return
+    entry = next((e for e in park_read_entries() if e["id"] == eid), None)
+    if not entry:
+        out({"ok": False, "status": "not_found"})
+        return
+    if entry["frozen"] and entry["cgroup"]:
+        cg_write(entry["cgroup"], "cgroup.freeze", "0")
+    cmds = [f'dispatch hl.dsp.window.close({{ window = "address:{w["address"]}" }})' for w in entry["windows"]]
+    if cmds:
+        hypr_batch(cmds)
+    wanted = {w["address"] for w in entry["windows"]}
+    deadline = time.monotonic() + 2.5
+    rem = len(wanted)
+    while time.monotonic() < deadline:
+        time.sleep(0.12)
+        live = {c.get("address") for c in (hypr_query("clients") or []) if isinstance(c, dict)}
+        rem = sum(1 for a in wanted if a in live)
+        if rem == 0:
+            break
+    if rem > 0:
+        restored = _park_unpark_one(eid, True) or entry
+        out({"ok": True, "status": "prompting", "entry": restored})
+        return
+    _park_remove_thumbs(entry)
+    _park_with_lock(lambda d, es: _park_write_entries(d, [x for x in es if x["id"] != eid]))
+    out({"ok": True, "status": "closed", "id": eid})
+
+
+def cmd_park_relaunch_resolve(eid, choice, new_pid_arg=None):
+    np = 0
+    ns = 0
+    if new_pid_arg:
+        parts = new_pid_arg.split(":", 1)
+        if parts[0].isdigit():
+            np = int(parts[0])
+            ns = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    if choice == "restore":
+        if np > 1 and (ns == 0 or start_time(np) == ns):
+            try:
+                os.kill(np, signal.SIGTERM)
+                os.kill(np, signal.SIGCONT)
+            except OSError:
+                pass
+        cmd_unpark(eid)
+    elif choice == "new":
+        cmd_park_close(eid)
+        if np > 1 and (ns == 0 or start_time(np) == ns):
+            try:
+                os.kill(np, signal.SIGCONT)
+            except OSError:
+                pass
+    else:
+        out({"ok": False, "status": "bad_choice"})
 
 def main(args):
     if not args:
@@ -11125,32 +10824,20 @@ def main(args):
         targeted[cmd](one())
     elif cmd == "search" and len(args) == 2:
         cmd_search(args[1])
-    elif cmd == "shelf" and len(args) == 1:
-        cmd_shelf()
-    elif cmd == "park" and (len(args) == 2 or (len(args) == 3 and args[2] == "--ghost")):
+    elif cmd == "parked" and len(args) == 1:
+        cmd_parked()
+    elif cmd == "park" and len(args) == 2:
         t = parse_target(args[1])
         if t is None:
             usage()
         verify(t)
-        cmd_park(t[0], len(args) == 3)
-    elif cmd == "park-quit" and len(args) == 2 and shelf_valid_id(args[1]) and not args[1].isdigit():
-        cmd_park_quit_entry(args[1])
-    elif cmd == "park-quit" and (len(args) == 2 or (len(args) == 3 and args[2] == "--ghost")):
-        t = parse_target(args[1])
-        if t is None:
-            usage()
-        verify(t)
-        cmd_park_quit(t[0], len(args) == 3)
-    elif cmd == "park-session" and (len(args) == 1 or (len(args) == 2 and args[1] == "--ghost")):
-        cmd_park_session(len(args) == 2)
-    elif cmd == "wake" and len(args) == 2:
-        cmd_wake(args[1])
-    elif cmd == "shelf-ghost" and len(args) == 3 and args[2] in ("0", "1"):
-        cmd_shelf_ghost(args[1], args[2] == "1")
-    elif cmd == "shelf-drop" and len(args) == 2:
-        cmd_shelf_drop(args[1])
-    elif cmd == "shelf-clear" and len(args) == 1:
-        cmd_shelf_clear()
+        cmd_park(t[0])
+    elif cmd == "unpark" and len(args) == 2:
+        cmd_unpark(args[1])
+    elif cmd == "park-close" and len(args) == 2:
+        cmd_park_close(args[1])
+    elif cmd == "park-relaunch-resolve" and len(args) in (3, 4):
+        cmd_park_relaunch_resolve(args[1], args[2], args[3] if len(args) == 4 else None)
     elif cmd == "governor-release":
         print("released %d" % governor_release())
     elif cmd == "governor-explain":
