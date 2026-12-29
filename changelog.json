@@ -1,5 +1,53 @@
 [
   {
+    "version": "0.9.7",
+    "date": "2026-12-29",
+    "title": {
+      "en": "Live App Parking, Detached Inspector, Frameless Windows & Upstream Star Badges",
+      "es": "Aparcado en vivo, Inspector desacoplado, ventanas sin borde y estrellas upstream",
+      "pt": "Estacionamento ao vivo, Inspetor destacado, janelas sem borda e selos upstream",
+      "fr": "Mise en veille vive, Inspecteur détaché, fenêtres sans bordure et badges upstream",
+      "de": "Live-App-Parken, abgedockter Inspektor, rahmenlose Fenster & Upstream-Badges"
+    },
+    "items": {
+      "en": [
+        "Live App Parking (Park): freezes apps in their cgroup, reclaims idle pages to zram, and parks windows into isolated special workspaces with live grim thumbnails, clipboard preservation, MPRIS pause, implosion/expansion animations, adaptive top-bar chips, a hover thumbnail card + mini-panel, relaunch interception (Restore or Ask), recovery guard, and clean unpark on shutdown — while keeping Pause + Omi veils intact.",
+        "Frameless fresh-install windows: strips Hyprland borders (border_size=0), titlebar decorations (decorate=false), and shadows (no_shadow=true) via live IPC on open for Task Manager, System Monitor widgets, and detached Process Inspectors — works out of the box without editing hyprland.lua.",
+        "Deep process search & detached Process Inspector: multi-term '+' search across small background daemons, clickable sparklines opening a live inspector, standalone ProcessDetailWindow with draggable Wayland titlebar and resize grip, and follow-by-name across restarts.",
+        "Upstream Star PR badges & Observer mode: Settings → Lab now highlights merged Omarchy PRs (#22607 +cpu, #23096 +nice, #23302 Smart I/O Scheduler) with clickable links, automatic backport on stable Omarchy, 1-click redundant cleanup, optional closed-upstream opt-ins (#22644 Blur X-Ray, #22832 two-tier zram), and a 100% reversible Disable optimizations (Observer mode) A/B master toggle.",
+        "10 fps translation-glided graphs, 1:1 Wayland scrolling & memory.high livelock fix: paints CPU/RAM/GPU curves and row sparklines once per sample and slides them by translation (~10 fps), adds smooth 1:1 Wayland wheel/touchpad scrolling across all views, and prevents memory.high livelocks on GEM VRAM, layer-shell, and SIGSTOP scopes."
+      ],
+      "es": [
+        "Aparcado en vivo (Aparcar): congela la app en su cgroup, drena páginas inactivas a zram y aparta sus ventanas a workspaces especiales aislados con miniaturas grim en vivo, protección de portapapeles, pausa MPRIS, animación de implosión/expansión, chips adaptativos en la barra superior, vista previa al pasar el cursor + mini panel, detección de relanzamiento (Restaurar o Preguntar), guardia de recuperación y desaparque limpio al apagar — manteniendo intacta la Pausa con velos de Omi.",
+        "Ventanas sin borde en instalaciones nuevas: elimina automáticamente bordes de Hyprland (border_size=0), barras de título (decorate=false) y sombras (no_shadow=true) vía IPC en vivo al abrir Task Manager, los monitores gráficos y el inspector desacoplado, sin tocar hyprland.lua.",
+        "Búsqueda profunda e Inspector de procesos desacoplado: búsqueda multitérmino con '+' incluyendo demonios pequeños, sparklines clicables para abrir el inspector en vivo, ventana flotante independiente ProcessDetailWindow con barra arrastrable y redimensión, y seguimiento por nombre entre reinicios.",
+        "Estrellas de PRs upstream y Modo Observador: Preferencias → Lab muestra con enlaces directos las mejoras ya integradas en Omarchy (#22607 +cpu, #23096 +nice, #23302 Smart I/O Scheduler), backport automático en Omarchy estable, limpieza en 1 clic de parches redundantes, opt-ins cerrados (#22644 Blur X-Ray, #22832 zram de 2 niveles) y el interruptor maestro 100% reversible Desactivar optimizaciones (modo observador) para pruebas A/B.",
+        "Gráficos deslizados a 10 fps, scroll 1:1 en Wayland y fix de livelock memory.high: pinta curvas CPU/RAM/GPU y sparklines una sola vez por muestra y los desliza por traslación (~10 fps), activa scroll 1:1 en rueda/touchpad en todas las vistas y previene bloqueos de memory.high en scopes con GEM VRAM, layer-shell o SIGSTOP."
+      ],
+      "pt": [
+        "Estacionamento ao vivo (Aparcar): congela o app no cgroup, recupera páginas ociosas para zram e move janelas para workspaces especiais isolados com miniaturas grim, proteção da área de transferência, pausa MPRIS, animação de implosão/expansão, chips na barra superior, prévia ao passar o mouse + mini painel, detecção de reabertura (Restaurar ou Perguntar) e recuperação segura — mantendo a Pausa com véus do Omi intacta.",
+        "Janelas sem borda em instalações novas: remove bordas do Hyprland (border_size=0), barra de título (decorate=false) e sombras (no_shadow=true) via IPC ao abrir o Task Manager, monitores gráficos e inspetores destacados, sem editar hyprland.lua.",
+        "Busca profunda e Inspetor destacado: busca multitermo com '+' incluindo daemons pequenos, sparklines clicáveis abrindo o inspetor ao vivo, janela ProcessDetailWindow destacada com arraste/redimensionamento Wayland e acompanhamento por nome após reinícios.",
+        "Selos de PRs upstream e Modo Observador: Preferências → Lab destaca os PRs aceitos no Omarchy (#22607 +cpu, #23096 +nice, #23302 Smart I/O Scheduler) com backport automático no Omarchy estável, limpeza em 1 clique, opt-ins opcionais (#22644 Blur X-Ray, #22832 zram em 2 níveis) e o interruptor mestre reversível Desativar otimizações para testes A/B.",
+        "Gráficos deslizantes a 10 fps, rolagem 1:1 no Wayland e fix de livelock memory.high: redesenha curvas CPU/RAM/GPU uma vez por amostra com translação a ~10 fps, rolagem direta 1:1 em todas as views e proteção contra livelock de memory.high em GEM VRAM, layer-shell e SIGSTOP."
+      ],
+      "fr": [
+        "Mise en veille vive (Garer) : gèle l'application dans son cgroup, récupère les pages inactives vers zram et place les fenêtres dans des espaces spéciaux isolés avec vignettes grim, préservation du presse-papiers, pause MPRIS, animation d'implosion/expansion, puces adaptatives dans la barre supérieure, aperçu au survol + mini-panneau, interception de relance (Restaurer ou Demander) et reprise propre à l'extinction — tout en conservant la Pause avec voiles Omi.",
+        "Fenêtres sans bordure sur installation neuve : retire automatiquement bordures Hyprland (border_size=0), décorations (decorate=false) et ombres (no_shadow=true) via IPC à l'ouverture du Task Manager, des moniteurs graphiques et de l'inspecteur détaché, sans toucher à hyprland.lua.",
+        "Recherche approfondie et Inspecteur détaché : recherche multi-termes '+' incluant les petits démons, sparklines cliquables vers l'inspecteur temps réel, fenêtre ProcessDetailWindow autonome avec barre déplaçable Wayland et suivi par nom après redémarrage.",
+        "Badges PR upstream et Mode Observateur : Préférences → Labo met en avant les PR intégrés dans Omarchy (#22607 +cpu, #23096 +nice, #23302 Smart I/O Scheduler) avec rétroportage automatique sur Omarchy stable, nettoyage en 1 clic, options fermées (#22644 Blur X-Ray, #22832 zram 2 niveaux) et l'interrupteur réversible Désactiver les optimisations pour les tests A/B.",
+        "Graphiques glissés à 10 fps, défilement Wayland 1:1 et correctif livelock memory.high : dessine les courbes CPU/RAM/GPU une fois par échantillon avec glissement par translation (~10 fps), défilement direct 1:1 sur toutes les vues et protection contre les livelocks memory.high sur GEM VRAM, layer-shell et SIGSTOP."
+      ],
+      "de": [
+        "Live-App-Parken: friert Apps in ihrer cgroup ein, lagert inaktive Seiten in zram aus und parkt Fenster in isolierten Special-Workspaces mit grim-Vorschaubildern, Zwischenablage-Schutz, MPRIS-Pause, Implosions-/Expansionsanimation, adaptiven Top-Bar-Chips, Hover-Vorschau + Mini-Panel, Neustart-Abfangen (Wiederherstellen oder Fragen) und sauberem Entparken beim Herunterfahren — während Pause + Omi-Schleier erhalten bleiben.",
+        "Rahmenlose Fenster bei Neuinstallationen: entfernt Hyprland-Rahmen (border_size=0), Titelleisten (decorate=false) und Schatten (no_shadow=true) per Live-IPC beim Öffnen von Task Manager, Systemmonitoren und abgedockten Prozessinspektoren — ganz ohne Änderung an hyprland.lua.",
+        "Tiefensuche & abgedockter Prozessinspektor: Mehrfachsuche mit '+' auch für kleine Hintergrund-Daemons, klickbare Sparklines für den Live-Inspektor, eigenständiges ProcessDetailWindow mit Wayland-Ziehleiste und Namensverfolgung über Neustarts hinweg.",
+        "Upstream-PR-Badges & Beobachtermodus: Einstellungen → Labor zeigt integrierte Omarchy-PRs (#22607 +cpu, #23096 +nice, #23302 Smart I/O Scheduler) mit automatischem Backport für Omarchy Stable, 1-Klick-Bereinigung, optionalen Opt-ins (#22644 Blur X-Ray, #22832 2-Stufen-zram) und dem vollständig reversiblen Hauptschalter Optimierungen deaktivieren für A/B-Tests.",
+        "10-fps-Graphen per Translation, 1:1-Wayland-Scrolling & memory.high-Livelock-Fix: zeichnet CPU/RAM/GPU-Kurven einmal pro Sample und verschiebt sie flüssig (~10 fps), ergänzt direktes 1:1-Scrolling in allen Ansichten und verhindert memory.high-Livelocks bei GEM-VRAM, Layer-Shell und SIGSTOP."
+      ]
+    }
+  },
+  {
     "version": "0.9.6",
     "date": "2026-12-15",
     "title": {
