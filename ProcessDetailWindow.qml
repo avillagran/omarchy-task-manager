@@ -11,7 +11,9 @@ FloatingWindow {
   id: win
 
   property string winKey: ""
+  property string binDir: ""
   property string binPath: ""
+  property bool placing: true
   property var initTarget: null      // { pid, start, name, hkey, canFocus }
   property var initHistory: []
   property var initDetail: null
@@ -102,10 +104,46 @@ FloatingWindow {
     if (win.history.length > 0) win.liveCpuPct = Number(win.history[win.history.length - 1].cpu) || 0
     detailView.graphMode = win.initGraphMode || "cpuram"
     win.poll()
+    if (win.visible && win.binDir !== "") {
+      win.placing = true
+      detailPlaceRetry.restart()
+    } else {
+      win.placing = false
+    }
+  }
+
+  Timer {
+    id: detailPlaceRetry
+    interval: 40
+    repeat: true
+    property int attempts: 0
+    onRunningChanged: if (running) attempts = 0
+    onTriggered: {
+      if (detailPlaceProc.running) return
+      if (win.binDir === "" || ++attempts > 50) {
+        stop()
+        win.placing = false
+        return
+      }
+      detailPlaceProc.running = true
+    }
+  }
+  Process {
+    id: detailPlaceProc
+    command: ["sh", "-c", "set -o pipefail; timeout -k 1 6 \"$@\" 2>/dev/null | head -c 2049", "sh",
+              "python3", "-I", "-S", win.binDir + "/task-manager-place.py",
+              String(win.implicitWidth), String(win.implicitHeight), win.title, "480", "400"]
+    onExited: function(code) {
+      if (code === 0) {
+        detailPlaceRetry.stop()
+        win.placing = false
+      }
+    }
   }
 
   onVisibleChanged: {
     if (!win.visible) {
+      detailPlaceRetry.stop()
       pollTimer.stop()
       win.closeRequested(win.winKey)
     }
@@ -220,6 +258,7 @@ FloatingWindow {
 
   Rectangle {
     id: frame
+    opacity: win.placing ? 0 : 1
     anchors.fill: parent
     radius: win.cornerRadius
     color: Qt.rgba(win.bgColor.r, win.bgColor.g, win.bgColor.b, 0.95)

@@ -4053,6 +4053,7 @@ BarWidget {
     model: root.veilOwner ? root.openMonitors : []
     delegate: SystemMonitorWindow {
       required property string modelData
+      binDir: root.binDir
       slotMode: modelData
       viewMode: modelData
       visible: true
@@ -4099,6 +4100,7 @@ BarWidget {
       required property string modelData
       readonly property var spec: root.detachedSpecs[modelData] || ({})
       winKey: modelData
+      binDir: root.binDir
       binPath: root.binPath
       initTarget: spec.target || null
       initHistory: spec.history || []
@@ -4157,13 +4159,13 @@ BarWidget {
 
     Timer {
       id: popupPlaceRetry
-      interval: 150
+      interval: 40
       repeat: true
       property int attempts: 0
       onRunningChanged: if (running) attempts = 0
       onTriggered: {
         if (popupPlaceProc.running) return
-        if (++attempts > 20) {
+        if (++attempts > 50) {
           stop()
           popupWin.placing = false
           console.warn("Task Manager: could not confirm initial window placement")
