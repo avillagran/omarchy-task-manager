@@ -7,6 +7,15 @@ import re
 import sys
 
 MARGIN = 24
+DEFAULT_TITLE = 'Omarchy Task Manager'
+# Strip Hyprland's compositor border, titlebar decoration, and drop shadow on
+# every Task Manager FloatingWindow (which draws its own rounded QML frame),
+# even on fresh installs that have not enabled the optional veil window rule.
+FRAMELESS_PROPS = (
+    ('border_size', '0'),
+    ('decorate', 'false'),
+    ('no_shadow', 'true'),
+)
 
 
 def number(value, fallback=0):
@@ -17,7 +26,7 @@ def number(value, fallback=0):
         return fallback
 
 
-def bounds(monitor, width, height):
+def bounds(monitor, width, height, min_w=440, min_h=360):
     scale = max(.25, number(monitor.get('scale'), 1))
     mw, mh = number(monitor.get('width'), 1920), number(monitor.get('height'), 1080)
     if int(number(monitor.get('transform'))) % 2:
@@ -29,8 +38,10 @@ def bounds(monitor, width, height):
     left, top, right, bottom = [max(0, number(v)) for v in reserved]
     available_w = max(1, int(mw - left - right - 2 * MARGIN))
     available_h = max(1, int(mh - top - bottom - 2 * MARGIN))
-    w = min(available_w, max(440, round(number(width, 560))))
-    h = min(available_h, max(360, round(number(height, 640))))
+    lo_w = max(120, round(number(min_w, 440)))
+    lo_h = max(100, round(number(min_h, 360)))
+    w = min(available_w, max(lo_w, round(number(width, 560))))
+    h = min(available_h, max(lo_h, round(number(height, 640))))
     return {'x': round(number(monitor.get('x')) + left + MARGIN + (available_w - w) / 2),
             'y': round(number(monitor.get('y')) + top + MARGIN + (available_h - h) / 2),
             'w': w, 'h': h}
@@ -48,9 +59,19 @@ def choose_monitor(monitors, cursor, window):
     return next((m for m in monitors if m.get('id') == window.get('monitor')), monitors[0])
 
 
-def place(ipc, width, height):
+def find_window(clients, title):
+    for w in clients[:1024]:
+        if w.get('initialTitle') == title:
+            return w
+    for w in clients[:1024]:
+        if w.get('title') == title and w.get('class') == 'org.quickshell':
+            return w
+    return None
+
+
+def place(ipc, width, height, title=DEFAULT_TITLE, min_w=440, min_h=360):
     clients = ipc.hypr_query('clients') or []
-    window = next((w for w in clients[:1024] if w.get('initialTitle') == 'Omarchy Task Manager'), None)
+    window = find_window(clients, title)
     monitors = (ipc.hypr_query('monitors') or [])[:64]
     if not window or not monitors or not ipc.valid_address(window.get('address')):
         return 75
@@ -58,17 +79,25 @@ def place(ipc, width, height):
     name = monitor.get('name', '')
     if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', name):
         return 75
-    rect = bounds(monitor, width, height)
+    rect = bounds(monitor, width, height, min_w=min_w, min_h=min_h)
     # Let QML clamp its minimum size too, before the next bounded retry.
     print(json.dumps(rect), flush=True)
     selector = 'address:' + window['address']
+    if not window.get("floating"):
+        if not ipc.hypr_dispatch('hl.dsp.window.float({ action = "toggle", window = "%s" })' % selector):
+            return 75
+    # Best-effort before resize/move so dropping a 2px border never shifts final
+    # geometry and older Hyprland builds lacking a prop still finish placement.
+    for prop, value in FRAMELESS_PROPS:
+        ipc.hypr_dispatch(
+            'hl.dsp.window.set_prop({ window = "%s", prop = "%s", value = "%s" })'
+            % (selector, prop, value)
+        )
     commands = [
         'hl.dsp.window.move({ monitor = "%s", window = "%s" })' % (name, selector),
         'hl.dsp.window.resize({ x = %d, y = %d, window = "%s" })' % (rect['w'], rect['h'], selector),
         'hl.dsp.window.move({ x = %d, y = %d, window = "%s" })' % (rect['x'], rect['y'], selector),
     ]
-    if not window.get("floating"):
-        commands.insert(0, 'hl.dsp.window.float({ action = "toggle", window = "%s" })' % selector)
     for cmd in commands:
         if not ipc.hypr_dispatch(cmd):
             return 75
@@ -81,8 +110,11 @@ def place(ipc, width, height):
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4, 6):
         return 2
+    title = sys.argv[3] if len(sys.argv) >= 4 and sys.argv[3] else DEFAULT_TITLE
+    min_w = sys.argv[4] if len(sys.argv) == 6 else (440 if title == DEFAULT_TITLE else 160)
+    min_h = sys.argv[5] if len(sys.argv) == 6 else (360 if title == DEFAULT_TITLE else 120)
     # Reuse the engine's byte-capped/deadlined native IPC; no Cargo or source
     # writes. Explicitly prevent import bytecode inside the watched plugin.
     sys.dont_write_bytecode = True
@@ -90,7 +122,7 @@ def main():
     ipc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ipc)
     ipc.HYPR_TIMEOUT = .5
-    return place(ipc, sys.argv[1], sys.argv[2])
+    return place(ipc, sys.argv[1], sys.argv[2], title=title, min_w=min_w, min_h=min_h)
 
 
 if __name__ == '__main__':

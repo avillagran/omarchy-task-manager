@@ -81,7 +81,9 @@ PREF_KEYS = {
     "govAppNap": "bool", "govSessionBoost": "session_boost",
     "govIoQos": "bool", "govTimerslack": "bool",
     "govFrameGuard": "bool", "govFocusBoost": "bool",
+    "disableOptimizations": "bool",
     "smoothGraphs": "bool", "graphStyle": "graph_style", "anrMode": "anr_mode",
+    "parkRelaunchMode": "park_relaunch",
     "monitorSurface": "surface", "monitorLabels": "bool",
     "checkUpdates": "bool",
     "memRules": "rules_map",
@@ -1712,8 +1714,10 @@ def frozen_window_addrs(wins):
     m = marker_load_opt()
     if m is None:
         return set()
-    return frozen_addrs_pure(wins, m, pid_fully_stopped,
-                             lambda p: (proc_cgroup(p) or (None,))[0], scope_fully_frozen)
+    addrs = frozen_addrs_pure(wins, m, pid_fully_stopped,
+                              lambda p: (proc_cgroup(p) or (None,))[0], scope_fully_frozen)
+    pk = park_window_addrs()
+    return (addrs - pk) if pk else addrs
 
 
 # ---------- Hyprland ----------
@@ -2404,7 +2408,7 @@ def read_prefs():
             if cleaned:
                 outp[k] = cleaned
             continue
-        elif kind in ("mode", "sort", "px", "engine", "gov_profile", "session_boost", "anr_mode", "surface", "graph_style"):
+        elif kind in ("mode", "sort", "px", "engine", "gov_profile", "session_boost", "anr_mode", "park_relaunch", "surface", "graph_style"):
             ok = isinstance(x, str) and pref_value(kind, x) is not None
         else:
             ok = (isinstance(x, int) and not isinstance(x, bool)
@@ -2431,6 +2435,8 @@ def pref_value(kind, value):
         return value if value in ("auto", "on", "off") else None
     if kind == "anr_mode":
         return value if value in ("auto", "freeze", "off") else None
+    if kind == "park_relaunch":
+        return value if value in ("restore", "ask") else None
     if kind == "surface":
         return value if value in ("glass", "solid", "clear") else None
     if not value.isdigit() or len(value) > 6:
@@ -2700,6 +2706,7 @@ def cmd_state(brief=False):
         "background": background,
         "system": system,
         "suggestions": sug,
+        "parked": park_read_entries(),
     })
 
 
@@ -3113,6 +3120,520 @@ def cmd_procs(t):
     for r in rows:
         r["start"] = start_time(r["pid"]) or 0
     out(rows)
+
+
+def _read_cmdline_clean(pid, cap=320):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            raw = f.read(4096)
+    except OSError:
+        return ""
+    chars = []
+    prev_sp = True
+    for b in raw:
+        if b in (0, 10, 13, 9):
+            ch = " "
+        elif 0x20 <= b != 0x7F:
+            ch = chr(b)
+        else:
+            continue
+        if ch == " ":
+            if prev_sp:
+                continue
+            prev_sp = True
+        else:
+            prev_sp = False
+        chars.append(ch)
+        if len(chars) >= cap:
+            break
+    return "".join(chars).rstrip()
+
+
+def _parse_stat_detail(text):
+    rp = text.rfind(")")
+    if rp < 0 or rp + 2 > len(text):
+        return None
+    parts = text[rp + 2:].split()
+    if len(parts) < 20:
+        return None
+    st = parts[0][0] if parts[0] and parts[0][0].isalpha() else "?"
+    def _u(idx):
+        try:
+            return int(parts[idx])
+        except ValueError:
+            return 0
+    # parts[0]=state, [1]=ppid, [7]=minflt, [9]=majflt, [11]=utime, [12]=stime,
+    # [16]=nice, [17]=num_threads, [19]=starttime
+    return (st, _u(1), _u(7), _u(9), _u(11), _u(12), _u(16), _u(17), _u(19))
+
+
+def _parse_smaps_detail(text):
+    pss = None
+    pc = pd = sc = sd = sp = 0
+    for line in text.splitlines():
+        for prefix, slot in (("Pss:", 0), ("Private_Clean:", 1), ("Private_Dirty:", 2),
+                             ("Shared_Clean:", 3), ("Shared_Dirty:", 4), ("SwapPss:", 5)):
+            if line.startswith(prefix):
+                toks = line[len(prefix):].split()
+                if toks:
+                    try:
+                        val = int(toks[0])
+                    except ValueError:
+                        val = 0
+                    if slot == 0: pss = val
+                    elif slot == 1: pc = val
+                    elif slot == 2: pd = val
+                    elif slot == 3: sc = val
+                    elif slot == 4: sd = val
+                    elif slot == 5: sp = val
+                break
+    if pss is None:
+        return None
+    return (pss, pc + pd, sc + sd, sp)
+
+
+def _parse_status_detail(text):
+    vals = {"VmRSS:": 0, "VmSwap:": 0, "RssAnon:": 0, "RssFile:": 0, "RssShmem:": 0,
+            "voluntary_ctxt_switches:": 0, "nonvoluntary_ctxt_switches:": 0}
+    for line in text.splitlines():
+        for k in vals:
+            if line.startswith(k):
+                toks = line[len(k):].split()
+                if toks:
+                    try:
+                        vals[k] = int(toks[0])
+                    except ValueError:
+                        pass
+                break
+    return (vals["VmRSS:"], vals["VmSwap:"], vals["RssAnon:"], vals["RssFile:"],
+            vals["RssShmem:"], vals["voluntary_ctxt_switches:"], vals["nonvoluntary_ctxt_switches:"])
+
+
+def _read_io_detail(pid):
+    text = read_trim("/proc/%d/io" % pid, CAP_STATUS)
+    if not text:
+        return None
+    vals = {"rchar:": 0, "wchar:": 0, "syscr:": 0, "syscw:": 0, "read_bytes:": 0, "write_bytes:": 0}
+    for line in text.splitlines():
+        for k in vals:
+            if line.startswith(k):
+                toks = line[len(k):].split()
+                if toks:
+                    try:
+                        vals[k] = int(toks[0])
+                    except ValueError:
+                        pass
+                break
+    return (vals["rchar:"], vals["wchar:"], vals["syscr:"], vals["syscw:"],
+            vals["read_bytes:"], vals["write_bytes:"])
+
+
+def _fd_count(pid):
+    try:
+        it = os.scandir("/proc/%d/fd" % pid)
+    except OSError:
+        return None
+    n = 0
+    with it:
+        for _ in it:
+            n += 1
+            if n >= 8192:
+                break
+    return n
+
+
+def _is_dedicated_unit(unit):
+    return (
+        (unit.endswith(".service") or unit.endswith(".scope"))
+        and not unit.startswith("session-")
+        and not unit.startswith("user@")
+        and unit != "init.scope"
+    )
+
+
+def _is_protected_comm(name):
+    return name in EXCLUDE_COMMS or name in PROTECT_COMMS
+
+
+def _parse_search_terms(raw_query):
+    raw = (raw_query or "")[:256]
+    terms = [s.strip().lower() for s in raw.split("+")]
+    return [t for t in terms if t][:8]
+
+
+def _self_wrapper_pids():
+    skip = {os.getpid()}
+    cur = os.getpid()
+    for _ in range(4):
+        sd = _parse_stat_detail(read_trim("/proc/%d/stat" % cur, CAP_STATUS) or "")
+        ppid = sd[1] if sd else 0
+        if ppid <= 1 or ppid in skip:
+            break
+        cmdl = _read_cmdline_clean(ppid, 256)
+        if "task-manager" not in cmdl:
+            break
+        skip.add(ppid)
+        cur = ppid
+    return skip
+
+
+def cmd_search(raw_query):
+    terms = _parse_search_terms(raw_query)
+    if not terms:
+        out({"background": [], "system": []})
+        return
+    uid = os.getuid()
+    skip_pids = _self_wrapper_pids()
+    by_pid = group_by_pid(clients(monitors()))
+    windowed_comms = {comm(p) for p in by_pid if comm(p) not in EXCLUDE_COMMS}
+    marks = marker_pids()
+    our_units = marker_units()
+
+    bg_groups = {}
+    sys_groups = {}
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        out({"background": [], "system": []})
+        return
+    for e in entries:
+        if not e.name.isdigit():
+            continue
+        pid = int(e.name)
+        if pid in skip_pids or any(pid == wp for wp in by_pid):
+            continue
+        try:
+            st = os.stat(e.path)
+        except OSError:
+            continue
+        owned = st.st_uid == uid
+        c = comm(pid)
+        if owned and c in windowed_comms:
+            continue
+        c_low = c.lower()
+        matched = any((t in c_low) or (t in e.name) for t in terms)
+        cg = proc_cgroup(pid)
+        unit = cg[1] if cg else ""
+        if not matched and unit:
+            u_low = unit.lower()
+            matched = any(t in u_low for t in terms)
+        cmdl = ""
+        if not matched:
+            cmdl = _read_cmdline_clean(pid, 320)
+            cmd_low = cmdl.lower()
+            matched = any(t in cmd_low for t in terms)
+        if not matched:
+            continue
+        if not cmdl:
+            cmdl = _read_cmdline_clean(pid, 320)
+        txt = read_trim("/proc/%d/status" % pid, CAP_STATUS) or ""
+        r, s, _ = parse_status_kb(txt)
+        target_map = bg_groups if owned else sys_groups
+        g = target_map.get(c)
+        if g is None:
+            g = [0, 0, [], "", ""]
+            target_map[c] = g
+        g[0] += r
+        g[1] += s
+        g[2].append(pid)
+        if not g[3] or len(cmdl) > len(g[3]):
+            g[3] = cmdl
+        if not g[4] and unit:
+            g[4] = unit
+
+    bg_rows = []
+    for name, (rkb, skb, pids, cmdl, unit_hint) in bg_groups.items():
+        biggest = max(pids, key=rss_kb)
+        cg_info = proc_cgroup(biggest)
+        prot = _is_protected_comm(name)
+        if cg_info and not prot and scope_safe_to_freeze(cg_info[0], cg_info[1]):
+            mechanism = "scope"
+            unit = cg_info[1]
+            frozen = scope_frozen(cg_info[0]) or (unit in our_units)
+        else:
+            mechanism = "none" if prot else "signal"
+            unit = cg_info[1] if cg_info else unit_hint
+            frozen = (not prot) and (biggest in marks) and pid_stopped(biggest)
+        drm_kb = drm_family_kb(pids)
+        pss_kb = family_mem_kb(pids, drm_kb)
+        bg_rows.append((pss_kb + drm_kb + skb, {
+            "name": cap_str(name),
+            "hkey": "bg:" + cap_str(name),
+            "rss_mb": pss_kb // 1024,
+            "rss_kb": pss_kb,
+            "swap_mb": skb // 1024,
+            "gpu_mb": drm_kb // 1024,
+            "procs": len(pids),
+            "pid": biggest,
+            "start": start_time(biggest) or 0,
+            "unit": cap_str(unit),
+            "mechanism": mechanism,
+            "frozen": bool(frozen),
+            "protected": bool(prot),
+            "cmdline": cmdl[:240],
+        }))
+    bg_rows.sort(key=lambda x: -x[0])
+
+    sys_rows = []
+    for name, (rkb, skb, pids, cmdl, unit_hint) in sys_groups.items():
+        biggest = max(pids, key=rss_kb)
+        sys_rows.append((rkb + skb, {
+            "name": cap_str(name),
+            "hkey": "sys:" + cap_str(name),
+            "rss_mb": rkb // 1024,
+            "rss_kb": rkb,
+            "swap_mb": skb // 1024,
+            "procs": len(pids),
+            "pid": biggest,
+            "start": start_time(biggest) or 0,
+            "unit": cap_str(unit_hint),
+            "protected": True,
+            "cmdline": cmdl[:240],
+        }))
+    sys_rows.sort(key=lambda x: -x[0])
+    out({"background": [r for _, r in bg_rows[:40]], "system": [r for _, r in sys_rows[:20]]})
+
+
+def cmd_inspect(t):
+    pid, want_start = t
+    try:
+        md = os.stat("/proc/%d" % pid)
+    except OSError:
+        out({"ok": False})
+        return
+    live_start = start_time(pid) or 0
+    if want_start is not None and (live_start == 0 or live_start != want_start):
+        out({"ok": False})
+        return
+    my_uid = os.getuid()
+    proc_uid = md.st_uid
+    owned = proc_uid == my_uid
+    lead_comm = comm(pid)
+    cg_info = proc_cgroup(pid)
+    cgpath, unit = cg_info if cg_info else ("", "")
+
+    member_set = {pid}
+    if unit and _is_dedicated_unit(unit):
+        u_pids = unit_procs_opt(cgpath)
+        if u_pids:
+            for p in u_pids[:512]:
+                member_set.add(p)
+    if owned:
+        for p in comm_family(pid)[:512]:
+            member_set.add(p)
+    else:
+        try:
+            for e in os.scandir("/proc"):
+                if len(member_set) >= 512:
+                    break
+                if not e.name.isdigit():
+                    continue
+                p = int(e.name)
+                try:
+                    if os.stat(e.path).st_uid == proc_uid and comm(p) == lead_comm:
+                        member_set.add(p)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    members = sorted(member_set)
+    drm_by_pid = drm_per_pid_kb(members)
+
+    _, total_jiffies, _ = cpu_times()
+    clk = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    if not clk or clk <= 0:
+        clk = 100
+    ncpu = os.cpu_count() or 1
+    ts_ms = int(time.time() * 1000)
+    up_txt = read_trim("/proc/uptime", 256) or ""
+    try:
+        sys_uptime_s = float(up_txt.split()[0]) if up_txt else 0.0
+    except ValueError:
+        sys_uptime_s = 0.0
+
+    lead_stat_txt = read_trim("/proc/%d/stat" % pid, CAP_STATUS) or ""
+    lead_sd = _parse_stat_detail(lead_stat_txt)
+    lead_state = lead_sd[0] if lead_sd else "?"
+    lead_ppid = lead_sd[1] if lead_sd else 0
+    lead_nice = lead_sd[6] if lead_sd else 0
+    uptime_s = int(max(0.0, sys_uptime_s - (live_start / float(clk)))) if live_start > 0 else 0
+
+    try:
+        exe = os.readlink("/proc/%d/exe" % pid)[:256]
+    except OSError:
+        exe = ""
+    lead_cmdline = _read_cmdline_clean(pid, 480)
+
+    def _opt_int(path):
+        txt = (read_trim(path, 64) or "").strip()
+        try:
+            return int(txt) if txt else None
+        except ValueError:
+            return None
+
+    oom_score = _opt_int("/proc/%d/oom_score" % pid)
+    oom_score_adj = _opt_int("/proc/%d/oom_score_adj" % pid)
+    timerslack_ns = _opt_int("/proc/%d/timerslack_ns" % pid)
+    mem_high_mb = None
+    if cgpath and cg_path_ok(cgpath):
+        mh = _opt_int(CGROOT + cgpath + "/memory.high")
+        if mh is not None:
+            mem_high_mb = mh // (1024 * 1024)
+
+    prot = (not owned) or _is_protected_comm(lead_comm)
+    marks = marker_pids() if owned else set()
+    our_units = marker_units() if owned else set()
+    if prot:
+        mechanism, frozen = "none", False
+    elif cgpath and scope_safe_to_freeze(cgpath, unit):
+        mechanism = "scope"
+        frozen = scope_frozen(cgpath) or (unit in our_units)
+    else:
+        mechanism = "signal"
+        frozen = (pid in marks) and pid_stopped(pid)
+
+    sum_threads = sum_utime = sum_stime = sum_minflt = sum_majflt = 0
+    sum_rss = sum_pss = sum_uss = sum_shared = sum_anon = sum_file = sum_shmem = 0
+    sum_swap = sum_swap_pss = sum_vctxt = sum_nvctxt = sum_gpu_kb = 0
+    any_io = False
+    sum_rchar = sum_wchar = sum_syscr = sum_syscw = sum_rbytes = sum_wbytes = 0
+    any_fd = False
+    sum_fd = 0
+    mrows = []
+
+    for p in members:
+        sd = _parse_stat_detail(read_trim("/proc/%d/stat" % p, CAP_STATUS) or "")
+        if sd:
+            st, ppid, minf, majf, ut, stm, ni, th, pstart = sd
+        else:
+            st, ppid, minf, majf, ut, stm, ni, th, pstart = "?", 0, 0, 0, 0, 0, 0, 1, (start_time(p) or 0)
+        sum_threads += th
+        sum_utime += ut
+        sum_stime += stm
+        sum_minflt += minf
+        sum_majflt += majf
+
+        rss, swp, anon, fl, shmem, vctx, nvctx = _parse_status_detail(
+            read_trim("/proc/%d/status" % p, CAP_STATUS) or ""
+        )
+        smaps = _parse_smaps_detail(read_trim("/proc/%d/smaps_rollup" % p, CAP_STATUS) or "")
+        pss, uss, shared, swp_pss = smaps if smaps else (rss, max(0, rss - shmem), shmem, swp)
+        pid_gpu_kb = drm_by_pid.get(p, 0)
+
+        sum_rss += rss
+        sum_pss += pss
+        sum_uss += uss
+        sum_shared += shared
+        sum_anon += anon
+        sum_file += fl
+        sum_shmem += shmem
+        sum_swap += swp
+        sum_swap_pss += swp_pss
+        sum_vctxt += vctx
+        sum_nvctxt += nvctx
+        sum_gpu_kb += pid_gpu_kb
+
+        io_d = _read_io_detail(p)
+        if io_d is not None:
+            any_io = True
+            sum_rchar += io_d[0]
+            sum_wchar += io_d[1]
+            sum_syscr += io_d[2]
+            sum_syscw += io_d[3]
+            sum_rbytes += io_d[4]
+            sum_wbytes += io_d[5]
+        fdc = _fd_count(p)
+        if fdc is not None:
+            any_fd = True
+            sum_fd += fdc
+        mrows.append({
+            "pid": p, "ppid": ppid, "start": pstart,
+            "comm": cap_str(comm(p)), "role": cap_str(proc_role(p)),
+            "state": st, "threads": th, "nice": ni,
+            "rss_kb": rss, "pss_kb": pss, "swap_kb": swp,
+            "gpu_mb": pid_gpu_kb // 1024, "cpu_jiffies": ut + stm,
+            "fd_count": fdc, "cmdline": _read_cmdline_clean(p, 200),
+        })
+
+    mrows.sort(key=lambda m: (0 if m["pid"] == pid else 1, -(m["pss_kb"] + m["gpu_mb"] * 1024)))
+    mrows = mrows[:48]
+    hkey = (unit if unit else ("bg:" + lead_comm)) if owned else ("sys:" + lead_comm)
+    out({
+        "ok": True, "ts_ms": ts_ms, "total_jiffies": total_jiffies, "clk_tck": clk, "ncpu": ncpu,
+        "pid": pid, "ppid": lead_ppid, "start": live_start, "uid": proc_uid,
+        "name": cap_str(lead_comm), "hkey": cap_str(hkey), "exe": exe, "cmdline": lead_cmdline,
+        "unit": cap_str(unit), "cgroup": cgpath[:256], "state": lead_state,
+        "frozen": bool(frozen), "protected": bool(prot), "owned": bool(owned),
+        "mechanism": mechanism, "uptime_s": uptime_s, "nice": lead_nice,
+        "threads": sum_threads, "procs": len(members),
+        "cpu_jiffies": sum_utime + sum_stime,
+        "utime_s": round(sum_utime / float(clk), 2),
+        "stime_s": round(sum_stime / float(clk), 2),
+        "voluntary_ctxt": sum_vctxt, "nonvoluntary_ctxt": sum_nvctxt,
+        "timerslack_ns": timerslack_ns,
+        "rss_kb": sum_rss, "pss_kb": sum_pss, "uss_kb": sum_uss, "shared_kb": sum_shared,
+        "anon_kb": sum_anon, "file_kb": sum_file, "shmem_kb": sum_shmem,
+        "swap_kb": sum_swap, "swap_pss_kb": sum_swap_pss, "gpu_mb": sum_gpu_kb // 1024,
+        "minflt": sum_minflt, "majflt": sum_majflt,
+        "oom_score": oom_score, "oom_score_adj": oom_score_adj, "mem_high_mb": mem_high_mb,
+        "io_read_bytes": sum_rbytes if any_io else None,
+        "io_write_bytes": sum_wbytes if any_io else None,
+        "io_rchar": sum_rchar if any_io else None,
+        "io_wchar": sum_wchar if any_io else None,
+        "io_syscr": sum_syscr if any_io else None,
+        "io_syscw": sum_syscw if any_io else None,
+        "fd_count": sum_fd if any_fd else None,
+        "members": mrows,
+    })
+
+
+def cmd_inspect_by_name(raw_name):
+    q = (raw_name or "").strip()[:128].lower()
+    if not q:
+        out({"ok": False, "waiting": True, "query": ""})
+        return
+    uid = os.getuid()
+    skip_pids = _self_wrapper_pids()
+    q_svc = q + ".service"
+    q_scp = q + ".scope"
+    best = None  # (rank, rss_kb, pid)
+    try:
+        entries = list(os.scandir("/proc"))
+    except OSError:
+        entries = []
+    for e in entries:
+        if not e.name.isdigit():
+            continue
+        pid = int(e.name)
+        if pid in skip_pids:
+            continue
+        try:
+            st = os.stat(e.path)
+        except OSError:
+            continue
+        owned = st.st_uid == uid
+        c_low = comm(pid).lower()
+        cg = proc_cgroup(pid)
+        unit_low = cg[1].lower() if cg else ""
+        if c_low == q:
+            br = 4
+        elif unit_low and unit_low in (q, q_svc, q_scp):
+            br = 3
+        elif q in c_low:
+            br = 2
+        elif (unit_low and q in unit_low) or (q in _read_cmdline_clean(pid, 320).lower()):
+            br = 1
+        else:
+            continue
+        rank = br + 4 if owned else br
+        rkb = rss_kb(pid)
+        cand = (rank, rkb, pid)
+        if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+            best = cand
+    if best is not None:
+        cmd_inspect((best[2], None))
+    else:
+        out({"ok": False, "waiting": True, "query": q})
 
 
 def cmd_pref(key, value):
@@ -6935,7 +7456,7 @@ class Governor:
         return f, c
 
     def mode(self):
-        if pref_num("governor", 1.0) <= 0:
+        if pref_num("disableOptimizations", 0.0) > 0 or pref_num("governor", 1.0) <= 0:
             return "off"
         m = pref_str("governorProfile", "auto")
         return m if m in ("auto", "proactive", "conservative", "off") else "auto"
@@ -8122,7 +8643,7 @@ def cmd_reclaim():
 
 
 def cmd_governor_explain():
-    m = "off" if pref_num("governor", 1.0) <= 0 else pref_str("governorProfile", "auto")
+    m = "off" if (pref_num("disableOptimizations", 0.0) > 0 or pref_num("governor", 1.0) <= 0) else pref_str("governorProfile", "auto")
     if m not in ("auto", "proactive", "conservative", "off"):
         m = "auto"
     swp = vm_swappiness()
@@ -8915,9 +9436,12 @@ def cmd_watch(lifeline):
         if tick % 4 == 0:
             # Thresholds and modes are prefs: re-read every 2 s, not every tick.
             crit_avail, cpu_max = crit_avail_pct(), crit_cpu_pct()
-            anr_mode = pref_str("anrMode", "auto")
+            opts_disabled = pref_num("disableOptimizations", 0.0) > 0
+            anr_mode = "off" if opts_disabled else pref_str("anrMode", "auto")
             if sock2[0] is None and tick % 20 == 0:
                 sock2[0] = _socket(".socket2.sock")
+        else:
+            opts_disabled = pref_num("disableOptimizations", 0.0) > 0
         total, avail, some, full = mem_info()[:4]
         s_us, f_us = mem_psi_totals()
         gov.sample_fast(total, avail, s_us, f_us)
@@ -8943,7 +9467,8 @@ def cmd_watch(lifeline):
         # Reclaim before freezing: 2 s into a memory emergency, push the
         # cold pages of every unfocused app to zram; if that clears the
         # pressure, nothing needs to be frozen at 5 s.
-        if (mem_crit and hits == 4 and (last_sweep is None or time.monotonic() - last_sweep >= 15)
+        if (not opts_disabled and mem_crit and hits == 4
+                and (last_sweep is None or time.monotonic() - last_sweep >= 15)
                 and start_sweep(pct)):
             last_sweep = time.monotonic()
         # ANR dialog: off while pressure is high, the watchdog is tripped,
@@ -8989,7 +9514,7 @@ def cmd_watch(lifeline):
                 last_frozen[paused.name] = time.monotonic() - 480.0
                 auto_paused.pop(r_idx)
                 sys.stderr.write("watch: resources stable — resumed %s\n" % paused.name)
-        if hits >= 10 and frozen_episode < _env_num("TM_MAX_FREEZE", 3) and not no_candidates:
+        if not opts_disabled and hits >= 10 and frozen_episode < _env_num("TM_MAX_FREEZE", 3) and not no_candidates:
             now = time.monotonic()
             raw_floor = min(max(crit_avail * 0.5, 4.0), 6.0, crit_avail)
             skip = set() if pct < raw_floor else {n for n, t in last_frozen.items() if now - t < 600}
@@ -9808,6 +10333,472 @@ def usage():
     sys.exit(1)
 
 
+# ---------- App Parking ("Aparcar / Shelve") + Persistent Shelf ----------
+
+_PARK_FILE = "parked.json"
+_PARK_LOCK = "parked.lock"
+_PARK_THUMBS = "parked-thumbs"
+_PARK_MAX = 48
+_PARK_SPECIAL_PREFIX = "special:tm-parked-"
+
+
+def park_valid_id(entry_id):
+    return (
+        isinstance(entry_id, str)
+        and 1 <= len(entry_id) <= 48
+        and all(c.isalnum() or c in "_-" for c in entry_id)
+    )
+
+
+def _park_valid_special(name):
+    if not isinstance(name, str) or len(name) > 72 or not name.startswith(_PARK_SPECIAL_PREFIX):
+        return False
+    rest = name[len(_PARK_SPECIAL_PREFIX):]
+    return bool(rest) and all(c.isalnum() or c in "_-" for c in rest)
+
+
+def _park_thumbs_dir():
+    rt = xdg_runtime()
+    if not rt:
+        return None
+    base = os.path.join(rt, "omarchy-task-manager")
+    tdir = os.path.join(base, _PARK_THUMBS)
+    try:
+        os.makedirs(tdir, mode=0o700, exist_ok=True)
+        os.chmod(tdir, 0o700)
+        return tdir
+    except OSError:
+        return None
+
+
+def _park_valid_thumb(path):
+    rt = xdg_runtime()
+    if not rt or not isinstance(path, str):
+        return False
+    prefix = os.path.join(rt, "omarchy-task-manager", _PARK_THUMBS, "thumb-")
+    return path.startswith(prefix) and path.endswith(".png") and ".." not in path and "\0" not in path
+
+
+def _park_validate_window(w):
+    if not isinstance(w, dict):
+        return None
+    addr = w.get("address", "")
+    sws = w.get("special_ws", "")
+    if not valid_address(addr) or not _park_valid_special(sws):
+        return None
+    thumb = w.get("thumb", "")
+    if thumb and not _park_valid_thumb(thumb):
+        thumb = ""
+    at = w.get("at") if isinstance(w.get("at"), list) and len(w.get("at")) == 2 else [0, 0]
+    sz = w.get("size") if isinstance(w.get("size"), list) and len(w.get("size")) == 2 else [0, 0]
+    mr = w.get("mon_rect") if isinstance(w.get("mon_rect"), list) and len(w.get("mon_rect")) == 4 else [0, 0, 1920, 1080]
+    return {
+        "address": addr,
+        "stable_id": str(w.get("stable_id") or "")[:64],
+        "special_ws": sws,
+        "title": str(w.get("title") or "")[:240],
+        "class": str(w.get("class") or "")[:128],
+        "ws": int(w.get("ws") or 1),
+        "monitor": str(w.get("monitor") or "")[:64],
+        "mon_rect": [int(x) for x in mr],
+        "floating": bool(w.get("floating", False)),
+        "pinned": bool(w.get("pinned", False)),
+        "fullscreen": max(0, min(3, int(w.get("fullscreen") or 0))),
+        "fullscreen_client": max(0, min(3, int(w.get("fullscreen_client") or 0))),
+        "at": [int(at[0]), int(at[1])],
+        "size": [int(sz[0]), int(sz[1])],
+        "thumb": thumb,
+    }
+
+
+def _park_validate_entry(raw):
+    if not isinstance(raw, dict):
+        return None
+    eid = raw.get("id", "")
+    app = raw.get("app", "")
+    if not park_valid_id(eid) or not isinstance(app, str) or not app or len(app) > 128:
+        return None
+    wins = [_park_validate_window(w) for w in (raw.get("windows") or [])[:64]]
+    wins = [w for w in wins if w is not None]
+    if not wins:
+        return None
+    p0 = wins[0]
+    return {
+        "id": eid,
+        "app": app,
+        "title": str(raw.get("title") or p0["title"])[:240],
+        "class": str(raw.get("class") or p0["class"])[:128],
+        "desktop_id": str(raw.get("desktop_id") or "")[:128],
+        "pid": max(0, int(raw.get("pid") or 0)),
+        "start": max(0, int(raw.get("start") or 0)),
+        "exe": str(raw.get("exe") or "")[:512],
+        "cgroup": str(raw.get("cgroup") or "")[:512],
+        "frozen": bool(raw.get("frozen", False)),
+        "ram_mb": max(0, int(raw.get("ram_mb") or 0)),
+        "saved_ram_mb": max(0, int(raw.get("saved_ram_mb") or 0)),
+        "parked_at": max(0, int(raw.get("parked_at") or 0)),
+        "parked_at_ticks": max(0, int(raw.get("parked_at_ticks") or 0)),
+        "window_count": len(wins),
+        "thumb": p0["thumb"],
+        "workspace": p0["ws"],
+        "monitor": p0["monitor"],
+        "at": p0["at"],
+        "size": p0["size"],
+        "mon_rect": p0["mon_rect"],
+        "windows": wins,
+    }
+
+
+def park_read_entries():
+    d = runtime()
+    if not d:
+        return []
+    raw = d.read_string(_PARK_FILE)
+    if not raw:
+        return []
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(doc, dict):
+        return []
+    cur_sig = hypr_instance_signature() if "hypr_instance_signature" in globals() else os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    saved_sig = doc.get("instance", "")
+    if saved_sig and cur_sig and saved_sig != cur_sig:
+        return []
+    out_entries = []
+    for item in (doc.get("entries") or [])[:_PARK_MAX]:
+        v = _park_validate_entry(item)
+        if v is not None:
+            out_entries.append(v)
+    return out_entries
+
+
+def park_window_addrs():
+    addrs = set()
+    for e in park_read_entries():
+        for w in e["windows"]:
+            addrs.add(w["address"])
+    return addrs
+
+
+def _park_write_entries(d, entries):
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    payload = {"v": 1, "instance": sig, "entries": entries[:_PARK_MAX]}
+    try:
+        d.write_atomic(_PARK_FILE, (json.dumps(payload, separators=(",", ":")) + "\n").encode())
+        return True
+    except OSError:
+        return False
+
+
+def _park_with_lock(fn):
+    d = runtime()
+    if not d:
+        return None
+    fd = None
+    deadline = time.monotonic() + 2.0
+    try:
+        while fd is None:
+            fd = d.try_lock(_PARK_LOCK)
+            if fd is None:
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.02)
+        return fn(d, park_read_entries())
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _park_remove_thumbs(entry):
+    for w in entry.get("windows", []):
+        t = w.get("thumb", "")
+        if t and _park_valid_thumb(t):
+            try:
+                os.unlink(t)
+            except OSError:
+                pass
+
+
+def _park_capture_thumb(stable_id, dest):
+    if not stable_id or len(stable_id) > 64 or not all(c.isalnum() or c in "-_." for c in stable_id):
+        return False
+    tmp = dest + ".tmp.png"
+    try:
+        res = subprocess.run(
+            ["grim", "-T", stable_id, "-s", "0.5", "-l", "1", tmp],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=0.7,
+        )
+        if res.returncode == 0 and os.path.exists(tmp):
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dest)
+            return True
+    except Exception:
+        pass
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    return False
+
+
+def _park_reconcile():
+    def _op(d, entries):
+        if not entries:
+            return []
+        clients = hypr_query("clients") or []
+        live_addrs = {c.get("address") for c in clients if isinstance(c, dict)}
+        kept = []
+        changed = False
+        for e in entries:
+            alive = start_time(e["pid"]) == e["start"]
+            e["windows"] = [w for w in e["windows"] if w["address"] in live_addrs]
+            if not alive or not e["windows"]:
+                _park_remove_thumbs(e)
+                changed = True
+            else:
+                kept.append(e)
+        if changed:
+            _park_write_entries(d, kept)
+        return kept
+    res = _park_with_lock(_op)
+    return res if res is not None else park_read_entries()
+
+
+def cmd_parked():
+    out(_park_reconcile())
+
+
+def cmd_park(pid):
+    st = start_time(pid)
+    if st is None:
+        out({"ok": False, "status": "gone"})
+        return
+    if is_protected_pid(pid):
+        out({"ok": False, "status": "protected"})
+        return
+    app = fresh_comm(pid)
+    cg_info = proc_cgroup(pid)
+    scope_cg = ""
+    if cg_info and scope_safe_to_freeze(cg_info[0], cg_info[1]):
+        scope_cg = cg_info[0]
+        pids = scope_all_procs(scope_cg) or [pid]
+    else:
+        pids = [pid]
+    pid_set = set(pids)
+    clients = hypr_query("clients") or []
+    mons_raw = hypr_query("monitors") or []
+    mons = {}
+    for m in mons_raw:
+        if isinstance(m, dict):
+            sc = max(0.5, float(m.get("scale") or 1.0))
+            mons[int(m.get("id") or 0)] = (
+                str(m.get("name") or ""),
+                [int(m.get("x") or 0), int(m.get("y") or 0), int(round(int(m.get("width") or 1920) / sc)), int(round(int(m.get("height") or 1080) / sc))],
+            )
+    act_ws = hypr_query("activeworkspace")
+    active_ws = int(act_ws.get("id") or 1) if isinstance(act_ws, dict) and int(act_ws.get("id") or 0) > 0 else 1
+    matched = [
+        c for c in clients
+        if isinstance(c, dict)
+        and c.get("mapped", True)
+        and int(c.get("pid") or 0) in pid_set
+        and not str((c.get("workspace") or {}).get("name") or "").startswith(_PARK_SPECIAL_PREFIX)
+    ]
+    if not matched:
+        out({"ok": False, "status": "no_window"})
+        return
+    matched.sort(key=lambda c: int(c.get("focusHistoryID") or 999999))
+    slug = "".join(ch for ch in app.lower() if ch.isalnum())[:10] or "app"
+    eid = f"pk_{slug}_{pid}_{int(time.time() * 1000) % 1000000:06d}"
+    tdir = _park_thumbs_dir()
+    pwins = []
+    for idx, c in enumerate(matched):
+        addr = c.get("address", "")
+        if not valid_address(addr):
+            continue
+        sid = str(c.get("stableId") or "")
+        ws = int((c.get("workspace") or {}).get("id") or active_ws)
+        if ws <= 0:
+            ws = active_ws
+        mname, mrect = mons.get(int(c.get("monitor") or 0), ("", [0, 0, 1920, 1080]))
+        thumb = ""
+        if idx < 4 and tdir:
+            tp = os.path.join(tdir, f"thumb-{eid}-{idx}.png")
+            if _park_capture_thumb(sid, tp):
+                thumb = tp
+        pwins.append({
+            "address": addr,
+            "stable_id": sid,
+            "special_ws": f"{_PARK_SPECIAL_PREFIX}{eid}-{idx}",
+            "title": str(c.get("title") or app)[:240],
+            "class": str(c.get("class") or app)[:128],
+            "ws": ws,
+            "monitor": mname,
+            "mon_rect": mrect,
+            "floating": bool(c.get("floating", False)),
+            "pinned": bool(c.get("pinned", False)),
+            "fullscreen": max(0, min(3, int(c.get("fullscreen") or 0))),
+            "fullscreen_client": max(0, min(3, int(c.get("fullscreenClient") or 0))),
+            "at": [int((c.get("at") or [0, 0])[0]), int((c.get("at") or [0, 0])[1])],
+            "size": [int((c.get("size") or [0, 0])[0]), int((c.get("size") or [0, 0])[1])],
+            "thumb": thumb,
+        })
+    if not pwins:
+        out({"ok": False, "status": "no_window"})
+        return
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+    except OSError:
+        exe = ""
+    entry = _park_validate_entry({
+        "id": eid,
+        "app": app,
+        "title": pwins[0]["title"],
+        "class": pwins[0]["class"],
+        "desktop_id": pwins[0]["class"],
+        "pid": pid,
+        "start": st,
+        "exe": exe,
+        "cgroup": scope_cg,
+        "frozen": False,
+        "ram_mb": 0,
+        "saved_ram_mb": 0,
+        "parked_at": int(time.time()),
+        "parked_at_ticks": int(round(float((read_trim("/proc/uptime", 64) or "0").split()[0]) * (os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100))),
+        "windows": pwins,
+    })
+    if not _park_with_lock(lambda d, es: _park_write_entries(d, [entry] + [x for x in es if not (x["pid"] == pid and x["start"] == st)])):
+        _park_remove_thumbs(entry)
+        out({"ok": False, "status": "save_error"})
+        return
+    can_freeze = app not in EXCLUDE_COMMS and app not in PROTECT_COMMS
+    if can_freeze and scope_cg:
+        anr_suppress_once()
+        if cg_write(scope_cg, "cgroup.freeze", "1"):
+            entry["frozen"] = True
+            _park_with_lock(lambda d, es: _park_write_entries(d, [entry if x["id"] == eid else x for x in es]))
+    cmds = []
+    for w in pwins:
+        cmds.append(f'dispatch hl.dsp.window.set_prop({{ prop = "no_anim", value = "1", window = "address:{w["address"]}" }})')
+        if w["pinned"]:
+            cmds.append(f'dispatch hl.dsp.window.pin({{ window = "address:{w["address"]}" }})')
+        if w["fullscreen"] > 0:
+            cmds.append(f'dispatch hl.dsp.window.fullscreen({{ mode = 0, window = "address:{w["address"]}" }})')
+        cmds.append(f'dispatch hl.dsp.window.move({{ workspace = "{w["special_ws"]}", follow = false, window = "address:{w["address"]}" }})')
+    cmds.append(f'dispatch hl.dsp.focus({{ workspace = "{active_ws}" }})')
+    hypr_batch(cmds)
+    out({"ok": True, "status": "parked", "entry": entry})
+
+
+def _park_unpark_one(eid, focus_origin=True):
+    if not park_valid_id(eid):
+        return None
+    entries = park_read_entries()
+    entry = next((e for e in entries if e["id"] == eid), None)
+    if entry is None:
+        return None
+    cmds = []
+    for idx, w in enumerate(entry["windows"]):
+        addr = w["address"]
+        cmds.append(f'dispatch hl.dsp.window.set_prop({{ prop = "no_anim", value = "1", window = "address:{addr}" }})')
+        cmds.append(f'dispatch hl.dsp.window.move({{ workspace = "{max(1, w["ws"])}", follow = false, window = "address:{addr}" }})')
+        if w["floating"]:
+            cmds.append(f'dispatch hl.dsp.window.resize({{ window = "address:{addr}", x = {max(120, w["size"][0])}, y = {max(80, w["size"][1])} }})')
+            cmds.append(f'dispatch hl.dsp.window.move({{ window = "address:{addr}", x = {w["at"][0]}, y = {w["at"][1]} }})')
+        if w["pinned"]:
+            cmds.append(f'dispatch hl.dsp.window.pin({{ window = "address:{addr}" }})')
+        if w["fullscreen"] > 0:
+            mode = 0 if w["fullscreen"] >= 2 else 1
+            cmds.append(f'dispatch hl.dsp.window.fullscreen({{ mode = {mode}, window = "address:{addr}" }})')
+    if focus_origin and entry["windows"]:
+        p0 = entry["windows"][0]
+        cmds.append(f'dispatch hl.dsp.focus({{ workspace = "{max(1, p0["ws"])}" }})')
+        cmds.append(f'dispatch hl.dsp.window.focus({{ window = "address:{p0["address"]}" }})')
+        cmds.append(f'dispatch hl.dsp.window.alter_zorder({{ mode = "top", window = "address:{p0["address"]}" }})')
+    if cmds:
+        hypr_batch(cmds)
+    if entry["frozen"] and entry["cgroup"]:
+        cg_write(entry["cgroup"], "cgroup.freeze", "0")
+    _park_remove_thumbs(entry)
+    _park_with_lock(lambda d, es: _park_write_entries(d, [x for x in es if x["id"] != eid]))
+    return entry
+
+
+def cmd_unpark(arg):
+    if arg == "--all":
+        ids = [e["id"] for e in park_read_entries()]
+        restored = [e for e in (_park_unpark_one(i, False) for i in ids) if e]
+        out({"ok": True, "status": "unparked_all", "entries": restored})
+        return
+    e = _park_unpark_one(arg, True)
+    if e:
+        out({"ok": True, "status": "unparked", "entry": e})
+    else:
+        out({"ok": False, "status": "not_found"})
+
+
+def cmd_park_close(eid):
+    if not park_valid_id(eid):
+        out({"ok": False, "status": "invalid_id"})
+        return
+    entry = next((e for e in park_read_entries() if e["id"] == eid), None)
+    if not entry:
+        out({"ok": False, "status": "not_found"})
+        return
+    if entry["frozen"] and entry["cgroup"]:
+        cg_write(entry["cgroup"], "cgroup.freeze", "0")
+    cmds = [f'dispatch hl.dsp.window.close({{ window = "address:{w["address"]}" }})' for w in entry["windows"]]
+    if cmds:
+        hypr_batch(cmds)
+    wanted = {w["address"] for w in entry["windows"]}
+    deadline = time.monotonic() + 2.5
+    rem = len(wanted)
+    while time.monotonic() < deadline:
+        time.sleep(0.12)
+        live = {c.get("address") for c in (hypr_query("clients") or []) if isinstance(c, dict)}
+        rem = sum(1 for a in wanted if a in live)
+        if rem == 0:
+            break
+    if rem > 0:
+        restored = _park_unpark_one(eid, True) or entry
+        out({"ok": True, "status": "prompting", "entry": restored})
+        return
+    _park_remove_thumbs(entry)
+    _park_with_lock(lambda d, es: _park_write_entries(d, [x for x in es if x["id"] != eid]))
+    out({"ok": True, "status": "closed", "id": eid})
+
+
+def cmd_park_relaunch_resolve(eid, choice, new_pid_arg=None):
+    np = 0
+    ns = 0
+    if new_pid_arg:
+        parts = new_pid_arg.split(":", 1)
+        if parts[0].isdigit():
+            np = int(parts[0])
+            ns = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    if choice == "restore":
+        if np > 1 and (ns == 0 or start_time(np) == ns):
+            try:
+                os.kill(np, signal.SIGTERM)
+                os.kill(np, signal.SIGCONT)
+            except OSError:
+                pass
+        cmd_unpark(eid)
+    elif choice == "new":
+        cmd_park_close(eid)
+        if np > 1 and (ns == 0 or start_time(np) == ns):
+            try:
+                os.kill(np, signal.SIGCONT)
+            except OSError:
+                pass
+    else:
+        out({"ok": False, "status": "bad_choice"})
+
 def main(args):
     if not args:
         usage()
@@ -9825,11 +10816,30 @@ def main(args):
         "freeze": cmd_freeze, "thaw": cmd_thaw,
         "focus": cmd_focus, "kill": cmd_kill, "freeze-pid": cmd_freeze_pid,
         "thaw-pid": cmd_thaw_pid, "kill-pid": cmd_kill_pid, "procs": cmd_procs,
+        "inspect": cmd_inspect,
     }
     if cmd == "state" and args[1:] in ([], ["--brief"]):
         cmd_state(args[1:] == ["--brief"])
+    elif cmd == "inspect" and len(args) == 3 and args[1] == "--name":
+        cmd_inspect_by_name(args[2])
     elif cmd in targeted:
         targeted[cmd](one())
+    elif cmd == "search" and len(args) == 2:
+        cmd_search(args[1])
+    elif cmd == "parked" and len(args) == 1:
+        cmd_parked()
+    elif cmd == "park" and len(args) == 2:
+        t = parse_target(args[1])
+        if t is None:
+            usage()
+        verify(t)
+        cmd_park(t[0])
+    elif cmd == "unpark" and len(args) == 2:
+        cmd_unpark(args[1])
+    elif cmd == "park-close" and len(args) == 2:
+        cmd_park_close(args[1])
+    elif cmd == "park-relaunch-resolve" and len(args) in (3, 4):
+        cmd_park_relaunch_resolve(args[1], args[2], args[3] if len(args) == 4 else None)
     elif cmd == "governor-release":
         print("released %d" % governor_release())
     elif cmd == "governor-explain":

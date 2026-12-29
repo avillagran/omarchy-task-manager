@@ -565,10 +565,11 @@ Item {
     contentWidth: width
     contentHeight: contentCol.implicitHeight + 6
     boundsBehavior: Flickable.StopAtBounds
+    flickableDirection: Flickable.VerticalFlick
 
     Column {
       id: contentCol
-      width: scroll.width - (scroll.contentHeight > scroll.height ? 8 : 0)
+      width: scroll.width - (scroll.contentHeight > scroll.height + 1 ? 10 : 0)
       spacing: 8
 
       // 1) KPI Strip (4 compact metric tiles)
@@ -1258,6 +1259,11 @@ Item {
           }
         }
       }
+    }
+
+    FlickScrollBar {
+      flick: scroll
+      tint: tab.dimText(0.9)
     }
   }
 }

@@ -79,6 +79,20 @@ BarWidget {
   // delegate across scans) plus addr -> window rect for the delegates.
   property var frozenWinAddrs: []
   property var frozenWinMap: ({})
+  // Live App Parking ("Aparcar"): frozen + hidden in isolated special workspaces
+  // with top-bar chips, hover thumbnails, implosion/explosion animation, and mini-panel.
+  property var parkedEntries: []
+  property var parkedAddrSet: ({})
+  property var parkedPidMap: ({})
+  property string _lastParkedJson: ""
+  property bool parkedCollapsed: false
+  property bool parkBusy: false
+  property var parkNotice: null
+  property bool parkChipPulse: false
+  readonly property string parkRelaunchMode: {
+    var m = String(root.prefs["parkRelaunchMode"] || "restore")
+    return m === "ask" ? "ask" : "restore"
+  }
   // pressure.default_max_ram from the engine: the RAM-adaptive watchdog
   // threshold used while the user has not set one.
   property int defaultMaxRam: 94
@@ -208,7 +222,7 @@ BarWidget {
     return Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, alpha)
   }
 
-  readonly property color govTint: (!root.govEnabled || root.governorProfile === "off")
+  readonly property color govTint: (root.disableOptimizations || !root.govEnabled || root.governorProfile === "off")
                                    ? Color.muted
                                    : (root.governorLevel === "critical" ? Color.urgent
                                       : (root.governorLevel === "elevated" ? Color.warning : Color.accent))
@@ -527,6 +541,7 @@ BarWidget {
   readonly property bool govTimerslack: root.pref("govTimerslack", true) === true
   readonly property bool govFrameGuard: root.pref("govFrameGuard", false) === true
   readonly property bool govFocusBoost: root.pref("govFocusBoost", false) === true
+  readonly property bool disableOptimizations: root.pref("disableOptimizations", false) === true
   readonly property bool smoothGraphs: root.pref("smoothGraphs", true) === true
   onSmoothGraphsChanged: root.syncWatchHints()
   readonly property string graphStyle: {
@@ -660,7 +675,10 @@ BarWidget {
 
   // Width per mode, FIXED within each mode (digits are fixed-width, so 9→10
   // never jitters). "off" shrinks to the icon so the bar packs it naturally.
-  implicitWidth: barMode === "off" ? 30 : (barMode === "graph" ? 184 : 108)
+  // When apps are parked, reserve exact room to the left for the parked chips + down-arrow.
+  readonly property int baseBarW: barMode === "off" ? 30 : (barMode === "graph" ? 184 : 108)
+  readonly property int parkedStripW: parkedBarRow.visible ? Math.ceil(parkedBarRow.implicitWidth) + 6 : 0
+  implicitWidth: baseBarW + parkedStripW
   implicitHeight: barSize
 
   // --- i18n (same self-contained pattern as omarchy-x-panel) ---------------
@@ -1364,9 +1382,10 @@ BarWidget {
   }
 
   // Smooth GPU-style Monotone Cubic Hermite sparkline for process rows.
-  // Driven by one shared `root.sparkSlideT` clock (~30fps cap, 0 cost when hidden
-  // or idle/flat-zero), so all active rows glide continuously in lockstep.
-  component RowSparkline: Canvas {
+  // The curve is painted once per sample into a canvas padded on the left
+  // and only translated by the shared `root.sparkSlideT` glide, so gliding
+  // costs a GPU composite, not a repaint per row per frame.
+  component RowSparkline: Item {
     id: rs
     width: 54
     height: 16
@@ -1376,8 +1395,75 @@ BarWidget {
     Layout.alignment: Qt.AlignVCenter
     property var sd: []
     property bool muted: false
-    property int paintTick: root ? root.sparkPaintTick : 0
     property bool _flatZero: true
+    readonly property real xr: width - 3.0
+    readonly property real xstep: xr / 23
+    readonly property real padX: Math.ceil(xstep * 3) + 2
+    // {ys, m, last, peak} of the last paint, for the tip dot.
+    property var _tip: null
+    function requestPaint() { rsCanvas.requestPaint() }
+    signal clicked()
+    signal popOutClicked()
+
+    HoverHandler { id: rsHover }
+
+    Rectangle {
+      anchors.fill: parent
+      anchors.margins: -2
+      radius: 4
+      color: rsHover.hovered
+             ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.14)
+             : "transparent"
+      border.color: rsHover.hovered
+                    ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.50)
+                    : "transparent"
+      border.width: 1
+    }
+    MouseArea {
+      id: rsMa
+      anchors.fill: parent
+      anchors.margins: -2
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: function(me) {
+        me.accepted = true
+        rs.clicked()
+      }
+    }
+    // Pop-out ("sacar") button shown over the right edge of the sparkline on hover
+    Rectangle {
+      visible: rsHover.hovered || rsPopMa.containsMouse
+      z: 2
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.rightMargin: -2
+      width: 18
+      height: 18
+      radius: 4
+      color: rsPopMa.containsMouse
+             ? Color.accent
+             : Qt.rgba(Color.popups.background.r, Color.popups.background.g, Color.popups.background.b, 0.92)
+      border.color: Color.accent
+      border.width: 1
+      Text {
+        textFormat: Text.PlainText
+        anchors.centerIn: parent
+        text: "\uDB80\uDFCC"
+        color: rsPopMa.containsMouse ? Color.popups.background : Color.accent
+        font.family: root.iconFont
+        font.pixelSize: 11
+      }
+      MouseArea {
+        id: rsPopMa
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: function(me) {
+          me.accepted = true
+          rs.popOutClicked()
+        }
+      }
+    }
 
     onSdChanged: {
       var flat = !!(sd && sd.length >= 24)
@@ -1390,132 +1476,147 @@ BarWidget {
       if (visible) requestPaint()
     }
     onMutedChanged: if (visible) requestPaint()
-    onPaintTickChanged: if (visible && sd && sd.length >= 2 && !_flatZero) requestPaint()
     onVisibleChanged: if (visible) requestPaint()
 
-    onPaint: {
-      var ctx = getContext("2d")
-      ctx.reset()
-      var w = width, h = height
-      if (w <= 6 || h <= 6) return
-      var fg = Color.popups.text
-      var y0 = 2.0, y1 = h - 2.0
-      var xr = w - 3.0
+    // Subtle 0% baseline
+    Rectangle {
+      x: 0
+      y: Math.round(rs.height - 2.0)
+      width: rs.width
+      height: 1
+      color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, rs.muted ? 0.08 : 0.14)
+    }
 
-      // Subtle 0% baseline
-      ctx.strokeStyle = Qt.rgba(fg.r, fg.g, fg.b, rs.muted ? 0.08 : 0.14)
-      ctx.lineWidth = 1
-      ctx.beginPath()
-      ctx.moveTo(0, Math.round(y1) + 0.5)
-      ctx.lineTo(w, Math.round(y1) + 0.5)
-      ctx.stroke()
+    Item {
+      width: Math.max(0, rs.xr + 0.5)
+      height: rs.height
+      clip: true
+      Canvas {
+        id: rsCanvas
+        x: -rs.padX + (1.0 - root.sparkSlideT) * rs.xstep * root.sparkShiftSteps
+        width: rs.width + rs.padX
+        height: rs.height
+        onPaint: {
+          var ctx = getContext("2d")
+          ctx.reset()
+          var h = height
+          if (rs.width <= 6 || h <= 6) { rs._tip = null; return }
+          var y0 = 2.0, y1 = h - 2.0
+          var xr = rs.padX + rs.xr
 
-      var arr = rs.sd
-      var n = arr ? arr.length : 0
-      if (n < 2) return
+          var arr = rs.sd
+          var n = arr ? arr.length : 0
+          if (n < 2) { rs._tip = null; return }
 
-      var slots = 24
-      var xstep = xr / (slots - 1)
-      var steps = root.sparkShiftSteps
-      var shift = (1.0 - root.sparkSlideT) * xstep * steps
-      var xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
+          var xstep = rs.xstep
+          var xAt = function(i) { return xr - (n - 1 - i) * xstep }
 
-      var ys = new Array(n)
-      var peak = 0
-      for (var i = 0; i < n; i++) {
-        var v = Math.max(0, Math.min(1, arr[i] || 0))
-        if (v > peak) peak = v
-        ys[i] = y1 - v * (y1 - y0)
-      }
-      var col = root.sparkColor(Math.max(arr[n - 1] || 0, peak * 0.85), rs.muted)
-
-      // Fritsch-Carlson monotone cubic Hermite tangents (no overshoot)
-      var m = new Array(n)
-      var d = new Array(n - 1)
-      for (var j = 0; j < n - 1; j++) d[j] = ys[j + 1] - ys[j]
-      m[0] = d[0]
-      m[n - 1] = d[n - 2]
-      for (var k = 1; k < n - 1; k++) {
-        if (d[k - 1] * d[k] <= 0) m[k] = 0
-        else m[k] = (2 * d[k - 1] * d[k]) / (d[k - 1] + d[k])
-      }
-      for (var p = 0; p < n - 1; p++) {
-        if (Math.abs(d[p]) < 1e-6) {
-          m[p] = 0; m[p + 1] = 0
-        } else {
-          var a = m[p] / d[p], b = m[p + 1] / d[p], s = a * a + b * b
-          if (s > 9) {
-            var tau = 3 / Math.sqrt(s)
-            m[p] = tau * a * d[p]
-            m[p + 1] = tau * b * d[p]
+          var ys = new Array(n)
+          var peak = 0
+          for (var i = 0; i < n; i++) {
+            var v = Math.max(0, Math.min(1, arr[i] || 0))
+            if (v > peak) peak = v
+            ys[i] = y1 - v * (y1 - y0)
           }
+          var col = root.sparkColor(Math.max(arr[n - 1] || 0, peak * 0.85), rs.muted)
+
+          // Fritsch-Carlson monotone cubic Hermite tangents (no overshoot)
+          var m = new Array(n)
+          var d = new Array(n - 1)
+          for (var j = 0; j < n - 1; j++) d[j] = ys[j + 1] - ys[j]
+          m[0] = d[0]
+          m[n - 1] = d[n - 2]
+          for (var k = 1; k < n - 1; k++) {
+            if (d[k - 1] * d[k] <= 0) m[k] = 0
+            else m[k] = (2 * d[k - 1] * d[k]) / (d[k - 1] + d[k])
+          }
+          for (var p = 0; p < n - 1; p++) {
+            if (Math.abs(d[p]) < 1e-6) {
+              m[p] = 0; m[p + 1] = 0
+            } else {
+              var a = m[p] / d[p], b = m[p + 1] / d[p], s = a * a + b * b
+              if (s > 9) {
+                var tau = 3 / Math.sqrt(s)
+                m[p] = tau * a * d[p]
+                m[p + 1] = tau * b * d[p]
+              }
+            }
+          }
+
+          var trace = function() {
+            ctx.moveTo(xAt(0), ys[0])
+            for (var q = 0; q < n - 1; q++) {
+              var x0 = xAt(q), x1 = xAt(q + 1), dx3 = (x1 - x0) / 3
+              ctx.bezierCurveTo(x0 + dx3, ys[q] + m[q] / 3, x1 - dx3, ys[q + 1] - m[q + 1] / 3, x1, ys[q + 1])
+            }
+          }
+
+          var ac = Color.accent, wn = Color.warning, cr = Color.urgent
+          var strokeAlpha = peak > 0.005 ? (rs.muted ? 0.55 : 0.94) : (rs.muted ? 0.25 : 0.38)
+          var areaTop = rs.muted ? 0.18 : 0.34
+
+          if (peak > 0.005) {
+            var grad = ctx.createLinearGradient(0, y0, 0, y1)
+            grad.addColorStop(0.00, Qt.rgba(cr.r, cr.g, cr.b, areaTop))
+            grad.addColorStop(0.18, Qt.rgba(cr.r, cr.g, cr.b, areaTop * 0.85))
+            grad.addColorStop(0.32, Qt.rgba(wn.r, wn.g, wn.b, areaTop * 0.78))
+            grad.addColorStop(0.48, Qt.rgba(ac.r, ac.g, ac.b, areaTop * 0.65))
+            grad.addColorStop(1.00, Qt.rgba(ac.r, ac.g, ac.b, 0.01))
+            ctx.beginPath()
+            trace()
+            ctx.lineTo(xAt(n - 1), y1)
+            ctx.lineTo(xAt(0), y1)
+            ctx.closePath()
+            ctx.fillStyle = grad
+            ctx.fill()
+          }
+
+          var sGrad = ctx.createLinearGradient(0, y0, 0, y1)
+          sGrad.addColorStop(0.00, Qt.rgba(cr.r, cr.g, cr.b, strokeAlpha))
+          sGrad.addColorStop(0.16, Qt.rgba(cr.r, cr.g, cr.b, strokeAlpha))
+          sGrad.addColorStop(0.24, Qt.rgba(wn.r, wn.g, wn.b, strokeAlpha))
+          sGrad.addColorStop(0.38, Qt.rgba(wn.r, wn.g, wn.b, strokeAlpha))
+          sGrad.addColorStop(0.46, Qt.rgba(ac.r, ac.g, ac.b, strokeAlpha))
+          sGrad.addColorStop(1.00, Qt.rgba(ac.r, ac.g, ac.b, strokeAlpha))
+          ctx.strokeStyle = sGrad
+          ctx.lineWidth = peak > 0.005 ? 1.5 : 1.0
+          ctx.lineJoin = "round"
+          ctx.beginPath()
+          trace()
+          ctx.stroke()
+          rs._tip = { ys: ys, m: m, last: arr[n - 1] || 0, peak: peak }
         }
       }
+    }
 
-      var trace = function() {
-        ctx.moveTo(xAt(0), ys[0])
-        for (var q = 0; q < n - 1; q++) {
-          var x0 = xAt(q), x1 = xAt(q + 1), dx3 = (x1 - x0) / 3
-          ctx.bezierCurveTo(x0 + dx3, ys[q] + m[q] / 3, x1 - dx3, ys[q + 1] - m[q + 1] / 3, x1, ys[q + 1])
-        }
+    // Live glowing tip dot pinned at x = xr, riding the Hermite curve.
+    Item {
+      id: rsTip
+      readonly property var t: rs._tip
+      readonly property real lastV: t ? t.last : 0
+      readonly property bool live: !!t && t.peak > 0.005
+      readonly property color tipC: lastV >= 0.82 ? Color.urgent : (lastV >= 0.58 ? Color.warning : Color.accent)
+      visible: !!t
+      x: rs.xr
+      y: {
+        if (!t || !t.ys || t.ys.length < 2) return 0
+        var ys = t.ys, m = t.m, n = ys.length
+        var tipIdx = Math.max(0, Math.min(n - 1, (n - 1) - (1.0 - root.sparkSlideT) * root.sparkShiftSteps))
+        var seg = Math.min(n - 2, Math.floor(tipIdx))
+        var u = tipIdx - seg, mt = 1 - u
+        var yA = ys[seg], yB = ys[seg + 1]
+        var c1 = yA + m[seg] / 3, c2 = yB - m[seg + 1] / 3
+        return mt * mt * mt * yA + 3 * mt * mt * u * c1 + 3 * mt * u * u * c2 + u * u * u * yB
       }
-
-      var ac = Color.accent, wn = Color.warning, cr = Color.urgent
-      var strokeAlpha = peak > 0.005 ? (rs.muted ? 0.55 : 0.94) : (rs.muted ? 0.25 : 0.38)
-      var areaTop = rs.muted ? 0.18 : 0.34
-
-      ctx.save()
-      ctx.beginPath()
-      ctx.rect(0, 0, xr + 0.5, h)
-      ctx.clip()
-
-      if (peak > 0.005) {
-        var grad = ctx.createLinearGradient(0, y0, 0, y1)
-        grad.addColorStop(0.00, Qt.rgba(cr.r, cr.g, cr.b, areaTop))
-        grad.addColorStop(0.18, Qt.rgba(cr.r, cr.g, cr.b, areaTop * 0.85))
-        grad.addColorStop(0.32, Qt.rgba(wn.r, wn.g, wn.b, areaTop * 0.78))
-        grad.addColorStop(0.48, Qt.rgba(ac.r, ac.g, ac.b, areaTop * 0.65))
-        grad.addColorStop(1.00, Qt.rgba(ac.r, ac.g, ac.b, 0.01))
-        ctx.beginPath()
-        trace()
-        ctx.lineTo(xAt(n - 1), y1)
-        ctx.lineTo(xAt(0), y1)
-        ctx.closePath()
-        ctx.fillStyle = grad
-        ctx.fill()
+      Rectangle {
+        visible: rsTip.live
+        width: 6.4; height: 6.4; radius: 3.2; x: -3.2; y: -3.2
+        color: Qt.rgba(rsTip.tipC.r, rsTip.tipC.g, rsTip.tipC.b, rs.muted ? 0.14 : 0.24)
       }
-
-      var sGrad = ctx.createLinearGradient(0, y0, 0, y1)
-      sGrad.addColorStop(0.00, Qt.rgba(cr.r, cr.g, cr.b, strokeAlpha))
-      sGrad.addColorStop(0.16, Qt.rgba(cr.r, cr.g, cr.b, strokeAlpha))
-      sGrad.addColorStop(0.24, Qt.rgba(wn.r, wn.g, wn.b, strokeAlpha))
-      sGrad.addColorStop(0.38, Qt.rgba(wn.r, wn.g, wn.b, strokeAlpha))
-      sGrad.addColorStop(0.46, Qt.rgba(ac.r, ac.g, ac.b, strokeAlpha))
-      sGrad.addColorStop(1.00, Qt.rgba(ac.r, ac.g, ac.b, strokeAlpha))
-      ctx.strokeStyle = sGrad
-      ctx.lineWidth = peak > 0.005 ? 1.5 : 1.0
-      ctx.lineJoin = "round"
-      ctx.beginPath()
-      trace()
-      ctx.stroke()
-      ctx.restore()
-
-      // Live glowing tip dot pinned at x = xr on the Hermite curve
-      var lastV = arr[n - 1] || 0
-      var tipC = lastV >= 0.82 ? cr : (lastV >= 0.58 ? wn : ac)
-      var tipIdx = Math.max(0, Math.min(n - 1, (n - 1) - (1.0 - root.sparkSlideT) * steps))
-      var seg = Math.min(n - 2, Math.floor(tipIdx))
-      var u = tipIdx - seg
-      var mt = 1 - u
-      var yA = ys[seg], yB = ys[seg + 1]
-      var c1 = yA + m[seg] / 3, c2 = yB - m[seg + 1] / 3
-      var ly = mt * mt * mt * yA + 3 * mt * mt * u * c1 + 3 * mt * u * u * c2 + u * u * u * yB
-      if (peak > 0.005) {
-        ctx.fillStyle = Qt.rgba(tipC.r, tipC.g, tipC.b, rs.muted ? 0.14 : 0.24)
-        ctx.beginPath(); ctx.arc(xr, ly, 3.2, 0, Math.PI * 2, false); ctx.fill()
+      Rectangle {
+        width: 3; height: 3; radius: 1.5; x: -1.5; y: -1.5
+        color: Qt.rgba(rsTip.tipC.r, rsTip.tipC.g, rsTip.tipC.b, rsTip.live ? (rs.muted ? 0.65 : 1.0) : 0.45)
       }
-      ctx.fillStyle = Qt.rgba(tipC.r, tipC.g, tipC.b, peak > 0.005 ? (rs.muted ? 0.65 : 1.0) : 0.45)
-      ctx.beginPath(); ctx.arc(xr, ly, 1.5, 0, Math.PI * 2, false); ctx.fill()
     }
   }
 
@@ -1706,14 +1807,21 @@ BarWidget {
   property double _sparkLastTs: 0
   property double _sparkLastPaintMs: 0
 
-  NumberAnimation {
+  // Glide stepped by a ~10 fps Timer instead of a vsync-driven animation:
+  // the curve moves about one sample width per second, so higher rates
+  // only re-rasterize the Canvas (software, at the output scale) for no
+  // visible gain. On a 120 Hz HiDPI panel the animation cost ~90% CPU.
+  Timer {
     id: sparkSlideAnim
-    target: root
-    property: "sparkSlideT"
-    from: 0.0
-    to: 1.0
-    duration: 2000
-    easing.type: Easing.Linear
+    interval: 100
+    repeat: true
+    property double t0: 0
+    function begin() { t0 = Date.now(); restart() }
+    onTriggered: {
+      let f = Math.min(1, (Date.now() - t0) / Math.max(250, 2000))
+      root.sparkSlideT = f
+      if (f >= 1) stop()
+    }
   }
   onSparkGlideActiveChanged: {
     if (!root.sparkGlideActive) {
@@ -1726,7 +1834,7 @@ BarWidget {
   onSparkSlideTChanged: {
     if (!root.sparkGlideActive) return
     var now = Date.now()
-    if (root.sparkSlideT <= 0.001 || root.sparkSlideT >= 0.999 || (now - root._sparkLastPaintMs) >= 33) {
+    if (root.sparkSlideT <= 0.001 || root.sparkSlideT >= 0.999 || (now - root._sparkLastPaintMs) >= 60) {
       root._sparkLastPaintMs = now
       root.sparkPaintTick += 1
     }
@@ -1764,7 +1872,7 @@ BarWidget {
       root.sparkShiftSteps = Math.min(3, delta)
       root.sparkSlideT = 0.0
       root._sparkLastPaintMs = 0
-      sparkSlideAnim.restart()
+      sparkSlideAnim.begin()
     }
   }
 
@@ -1882,12 +1990,41 @@ BarWidget {
   readonly property int ramColW: 66
   property string filterText: ""
   property string quickFilter: "all"
-  onFilterTextChanged: root.applyView()
+  property var searchBg: []
+  property var searchSys: []
+  property string _lastSearchQ: ""
+  onFilterTextChanged: {
+    var q = root.filterText.trim()
+    if (q === "") {
+      searchDebounce.stop()
+      root.searchBg = []
+      root.searchSys = []
+      root._lastSearchQ = ""
+    } else {
+      searchDebounce.restart()
+    }
+    root.applyView()
+  }
   onQuickFilterChanged: root.applyView()
+  function searchTerms() {
+    var parts = root.filterText.split("+")
+    var out = []
+    for (var i = 0; i < parts.length && out.length < 8; i++) {
+      var t = parts[i].trim().toLowerCase()
+      if (t !== "") out.push(t)
+    }
+    return out
+  }
   function rowMatches(r) {
-    var q = root.filterText.trim().toLowerCase()
-    if (q !== "" && (r.name + " " + (r.title || "") + " " + r.pid).toLowerCase().indexOf(q) < 0)
-      return false
+    var terms = root.searchTerms()
+    if (terms.length > 0) {
+      var hay = (r.name + " " + (r.title || "") + " " + (r.unit || "") + " " + (r.cmdline || "") + " " + r.pid).toLowerCase()
+      var hit = false
+      for (var i = 0; i < terms.length; i++) {
+        if (hay.indexOf(terms[i]) >= 0) { hit = true; break }
+      }
+      if (!hit) return false
+    }
     if (root.quickFilter === "paused") return !!r.frozen
     if (root.quickFilter === "cpu") return cpuVal(r.hkey || r.unit, r.pid) >= 5
     if (root.quickFilter === "ram") return ((r.rss_mb || 0) + (r.gpu_mb || 0)) >= 500
@@ -1896,12 +2033,355 @@ BarWidget {
   property var allApps: []
   property var allBackground: []
   property var allSystem: []
+  function fmtMemRow(row) {
+    var gpu = Number(row.gpu_mb) || 0
+    var kb = Number(row.rss_kb) || 0
+    if (kb > 0 && gpu === 0 && kb < 10240) {
+      return kb < 1024 ? (Math.round(kb) + "K") : ((kb / 1024).toFixed(1) + "M")
+    }
+    return root.fmtMem((row.rss_mb || 0) + gpu)
+  }
   function applyView() {
     root.apps = root.sortRows(root.allApps.filter(root.rowMatches))
     root.reconcileApps(root.apps)
-    root.background = root.sortRows(root.allBackground.filter(root.rowMatches))
+    var q = root.filterText.trim()
+    var bgPool = root.allBackground
+    var sysPool = root.allSystem
+    if (q !== "") {
+      var seenBg = {}
+      var mergedBg = []
+      for (var i = 0; i < bgPool.length; i++) {
+        seenBg[bgPool[i].name] = true
+        mergedBg.push(bgPool[i])
+      }
+      for (var j = 0; j < root.searchBg.length; j++) {
+        var sb = root.searchBg[j]
+        if (sb && !seenBg[sb.name]) { seenBg[sb.name] = true; mergedBg.push(sb) }
+      }
+      bgPool = mergedBg
+      var seenSys = {}
+      var mergedSys = []
+      for (var k = 0; k < sysPool.length; k++) {
+        seenSys[sysPool[k].name] = true
+        mergedSys.push(sysPool[k])
+      }
+      for (var m = 0; m < root.searchSys.length; m++) {
+        var ss = root.searchSys[m]
+        if (ss && !seenSys[ss.name]) { seenSys[ss.name] = true; mergedSys.push(ss) }
+      }
+      sysPool = mergedSys
+    }
+    root.background = root.sortRows(bgPool.filter(root.rowMatches))
     root.system = root.quickFilter === "all" || root.quickFilter === "ram"
-                  ? root.allSystem.filter(root.rowMatches) : []
+                  ? sysPool.filter(root.rowMatches) : []
+  }
+
+  // Deep process search (finds even tiny <30 MiB or protected processes like omarchy-ambient)
+  Timer {
+    id: searchDebounce
+    interval: 180
+    onTriggered: root.runDeepSearch()
+  }
+  Timer {
+    id: searchRefreshTimer
+    interval: 2000
+    repeat: true
+    running: root.popupOpen && !root.prefsOpen && root.activeTab === "processes"
+             && !root.inspectorOpen && root.filterText.trim() !== ""
+    onTriggered: root.runDeepSearch()
+  }
+  function runDeepSearch() {
+    var q = root.filterText.trim()
+    if (q === "" || !root.engineReady || searchProc.running) return
+    root._lastSearchQ = q
+    searchProc.command = root.capped(262144, 4, [root.binPath, "search", q.slice(0, 256)])
+    searchProc.running = true
+  }
+  Process {
+    id: searchProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root.filterText.trim() !== root._lastSearchQ) return
+        try {
+          var d = JSON.parse(root.clip(text, 262144) || "{}")
+          root.searchBg = Array.isArray(d.background) ? d.background : []
+          root.searchSys = Array.isArray(d.system) ? d.system : []
+          root.applyView()
+        } catch (e) {}
+      }
+    }
+    onExited: {
+      var cur = root.filterText.trim()
+      if (cur !== "" && cur !== root._lastSearchQ) Qt.callLater(root.runDeepSearch)
+    }
+  }
+
+  // --- Detailed live Process Inspector (clicked sparkline / I key) ----------
+  property bool inspectorOpen: false
+  property var inspectTarget: null
+  property var inspectDetail: null
+  property var inspectHistory: []
+  property var inspectMemberCpu: ({})
+  property real inspectLiveCpu: 0
+  property real inspectLiveReadKbs: 0
+  property real inspectLiveWriteKbs: 0
+  property real inspectLiveCtxtRate: 0
+  property bool inspectAlive: true
+  property bool inspectWaiting: false
+  property bool inspectFollowByName: false
+  property string inspectFollowName: ""
+  property int inspectRunCount: 1
+  property var _prevInspect: null
+  property int _inspectLastPid: 0
+
+  // Detached floating ProcessDetailWindow pool (keyed by string ID so adding
+  // or closing one window never recreates sibling live windows).
+  property var detachedKeys: []
+  property var detachedSpecs: ({})
+  property int _detachedSeq: 0
+
+  function buildHistorySeed(row) {
+    var hkey = row.hkey || row.unit || ("pid" + row.pid)
+    var seed = []
+    var ha = (root.hist && root.hist.apps) ? (root.hist.apps[hkey] || root.hist.apps["pid" + row.pid]) : null
+    if (ha && Array.isArray(ha.cpu) && ha.cpu.length > 0) {
+      var n = ha.cpu.length
+      var startIdx = Math.max(0, n - 90)
+      for (var i = startIdx; i < n; i++) {
+        seed.push({
+          ts: 0,
+          cpu: Number(ha.cpu[i]) || 0,
+          pssMb: (ha.rss && i < ha.rss.length) ? (Number(ha.rss[i]) || 0) : (Number(row.rss_mb) || 0),
+          rssMb: (ha.rss && i < ha.rss.length) ? (Number(ha.rss[i]) || 0) : (Number(row.rss_mb) || 0),
+          gpuMb: Number(row.gpu_mb) || 0,
+          readKbs: 0,
+          writeKbs: 0,
+          waiting: false,
+          restart: false
+        })
+      }
+    }
+    return seed
+  }
+
+  function openInspector(row) {
+    if (!row || !(row.pid > 0)) return
+    var hkey = row.hkey || row.unit || ("pid" + row.pid)
+    root.inspectTarget = {
+      pid: row.pid,
+      start: row.start || 0,
+      name: row.name || "",
+      hkey: hkey,
+      canFocus: !!(row.windows && row.windows > 0)
+    }
+    var seed = root.buildHistorySeed(row)
+    root.inspectHistory = seed
+    root.inspectDetail = null
+    root.inspectMemberCpu = ({})
+    root.inspectLiveCpu = seed.length > 0 ? seed[seed.length - 1].cpu : root.cpuVal(hkey, row.pid)
+    root.inspectLiveReadKbs = 0
+    root.inspectLiveWriteKbs = 0
+    root.inspectLiveCtxtRate = 0
+    root.inspectAlive = true
+    root.inspectWaiting = false
+    root.inspectFollowByName = false
+    root.inspectFollowName = row.name ? String(row.name) : ""
+    root.inspectRunCount = 1
+    root._prevInspect = null
+    root._inspectLastPid = row.pid
+    root.inspectorOpen = true
+    root.pollInspect()
+  }
+  function closeInspector() {
+    root.inspectorOpen = false
+    inspectTimer.stop()
+  }
+  function setInlineFollowName(on, nameQuery) {
+    if (on && nameQuery.trim() !== "") {
+      var changed = nameQuery.trim().toLowerCase() !== root.inspectFollowName.trim().toLowerCase()
+      root.inspectFollowByName = true
+      root.inspectFollowName = nameQuery.trim()
+      if (changed) {
+        root.inspectHistory = []
+        root.inspectDetail = null
+        root._prevInspect = null
+        root._inspectLastPid = 0
+        root.inspectRunCount = 1
+        root.inspectWaiting = false
+      }
+      root.inspectAlive = true
+      root.pollInspect()
+    } else {
+      root.inspectFollowByName = false
+      root.inspectWaiting = false
+    }
+  }
+  function spawnDetached(spec) {
+    if (!root.veilOwner || !root.engineReady) return
+    // Cap simultaneous detached windows at 6 to stay lean
+    var keys = root.detachedKeys.slice()
+    var specs = Object.assign({}, root.detachedSpecs)
+    while (keys.length >= 6) {
+      var old = keys.shift()
+      delete specs[old]
+    }
+    var key = "det-" + (++root._detachedSeq)
+    specs[key] = spec
+    keys.push(key)
+    root.detachedSpecs = specs
+    root.detachedKeys = keys
+  }
+  function popOutRow(row) {
+    if (!row || !(row.pid > 0)) return
+    var hkey = row.hkey || row.unit || ("pid" + row.pid)
+    root.spawnDetached({
+      target: { pid: row.pid, start: row.start || 0, name: row.name || "", hkey: hkey, canFocus: !!(row.windows && row.windows > 0) },
+      history: root.buildHistorySeed(row),
+      detail: null,
+      followByName: false,
+      followName: row.name ? String(row.name) : "",
+      runCount: 1,
+      graphMode: "cpuram"
+    })
+  }
+  function popOutCurrentInspector() {
+    if (!root.inspectorOpen) return
+    root.spawnDetached({
+      target: root.inspectTarget,
+      history: root.inspectHistory.slice(),
+      detail: root.inspectDetail,
+      followByName: root.inspectFollowByName,
+      followName: root.inspectFollowName,
+      runCount: root.inspectRunCount,
+      graphMode: procDetailView.graphMode || "cpuram"
+    })
+    root.closeInspector()
+  }
+  function closeDetachedInspector(winKey) {
+    var keys = root.detachedKeys.filter(function(k) { return k !== winKey })
+    var specs = Object.assign({}, root.detachedSpecs)
+    delete specs[winKey]
+    root.detachedSpecs = specs
+    root.detachedKeys = keys
+  }
+  function pollInspect() {
+    if (!root.engineReady || inspectProc.running) return
+    if (root.inspectFollowByName && root.inspectFollowName.trim() !== "") {
+      inspectProc.command = root.capped(262144, 4, [root.binPath, "inspect", "--name", root.inspectFollowName.trim().slice(0, 128)])
+      inspectProc.running = true
+    } else if (root.inspectTarget && root.inspectTarget.pid > 0 && root.inspectAlive) {
+      inspectProc.command = root.capped(262144, 4, [root.binPath, "inspect", root.tok(root.inspectTarget)])
+      inspectProc.running = true
+    }
+  }
+  Timer {
+    id: inspectTimer
+    interval: 1000
+    repeat: true
+    running: root.popupOpen && !root.prefsOpen && root.activeTab === "processes"
+             && root.inspectorOpen && (root.inspectFollowByName || (root.inspectTarget !== null && root.inspectAlive))
+    onTriggered: root.pollInspect()
+  }
+  Process {
+    id: inspectProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (!root.inspectorOpen) return
+        try {
+          var d = JSON.parse(root.clip(text, 262144) || "{}")
+          if (!d || d.ok !== true) {
+            if (root.inspectFollowByName && d && d.waiting) {
+              root.inspectWaiting = true
+              root.inspectAlive = true
+              root._prevInspect = null
+              root.inspectLiveCpu = 0
+              root.inspectLiveReadKbs = 0
+              root.inspectLiveWriteKbs = 0
+              root.inspectLiveCtxtRate = 0
+              root.inspectMemberCpu = ({})
+              var wh = root.inspectHistory.slice()
+              wh.push({ ts: Date.now(), cpu: 0, pssMb: 0, rssMb: 0, gpuMb: 0, readKbs: 0, writeKbs: 0, waiting: true, restart: false })
+              if (wh.length > 180) wh = wh.slice(wh.length - 180)
+              root.inspectHistory = wh
+            } else {
+              root.inspectAlive = false
+              root.inspectWaiting = false
+            }
+            return
+          }
+          var wasWaiting = root.inspectWaiting
+          var pidChanged = (root._inspectLastPid > 0 && d.pid !== root._inspectLastPid)
+          var restarted = root.inspectFollowByName && (wasWaiting || pidChanged)
+          if (restarted) {
+            root.inspectRunCount = root.inspectRunCount + 1
+            root._prevInspect = null
+          }
+          root.inspectWaiting = false
+          root.inspectAlive = true
+          root._inspectLastPid = d.pid
+          root.inspectTarget = {
+            pid: d.pid, start: d.start || 0, name: d.name || "", hkey: d.hkey || "",
+            canFocus: !!(root.inspectTarget && root.inspectTarget.canFocus)
+          }
+
+          var prev = root._prevInspect
+          var cpuPct = 0
+          var rKbs = 0, wKbs = 0, ctxRate = 0
+          var mCpu = ({})
+          if (prev && prev.pid === d.pid && d.total_jiffies > prev.total_jiffies) {
+            var dSys = d.total_jiffies - prev.total_jiffies
+            var dProc = Math.max(0, (d.cpu_jiffies || 0) - (prev.cpu_jiffies || 0))
+            cpuPct = Math.max(0, Math.min(100, (dProc * 100.0) / dSys))
+            var dtS = Math.max(0.2, ((d.ts_ms || 0) - (prev.ts_ms || 0)) / 1000.0)
+            if (d.io_read_bytes !== null && prev.io_read_bytes !== null) {
+              rKbs = Math.max(0, (d.io_read_bytes - prev.io_read_bytes) / 1024.0 / dtS)
+              wKbs = Math.max(0, (d.io_write_bytes - prev.io_write_bytes) / 1024.0 / dtS)
+            }
+            var prevCtxt = (prev.voluntary_ctxt || 0) + (prev.nonvoluntary_ctxt || 0)
+            var curCtxt = (d.voluntary_ctxt || 0) + (d.nonvoluntary_ctxt || 0)
+            ctxRate = Math.max(0, (curCtxt - prevCtxt) / dtS)
+            if (Array.isArray(d.members) && prev._mJiff) {
+              for (var i = 0; i < d.members.length; i++) {
+                var m = d.members[i]
+                var pj = prev._mJiff[m.pid]
+                if (pj !== undefined) {
+                  var dm = Math.max(0, (m.cpu_jiffies || 0) - pj)
+                  mCpu[m.pid] = Math.max(0, Math.min(100, (dm * 100.0) / dSys))
+                }
+              }
+            }
+          }
+          var mj = ({})
+          if (Array.isArray(d.members)) {
+            for (var k = 0; k < d.members.length; k++) mj[d.members[k].pid] = d.members[k].cpu_jiffies || 0
+          }
+          d._mJiff = mj
+          root._prevInspect = d
+          root.inspectDetail = d
+          root.inspectLiveCpu = cpuPct
+          root.inspectLiveReadKbs = rKbs
+          root.inspectLiveWriteKbs = wKbs
+          root.inspectLiveCtxtRate = ctxRate
+          root.inspectMemberCpu = mCpu
+          var nextHist = root.inspectHistory.slice()
+          nextHist.push({
+            ts: d.ts_ms || 0,
+            cpu: cpuPct,
+            pssMb: (Number(d.pss_kb) || 0) / 1024.0,
+            rssMb: (Number(d.rss_kb) || 0) / 1024.0,
+            gpuMb: Number(d.gpu_mb) || 0,
+            readKbs: rKbs,
+            writeKbs: wKbs,
+            waiting: false,
+            restart: restarted
+          })
+          if (nextHist.length > 180) nextHist = nextHist.slice(nextHist.length - 180)
+          root.inspectHistory = nextHist
+        } catch (e) {}
+      }
+    }
   }
 
   // App icons from the desktop entries (window class first, then the
@@ -2076,6 +2556,29 @@ BarWidget {
           root.monitors = nextMons
         }
       }
+      if (Array.isArray(data.parked)) {
+        var parkedStr = JSON.stringify(data.parked)
+        if (parkedStr !== root._lastParkedJson) {
+          root._lastParkedJson = parkedStr
+          root.parkedEntries = data.parked
+          var pAddrs = {}, pPids = {}
+          for (var pi2 = 0; pi2 < data.parked.length; pi2++) {
+            var pe = data.parked[pi2]
+            if (!pe) continue
+            if (pe.pid) pPids[pe.pid] = pe
+            var pws = pe.windows || []
+            for (var pw = 0; pw < pws.length; pw++) {
+              if (pws[pw] && pws[pw].address) pAddrs[pws[pw].address] = true
+            }
+          }
+          root.parkedAddrSet = pAddrs
+          root.parkedPidMap = pPids
+          if (data.parked.length === 0) {
+            parkedOverlay.hoverEntry = null
+            parkedOverlay.miniOpen = false
+          }
+        }
+      }
       // Workspaces currently shown on some monitor. A frozen window on a
       // HIDDEN workspace (scratchpad/special, another ws) must not get a
       // veil: there is nothing visible to cover, and the veil would map at
@@ -2107,11 +2610,13 @@ BarWidget {
       var fw = []
       for (var i = 0; i < root.allApps.length; i++) {
         var a = root.allApps[i]
-        if (a.frozen) {
+        if (a.frozen && !root.parkedPidMap[a.pid]) {
           n++
           var wins = a.wins || []
           for (var j = 0; j < wins.length; j++) {
             var w = wins[j]
+            if (root.parkedAddrSet[w.addr])
+              continue
             if (!w.pinned && !activeWs[w.ws])
               continue
             if (coveredWs[w.ws] || root.safeAddr(w.addr) === "")
@@ -2290,6 +2795,128 @@ BarWidget {
     settleTimer.restart()
   }
 
+  // --- App Parking ("Aparcar / Shelve") + Persistent Shelf -----------------
+  property string _parkOpKind: ""
+  property string _parkOpApp: ""
+  Timer {
+    id: parkPulseReset
+    interval: 420
+    onTriggered: root.parkChipPulse = false
+  }
+  Timer {
+    id: parkHoverDelay
+    interval: 170
+    property var pendingEntry: null
+    onTriggered: {
+      if (pendingEntry && !parkedOverlay.miniOpen)
+        parkedOverlay.hoverEntry = pendingEntry
+    }
+  }
+  Process {
+    id: parkOpProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.parkBusy = false
+        var raw = root.clip(text, 65536).trim()
+        if (raw === "") { root.refresh(); return }
+        try {
+          var res = JSON.parse(raw)
+          var k = root._parkOpKind
+          var appName = (res.entry && res.entry.app) || root._parkOpApp || "App"
+          if (k === "park") {
+            if (res.ok && res.status === "parked" && res.entry) {
+              parkAnim.playImplode(res.entry)
+              root.parkChipPulse = true
+              parkPulseReset.restart()
+              root.parkNotice = {
+                kind: "parked",
+                text: root.trFmt("parkMsgParkedLive", appName)
+              }
+            } else if (res.status === "no_window") {
+              root.parkNotice = { kind: "error", text: root.trFmt("parkMsgNoWindow", appName) }
+            } else {
+              root.parkNotice = { kind: "error", text: root.trFmt("parkMsgError", appName) }
+            }
+          } else if (k === "park-close") {
+            if (res.status === "prompting") {
+              root.parkNotice = { kind: "prompting", text: root.trFmt("parkMsgPrompting", appName) }
+            }
+          }
+        } catch (e) {}
+        root.refresh()
+        settleTimer.restart()
+      }
+    }
+    onExited: { root.parkBusy = false }
+  }
+
+  function runParkOp(kind, cmdArgs, appLabel) {
+    if (!root.engineReady || parkOpProc.running) return
+    root._parkOpKind = kind
+    root._parkOpApp = appLabel || ""
+    root.parkBusy = true
+    parkOpProc.command = root.capped(65536, 15, cmdArgs)
+    parkOpProc.running = true
+  }
+
+  function parkApp(target) {
+    if (!target || !root.engineReady) return
+    var existing = root.parkedPidMap[target.pid]
+    if (existing) {
+      root.unparkEntry(existing)
+      return
+    }
+    root.runParkOp("park", [root.binPath, "park", root.tok(target)], target.name || "")
+  }
+
+  function unparkEntry(entry) {
+    if (!entry || !entry.id || !root.engineReady) return
+    parkHoverDelay.stop()
+    parkedOverlay.hoverEntry = null
+    parkAnim.playExplode(entry)
+    root.runParkOp("unpark", [root.binPath, "unpark", String(entry.id)], entry.app || "")
+  }
+
+  function unparkAll() {
+    if (!root.engineReady || root.parkedEntries.length === 0) return
+    parkHoverDelay.stop()
+    parkedOverlay.hoverEntry = null
+    parkedOverlay.miniOpen = false
+    root.runParkOp("unpark", [root.binPath, "unpark", "--all"], "")
+  }
+
+  function parkCloseEntry(entry) {
+    if (!entry || !entry.id || !root.engineReady) return
+    parkHoverDelay.stop()
+    parkedOverlay.hoverEntry = null
+    root.runParkOp("park-close", [root.binPath, "park-close", String(entry.id)], entry.app || "")
+  }
+
+  function resolveParkRelaunch(entryId, choice, newPid, newStart) {
+    if (!entryId || !root.engineReady) return
+    var args = [root.binPath, "park-relaunch-resolve", String(entryId), String(choice)]
+    if (newPid && newPid > 0) args.push(String(newPid) + ":" + String(newStart || 0))
+    if (choice === "restore") {
+      for (var i = 0; i < root.parkedEntries.length; i++) {
+        if (root.parkedEntries[i] && root.parkedEntries[i].id === entryId) {
+          parkAnim.playExplode(root.parkedEntries[i])
+          break
+        }
+      }
+    }
+    root.runParkOp(choice === "new" ? "park-close" : "unpark", args, "")
+  }
+
+  function parkedTotalSavedMb() {
+    var sum = 0
+    for (var i = 0; i < root.parkedEntries.length; i++) {
+      var e = root.parkedEntries[i]
+      if (e) sum += (e.saved_ram_mb || 0)
+    }
+    return sum
+  }
+
   function monInfo(name) {
     for (var i = 0; i < root.monitors.length; i++) {
       if (root.monitors[i].name === name) return root.monitors[i]
@@ -2431,9 +3058,15 @@ BarWidget {
   function handleCardKey(ev) {
     if (root.isSuperKey(ev.key)) { root.superHeld = true; return }
     if (ev.key === Qt.Key_K) { root.killByClick(); ev.accepted = true; return }
-    if (ev.key === Qt.Key_Slash && !root.prefsOpen && root.activeTab === "processes") { searchField.forceActiveFocus(); ev.accepted = true; return }
+    if (ev.key === Qt.Key_Slash && !root.prefsOpen && !root.inspectorOpen && root.activeTab === "processes") { searchField.forceActiveFocus(); ev.accepted = true; return }
+    if (ev.key === Qt.Key_I && !root.prefsOpen && !root.inspectorOpen && root.activeTab === "processes") {
+      var curRow = root.selIdx >= 0 && root.selIdx < root.apps.length ? root.apps[root.selIdx]
+                 : (root.selIdx >= root.apps.length && (root.selIdx - root.apps.length) < root.background.length ? root.background[root.selIdx - root.apps.length] : null)
+      if (curRow) { root.openInspector(curRow); ev.accepted = true; return }
+    }
     if (ev.key === Qt.Key_Escape) {
       if (root.prefsOpen) { Shared.setPrefsOpen(false) }
+      else if (root.inspectorOpen) { root.closeInspector() }
       else if (root.monitorsDrawerOpen) { root.monitorsDrawerOpen = false; root.selMonIdx = -1 }
       else { root.closePopup() }
       ev.accepted = true; return
@@ -2591,17 +3224,60 @@ BarWidget {
     }
   }
 
-  // --- optional upstream-merged drop-ins (+cpu #22607, +nice #23096) -------
+  // --- upstream-merged PRs (+cpu #22607, +nice #23096, I/O sched #23302) ---
   // Read-only status runs without sudo when Settings opens; apply/cleanup/revert
   // open an interactive terminal via bin/task-manager-os-setup.sh (zero curl|sh).
   readonly property string osSetupPath: root.binDir + "/task-manager-os-setup.sh"
   property string sysCpuState: ""
   property string sysNiceState: ""
+  property string sysIoSchedState: ""
   property int sysMissingCount: 0
   property int sysInstalledCount: 0
   property int sysLegacyCount: 0
+  property int sysRedundantCount: 0
+  property int sysSuspendedCount: 0
   property bool sysNeedsReboot: false
   property bool sysPatchesLoaded: false
+  property bool upstreamCpuInOmarchy: false
+  property bool upstreamNiceInOmarchy: false
+  property bool upstreamIoSchedInOmarchy: false
+  readonly property var upstreamPrBadges: [
+    {
+      pr: 22607,
+      url: "https://github.com/omacom/omarchy/pull/22607",
+      titleKey: "upstreamCpuTitle",
+      descKey: "upstreamCpuDesc",
+      inOmarchy: root.upstreamCpuInOmarchy,
+      state: root.sysCpuState
+    },
+    {
+      pr: 23096,
+      url: "https://github.com/omacom/omarchy/pull/23096",
+      titleKey: "upstreamNiceTitle",
+      descKey: "upstreamNiceDesc",
+      inOmarchy: root.upstreamNiceInOmarchy,
+      state: root.sysNiceState
+    },
+    {
+      pr: 23302,
+      url: "https://github.com/omacom/omarchy/pull/23302",
+      titleKey: "upstreamIoTitle",
+      descKey: "upstreamIoDesc",
+      inOmarchy: root.upstreamIoSchedInOmarchy,
+      state: root.sysIoSchedState
+    }
+  ]
+  // Opt-ins whose upstream PRs were closed (#22644 Blur X-Ray, #22832
+  // two-tier zram): shown only when recommended on this machine or installed.
+  property string closedXrayState: ""
+  property bool closedXraySuggest: false
+  property string closedZramState: ""
+  property bool closedZramSuggest: false
+  property string closedZramPrimary: ""
+  readonly property bool showClosedXray: root.closedXrayState === "on" || root.closedXraySuggest
+  readonly property bool showClosedZram: ["active", "installed", "legacy"].indexOf(root.closedZramState) >= 0
+                                         || root.closedZramSuggest
+  readonly property bool showClosedCard: root.showClosedXray || root.showClosedZram
   function sysPatchPrefix(st) {
     return st === "active" ? "✓ " : (st === "installed" ? "↻ " : "○ ")
   }
@@ -2615,12 +3291,25 @@ BarWidget {
   }
   function runOsSetup(action) {
     if (!/^\/[A-Za-z0-9._\/+@-]+$/.test(root.osSetupPath)) return
-    if (action !== "apply" && action !== "cleanup" && action !== "revert") return
+    if (["apply", "cleanup", "revert", "zram-apply", "zram-remove", "suspend", "restore"].indexOf(action) < 0) return
     root.closePopup()
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
                              root.osSetupPath + " " + action])
     sysPatchesRecheck.count = 0
     sysPatchesRecheck.restart()
+  }
+  function toggleDisableOptimizations() {
+    var next = !root.disableOptimizations
+    root.setPref("disableOptimizations", next)
+    if (next) {
+      if (root.sysInstalledCount > 0 || root.closedXrayState === "on") {
+        root.runOsSetup("suspend")
+      }
+    } else {
+      if (root.sysSuspendedCount > 0) {
+        root.runOsSetup("restore")
+      }
+    }
   }
   Process {
     id: sysPatchesProc
@@ -2633,10 +3322,25 @@ BarWidget {
           var s = JSON.parse(root.clip(text, 4096) || "{}")
           root.sysCpuState = typeof s.cpu === "string" ? s.cpu : ""
           root.sysNiceState = typeof s.nice === "string" ? s.nice : ""
+          root.sysIoSchedState = typeof s.io_sched === "string" ? s.io_sched : ""
           root.sysMissingCount = s.missing_count > 0 ? Math.floor(s.missing_count) : 0
           root.sysInstalledCount = s.tm_installed_count > 0 ? Math.floor(s.tm_installed_count) : 0
           root.sysLegacyCount = s.legacy_count > 0 ? Math.floor(s.legacy_count) : 0
+          root.sysRedundantCount = s.redundant_count > 0 ? Math.floor(s.redundant_count) : 0
+          root.sysSuspendedCount = s.suspended_count > 0 ? Math.floor(s.suspended_count) : 0
           root.sysNeedsReboot = s.needs_reboot === true
+          var u = (s.upstream && typeof s.upstream === "object") ? s.upstream : {}
+          root.upstreamCpuInOmarchy = !!(u.cpu && u.cpu.in_omarchy === true)
+          root.upstreamNiceInOmarchy = !!(u.nice && u.nice.in_omarchy === true)
+          root.upstreamIoSchedInOmarchy = !!(u.io_sched && u.io_sched.in_omarchy === true)
+          var c = (s.closed && typeof s.closed === "object") ? s.closed : {}
+          var cx = (c.xray && typeof c.xray === "object") ? c.xray : {}
+          var cz = (c.zram_tier && typeof c.zram_tier === "object") ? c.zram_tier : {}
+          root.closedXrayState = ["on", "off"].indexOf(cx.state) >= 0 ? cx.state : ""
+          root.closedXraySuggest = cx.suggest === true
+          root.closedZramState = ["active", "installed", "legacy", "missing", "na"].indexOf(cz.state) >= 0 ? cz.state : ""
+          root.closedZramSuggest = cz.suggest === true
+          root.closedZramPrimary = (typeof cz.primary === "string" && /^[a-z0-9-]{1,16}$/.test(cz.primary)) ? cz.primary : ""
           root.sysPatchesLoaded = true
         } catch (e) {}
       }
@@ -2661,8 +3365,16 @@ BarWidget {
   property var probeRows: []
   property bool probeRunning: false
   property bool probeOpen: false
+  property bool probeShowMatching: false
   property var probeUndoPairs: []
   property var probeUndoSnap: null
+  property int probeMatchingCount: {
+    var n = 0
+    for (var i = 0; i < probeRows.length; i++) {
+      if (!probeRows[i].differs) n++
+    }
+    return n
+  }
   property int probeSelectedCount: {
     var n = 0
     for (var i = 0; i < probeRows.length; i++) {
@@ -2672,7 +3384,7 @@ BarWidget {
   }
   function probeCurrentVal(key) {
     if (key === "governorProfile") return root.governorProfile
-    if (key === "watchMaxRam") return root.watchMaxRam
+    if (key === "watchMaxRam") return root.pref("watchMaxRam", root.defaultMaxRam)
     if (key === "govReclaim") return root.govReclaim
     if (key === "govAppNap") return root.govAppNap
     if (key === "govSessionBoost") return root.govSessionBoost
@@ -2685,7 +3397,7 @@ BarWidget {
   }
   function probeFeatureLabel(key) {
     if (key === "governorProfile") return root.tr("prefsGovProfile")
-    if (key === "watchMaxRam") return root.tr("prefsWatchRam")
+    if (key === "watchMaxRam") return root.tr("prefsRam")
     if (key === "govReclaim") return root.tr("prefsGovReclaim")
     if (key === "govAppNap") return root.tr("prefsGovAppNap")
     if (key === "govSessionBoost") return root.tr("prefsGovSessionBoost")
@@ -2820,12 +3532,16 @@ BarWidget {
   readonly property string configurePath: root.binDir + "/task-manager-configure.sh"
   function configure(what, action) {
     if (!/^\/[A-Za-z0-9._\/+@-]+$/.test(root.configurePath)) return
-    if (["show", "reset", "veil"].indexOf(what) < 0 || ["apply", "remove"].indexOf(action) < 0) return
+    if (["show", "reset", "veil", "xray"].indexOf(what) < 0 || ["apply", "remove"].indexOf(action) < 0) return
     root.closePopup()
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
                              root.configurePath + " " + what + " " + action])
     bindsRecheck.count = 0
     bindsRecheck.restart()
+    if (what === "xray") {
+      sysPatchesRecheck.count = 0
+      sysPatchesRecheck.restart()
+    }
   }
   // Pick up the result once the user answered (Hyprland reloads on change).
   Timer {
@@ -2967,6 +3683,8 @@ BarWidget {
             fpsStreamWatchdog.restart()
             if (root.popupOpen && !root.prefsOpen && root.activeTab === "fps")
               fpsTabView.applySnapshot(env.data, env.ack || 0)
+          } else if (env.type === "park_relaunch" && env.data) {
+            if (root.veilOwner) parkedOverlay.relaunchNotice = env.data
           }
         } catch (e) {}
       }
@@ -3216,6 +3934,16 @@ BarWidget {
     }
   }
 
+  // Live Park overlays: implosion/explosion animation, hover thumbnail card,
+  // down-arrow expandable mini-panel, and optional relaunch prompt.
+  ParkAnimation {
+    id: parkAnim
+  }
+  ParkedOverlay {
+    id: parkedOverlay
+    rootRef: root
+  }
+
   // Event-driven sync: the helper streams Hyprland socket2 events so veils
   // react instantly (focus, workspace and monitor switches, fullscreen,
   // floating, pin, special workspaces, open/close) instead of waiting for
@@ -3325,6 +4053,7 @@ BarWidget {
     model: root.veilOwner ? root.openMonitors : []
     delegate: SystemMonitorWindow {
       required property string modelData
+      binDir: root.binDir
       slotMode: modelData
       viewMode: modelData
       visible: true
@@ -3363,6 +4092,41 @@ BarWidget {
     }
   }
 
+  // Detached standalone Process Inspector windows (popped out from sparklines
+  // or the inline detail header; stay live even when the main popup closes).
+  Variants {
+    model: root.veilOwner ? root.detachedKeys : []
+    delegate: ProcessDetailWindow {
+      required property string modelData
+      readonly property var spec: root.detachedSpecs[modelData] || ({})
+      winKey: modelData
+      binDir: root.binDir
+      binPath: root.binPath
+      initTarget: spec.target || null
+      initHistory: spec.history || []
+      initDetail: spec.detail || null
+      initFollowByName: !!spec.followByName
+      initFollowName: spec.followName || ""
+      initRunCount: spec.runCount || 1
+      initGraphMode: spec.graphMode || "cpuram"
+      bgColor: Color.popups.background
+      textColor: Color.popups.text
+      accentColor: Color.accent
+      warnColor: Color.warning
+      critColor: Color.urgent
+      borderColor: Color.popups.border
+      fontFamily: Style.font.family
+      iconFamily: root.iconFont
+      cornerRadius: Style.cornerRadius
+      bodySize: Style.font.body
+      captionSize: Style.font.caption
+      trFn: function(k) { return root.tr(k) }
+      fmtMemFn: function(mb) { return root.fmtMem(mb) }
+      onCloseRequested: function(k) { root.closeDetachedInspector(k) }
+      onActionRequested: function(verb, obj) { if (obj) root.action(verb, obj) }
+    }
+  }
+
   // Native toplevel: the compositor owns moving/resizing across outputs.
   FloatingWindow {
     id: popupWin
@@ -3395,13 +4159,13 @@ BarWidget {
 
     Timer {
       id: popupPlaceRetry
-      interval: 150
+      interval: 40
       repeat: true
       property int attempts: 0
       onRunningChanged: if (running) attempts = 0
       onTriggered: {
         if (popupPlaceProc.running) return
-        if (++attempts > 20) {
+        if (++attempts > 50) {
           stop()
           popupWin.placing = false
           console.warn("Task Manager: could not confirm initial window placement")
@@ -4462,7 +5226,7 @@ BarWidget {
             { key: "hyprland",  label: "Hyprland" },
             { key: "changelog", label: root.tr("prefsTabChangelog") }
           ]
-          onPicked: function(k) { root.prefsTab = k }
+          onPicked: function(k) { root.prefsTab = k; prefsFlick.contentY = 0 }
         }
 
         Flickable {
@@ -4475,10 +5239,11 @@ BarWidget {
           contentHeight: prefsCol.implicitHeight
           interactive: contentHeight > height
           boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.VerticalFlick
 
           Column {
             id: prefsCol
-            width: prefsFlick.width - (prefsFlick.contentHeight > prefsFlick.height ? 8 : 0)
+            width: prefsFlick.width - (prefsFlick.contentHeight > prefsFlick.height + 1 ? 12 : 0)
             spacing: Style.space(8)
 
             // === TAB 1: GENERAL ===========================================
@@ -4554,6 +5319,23 @@ BarWidget {
                       root.setPref("checkUpdates", next)
                       if (next) root.runUpdateCheck(false)
                     }
+                  }
+                }
+                Rectangle {
+                  width: parent.width
+                  height: 1
+                  color: root.dimText(0.10)
+                }
+                PrefRow {
+                  title: root.tr("prefsParkRelaunch")
+                  desc: root.tr("prefsParkRelaunchDesc")
+                  Seg {
+                    current: root.parkRelaunchMode
+                    options: [
+                      { key: "restore", label: root.tr("parkRelaunchOptRestore") },
+                      { key: "ask",     label: root.tr("parkRelaunchOptAsk") }
+                    ]
+                    onPicked: function(k) { root.setPref("parkRelaunchMode", k) }
                   }
                 }
               }
@@ -4735,165 +5517,68 @@ BarWidget {
               width: parent.width
               spacing: Style.space(8)
 
-              // Deterministic rootless Hardware Check & Auto-Configure card
               PrefCard {
-                id: probeCard
-                title: root.tr("probeTitle")
-                hint: root.tr("probeHint")
-                accentTitle: true
+                id: disableOptsCard
+                accentTitle: root.disableOptimizations
+                title: root.disableOptimizations ? root.tr("disableOptimizationsActive") : ""
 
-                PrefRow {
-                  title: root.probeRunning
-                         ? root.tr("probeRunning")
-                         : (root.probeOpen && root.probeHw
-                            ? root.trFmt("probeSummaryLine",
-                                         Math.max(1, Math.round((root.probeHw.mem_total_mb || 0) / 1024)),
-                                         root.probeHw.p_cores
-                                           ? (root.probeHw.p_cores + "P/" + root.probeHw.logical_cpus + "C")
-                                           : (root.probeHw.logical_cpus + "C"),
-                                         root.probeHw.gpu_driver || "gpu",
-                                         root.probeHw.root_io_sched || "?")
-                            : root.tr("probePrompt"))
-                  Chip {
-                    visible: root.probeUndoPairs && root.probeUndoPairs.length > 0
-                    label: root.tr("probeUndo")
-                    onClicked: root.undoHardwareProbe()
-                  }
-                  Chip {
-                    label: root.probeRunning ? "..." : (root.probeOpen ? root.tr("probeRecheck") : root.tr("probeCheck"))
-                    active: !root.probeOpen
-                    onClicked: root.runHardwareProbe()
-                  }
+                ToggleRow {
+                  title: root.tr("disableOptimizationsTitle")
+                  desc: root.tr("disableOptimizationsDesc")
+                  checked: root.disableOptimizations
+                  onToggled: root.toggleDisableOptimizations()
                 }
 
-                Flow {
-                  visible: root.probeOpen && root.probeHw !== null
+                // Inline OS-patch suspend / restore status & 1-click button
+                RowLayout {
+                  visible: (root.disableOptimizations && (root.sysInstalledCount > 0 || root.closedXrayState === "on" || root.sysSuspendedCount > 0))
+                           || (!root.disableOptimizations && root.sysSuspendedCount > 0)
                   width: parent.width
-                  spacing: Style.space(4)
-                  Pill {
-                    visible: root.probeHw && root.probeHw.zram_mb > 0
-                    label: "zram" + (root.probeHw && root.probeHw.zram_algo ? (" " + root.probeHw.zram_algo) : "")
-                    tint: Color.accent
+                  spacing: Style.space(6)
+                  Text {
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption - 1
+                    color: (!root.disableOptimizations && root.sysSuspendedCount > 0)
+                           ? Color.accent
+                           : (root.sysInstalledCount > 0 || root.closedXrayState === "on")
+                             ? Color.warning : root.dimText(0.75)
+                    text: (!root.disableOptimizations && root.sysSuspendedCount > 0)
+                          ? root.trFmt("disableOptsRestorePending", root.sysSuspendedCount)
+                          : (root.sysInstalledCount > 0 || root.closedXrayState === "on")
+                            ? root.trFmt("disableOptsOsStillActive", root.sysInstalledCount + (root.closedXrayState === "on" ? 1 : 0))
+                            : root.trFmt("disableOptsOsSuspended", root.sysSuspendedCount)
                   }
-                  Pill {
-                    visible: root.probeHw && root.probeHw.root_rotational === true
-                    label: "HDD"
-                    tint: Color.warning
-                  }
-                  Pill {
-                    visible: root.probeHw && root.probeHw.sched_ext_ops
-                    label: "scx: " + (root.probeHw && root.probeHw.sched_ext_ops ? root.probeHw.sched_ext_ops : "")
-                    tint: Color.accent
-                  }
-                  Pill {
-                    visible: root.probeCaps && root.probeCaps.timerslack === true
-                    label: "✓ timerslack"
-                    tint: root.dimText(0.75)
-                  }
-                  Pill {
-                    visible: root.probeCaps && root.probeCaps.uclamp === true
-                    label: "✓ uclamp"
-                    tint: root.dimText(0.75)
-                  }
-                  Pill {
-                    visible: root.probeCaps && root.probeCaps.nice_20 === true
-                    label: "✓ nice 20"
-                    tint: root.dimText(0.75)
-                  }
-                }
-
-                Column {
-                  visible: root.probeOpen && root.probeRows.length > 0
-                  width: parent.width
-                  spacing: Style.space(4)
-
-                  Repeater {
-                    model: root.probeRows
-                    delegate: Rectangle {
-                      required property var modelData
-                      required property int index
-                      width: parent ? parent.width : 0
-                      implicitHeight: pRowCol.implicitHeight + 8
-                      height: implicitHeight
-                      radius: Math.max(0, Style.cornerRadius - 4)
-                      color: modelData.differs && modelData.selected
-                             ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.10)
-                             : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
-                      border.width: modelData.differs && modelData.selected ? 1 : 0
-                      border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.35)
-
-                      Column {
-                        id: pRowCol
-                        x: Style.space(6)
-                        y: 4
-                        width: parent.width - Style.space(12)
-                        spacing: 2
-
-                        RowLayout {
-                          width: parent.width
-                          spacing: Style.space(4)
-                          Text {
-                            textFormat: Text.PlainText
-                            Layout.fillWidth: true
-                            text: (modelData.differs ? (modelData.selected ? "☑ " : "☐ ") : "✓ ")
-                                  + root.probeFeatureLabel(modelData.key)
-                            color: modelData.differs ? Color.popups.text : root.dimText(0.72)
-                            font.family: Style.font.family
-                            font.pixelSize: Style.font.caption
-                            font.bold: modelData.differs
-                            elide: Text.ElideRight
-                          }
-                          Pill {
-                            visible: modelData.differs && modelData.manual
-                            label: root.tr("probeManual")
-                            tint: Color.warning
-                          }
-                          Pill {
-                            label: modelData.differs
-                                   ? (root.probeValText(modelData.key, modelData.current)
-                                      + " → " + root.probeValText(modelData.key, modelData.value))
-                                   : root.probeValText(modelData.key, modelData.value)
-                            tint: modelData.differs
-                                  ? Color.accent
-                                  : (modelData.status === "unsupported" ? root.dimText(0.55) : Color.accent)
-                          }
-                        }
-
-                        Text {
-                          textFormat: Text.PlainText
-                          width: parent.width
-                          text: root.probeReasonText(modelData.reason_code, modelData.reason_arg)
-                          color: root.dimText(0.60)
-                          font.family: Style.font.family
-                          font.pixelSize: Style.font.caption - 1
-                          wrapMode: Text.WordWrap
-                        }
-                      }
-
-                      MouseArea {
-                        anchors.fill: parent
-                        enabled: modelData.differs
-                        cursorShape: modelData.differs ? Qt.PointingHandCursor : Qt.ArrowCursor
-                        onClicked: root.toggleProbeRow(index)
-                      }
+                  Rectangle {
+                    visible: (root.disableOptimizations && (root.sysInstalledCount > 0 || root.closedXrayState === "on"))
+                             || (!root.disableOptimizations && root.sysSuspendedCount > 0)
+                    implicitWidth: osToggleLbl.implicitWidth + 14
+                    implicitHeight: 22
+                    radius: 4
+                    color: osToggleMa.containsMouse
+                           ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.25)
+                           : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.14)
+                    border.width: 1
+                    border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.50)
+                    Text {
+                      id: osToggleLbl
+                      textFormat: Text.PlainText
+                      anchors.centerIn: parent
+                      text: root.disableOptimizations ? root.tr("disableOptsSuspendBtn") : root.tr("disableOptsRestoreBtn")
+                      color: Color.popups.text
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption - 1
+                      font.bold: true
                     }
-                  }
-                }
-
-                PrefRow {
-                  visible: root.probeOpen
-                  title: root.probeSelectedCount > 0
-                         ? root.trFmt("probeReadyCount", root.probeSelectedCount)
-                         : root.tr("probeAlreadyOptimal")
-                  Chip {
-                    label: root.tr("probeDismiss")
-                    onClicked: root.probeOpen = false
-                  }
-                  Chip {
-                    visible: root.probeSelectedCount > 0
-                    label: root.trFmt("probeApply", root.probeSelectedCount)
-                    active: true
-                    onClicked: root.applyHardwareProbe()
+                    MouseArea {
+                      id: osToggleMa
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.runOsSetup(root.disableOptimizations ? "suspend" : "restore")
+                    }
                   }
                 }
               }
@@ -4903,6 +5588,8 @@ BarWidget {
                 title: root.tr("perfLabTitle")
                 hint: root.tr("perfLabHint")
                 accentTitle: true
+                opacity: root.disableOptimizations ? 0.45 : 1.0
+                enabled: !root.disableOptimizations
 
                 ToggleRow {
                   title: root.tr("prefsGovIoQos")
@@ -5075,37 +5762,325 @@ BarWidget {
 
               // Optional upstream-merged drop-ins (+cpu #22607, +nice #23096)
               // installable and reversible directly from the plugin (no curl|sh).
+              // Deterministic rootless Hardware Check & Auto-Configure card
               PrefCard {
-                visible: root.sysPatchesLoaded && root.launcherPathSafe
-                title: root.tr("sysPatchesTitle")
-                hint: root.tr("sysPatchesHint")
+                id: probeCard
+                title: root.tr("probeTitle")
+                hint: root.tr("probeHint")
+                accentTitle: true
+
+                PrefRow {
+                  title: root.probeRunning
+                         ? root.tr("probeRunning")
+                         : (root.probeOpen && root.probeHw
+                            ? root.trFmt("probeSummaryLine",
+                                         Math.max(1, Math.round((root.probeHw.mem_total_mb || 0) / 1024)),
+                                         root.probeHw.p_cores
+                                           ? (root.probeHw.p_cores + "P/" + root.probeHw.logical_cpus + "C")
+                                           : (root.probeHw.logical_cpus + "C"),
+                                         root.probeHw.gpu_driver || "gpu",
+                                         root.probeHw.root_io_sched || "?")
+                            : root.tr("probePrompt"))
+                  Chip {
+                    visible: root.probeUndoPairs && root.probeUndoPairs.length > 0
+                    label: root.tr("probeUndo")
+                    onClicked: root.undoHardwareProbe()
+                  }
+                  Chip {
+                    label: root.probeRunning ? "..." : (root.probeOpen ? root.tr("probeRecheck") : root.tr("probeCheck"))
+                    active: !root.probeOpen
+                    onClicked: root.runHardwareProbe()
+                  }
+                }
 
                 Flow {
+                  visible: root.probeOpen && root.probeHw !== null
                   width: parent.width
                   spacing: Style.space(4)
                   Pill {
-                    visible: root.sysCpuState !== "" && root.sysCpuState !== "na"
-                    label: root.sysPatchPrefix(root.sysCpuState) + "+cpu"
-                    tint: root.sysPatchTint(root.sysCpuState)
+                    visible: root.probeHw && root.probeHw.zram_mb > 0
+                    label: "zram" + (root.probeHw && root.probeHw.zram_algo ? (" " + root.probeHw.zram_algo) : "")
+                    tint: Color.accent
                   }
                   Pill {
-                    visible: root.sysNiceState !== "" && root.sysNiceState !== "na"
-                    label: root.sysPatchPrefix(root.sysNiceState) + "+nice"
-                    tint: root.sysPatchTint(root.sysNiceState)
+                    visible: root.probeHw && root.probeHw.root_rotational === true
+                    label: "HDD"
+                    tint: Color.warning
+                  }
+                  Pill {
+                    visible: root.probeHw && root.probeHw.sched_ext_ops
+                    label: "scx: " + (root.probeHw && root.probeHw.sched_ext_ops ? root.probeHw.sched_ext_ops : "")
+                    tint: Color.accent
+                  }
+                  Pill {
+                    visible: root.probeCaps && root.probeCaps.timerslack === true
+                    label: "✓ timerslack"
+                    tint: root.dimText(0.75)
+                  }
+                  Pill {
+                    visible: root.probeCaps && root.probeCaps.uclamp === true
+                    label: "✓ uclamp"
+                    tint: root.dimText(0.75)
+                  }
+                  Pill {
+                    visible: root.probeCaps && root.probeCaps.nice_20 === true
+                    label: "✓ nice 20"
+                    tint: root.dimText(0.75)
+                  }
+                }
+
+                Column {
+                  visible: root.probeOpen && root.probeRows.length > 0
+                  width: parent.width
+                  spacing: Style.space(4)
+
+                  Repeater {
+                    model: root.probeRows
+                    delegate: Rectangle {
+                      required property var modelData
+                      required property int index
+                      // Rows that already match stay folded unless asked for.
+                      visible: modelData.differs || root.probeShowMatching
+                      width: parent ? parent.width : 0
+                      implicitHeight: pRowCol.implicitHeight + 8
+                      height: visible ? implicitHeight : 0
+                      radius: Math.max(0, Style.cornerRadius - 4)
+                      color: modelData.differs && modelData.selected
+                             ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.10)
+                             : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.04)
+                      border.width: modelData.differs && modelData.selected ? 1 : 0
+                      border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.35)
+
+                      Column {
+                        id: pRowCol
+                        x: Style.space(6)
+                        y: 4
+                        width: parent.width - Style.space(12)
+                        spacing: 2
+
+                        RowLayout {
+                          width: parent.width
+                          spacing: Style.space(4)
+                          Text {
+                            textFormat: Text.PlainText
+                            Layout.fillWidth: true
+                            text: (modelData.differs ? (modelData.selected ? "☑ " : "☐ ") : "✓ ")
+                                  + root.probeFeatureLabel(modelData.key)
+                            color: modelData.differs ? Color.popups.text : root.dimText(0.72)
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                            font.bold: modelData.differs
+                            elide: Text.ElideRight
+                          }
+                          Pill {
+                            visible: modelData.differs && modelData.manual
+                            label: root.tr("probeManual")
+                            tint: Color.warning
+                          }
+                          Pill {
+                            label: modelData.differs
+                                   ? (root.probeValText(modelData.key, modelData.current)
+                                      + " → " + root.probeValText(modelData.key, modelData.value))
+                                   : root.probeValText(modelData.key, modelData.value)
+                            tint: modelData.differs
+                                  ? Color.accent
+                                  : (modelData.status === "unsupported" ? root.dimText(0.55) : Color.accent)
+                          }
+                        }
+
+                        Text {
+                          textFormat: Text.PlainText
+                          width: parent.width
+                          text: root.probeReasonText(modelData.reason_code, modelData.reason_arg)
+                          color: root.dimText(0.60)
+                          font.family: Style.font.family
+                          font.pixelSize: Style.font.caption - 1
+                          wrapMode: Text.WordWrap
+                        }
+                      }
+
+                      MouseArea {
+                        anchors.fill: parent
+                        enabled: modelData.differs
+                        cursorShape: modelData.differs ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: root.toggleProbeRow(index)
+                      }
+                    }
                   }
                 }
 
                 PrefRow {
-                  visible: root.sysLegacyCount > 0
-                  title: root.trFmt("sysPatchesLegacy", root.sysLegacyCount)
+                  visible: root.probeOpen && root.probeMatchingCount > 0
+                  title: root.trFmt("probeMatching", root.probeMatchingCount)
+                  descColor: root.dimText(0.60)
                   Chip {
-                    label: root.tr("sysPatchesCleanup")
+                    label: root.probeShowMatching ? root.tr("probeHideMatching") : root.tr("probeShowMatching")
+                    onClicked: root.probeShowMatching = !root.probeShowMatching
+                  }
+                }
+
+                PrefRow {
+                  visible: root.probeOpen
+                  title: root.probeSelectedCount > 0
+                         ? root.trFmt("probeReadyCount", root.probeSelectedCount)
+                         : (root.probeMatchingCount === root.probeRows.length ? root.tr("probeAlreadyOptimal") : "")
+                  Chip {
+                    label: root.tr("probeDismiss")
+                    onClicked: root.probeOpen = false
+                  }
+                  Chip {
+                    visible: root.probeSelectedCount > 0
+                    label: root.trFmt("probeApply", root.probeSelectedCount)
+                    active: true
+                    onClicked: root.applyHardwareProbe()
+                  }
+                }
+              }
+
+              // Upstream-merged PR badges: showcases Task Manager improvements
+              // that now ship in Omarchy by default, with clickable GitHub PR links.
+              PrefCard {
+                id: upstreamBadgesCard
+                visible: root.sysPatchesLoaded && root.launcherPathSafe
+                accentTitle: true
+                title: "★ " + root.tr("upstreamCardTitle")
+                hint: root.tr("upstreamCardHint")
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: root.tr("upstreamCardDesc")
+                  color: root.dimText(0.68)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                  wrapMode: Text.WordWrap
+                }
+
+                Column {
+                  width: parent.width
+                  spacing: Style.space(5)
+
+                  Repeater {
+                    model: root.upstreamPrBadges
+                    delegate: Rectangle {
+                      id: prBadgeRow
+                      required property var modelData
+                      readonly property bool shipped: modelData.inOmarchy === true
+                      readonly property bool activeBackport: !shipped && modelData.state === "active"
+                      readonly property bool needsReboot: !shipped && modelData.state === "installed"
+                      width: parent ? parent.width : 0
+                      implicitHeight: prRowLay.implicitHeight + 10
+                      height: implicitHeight
+                      radius: Math.max(0, Style.cornerRadius - 4)
+                      color: prRowMa.containsMouse
+                             ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.13)
+                             : (shipped
+                                ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.06)
+                                : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.03))
+                      border.width: 1
+                      border.color: prRowMa.containsMouse
+                                    ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.45)
+                                    : (shipped
+                                       ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22)
+                                       : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.10))
+
+                      RowLayout {
+                        id: prRowLay
+                        x: Style.space(6)
+                        y: 5
+                        width: parent.width - Style.space(12)
+                        spacing: Style.space(6)
+
+                        // Star + clickable PR# pill
+                        Rectangle {
+                          Layout.alignment: Qt.AlignVCenter
+                          implicitWidth: prPillText.implicitWidth + 12
+                          implicitHeight: 20
+                          radius: 4
+                          color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b,
+                                         prRowMa.containsMouse ? 0.28 : (prBadgeRow.shipped ? 0.18 : 0.10))
+                          border.width: 1
+                          border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b,
+                                                prBadgeRow.shipped ? 0.55 : 0.28)
+                          Text {
+                            id: prPillText
+                            textFormat: Text.PlainText
+                            anchors.centerIn: parent
+                            text: "★ #" + modelData.pr + " ↗"
+                            color: prBadgeRow.shipped ? Color.accent : Color.popups.text
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption - 1
+                            font.bold: true
+                          }
+                        }
+
+                        Column {
+                          Layout.fillWidth: true
+                          Layout.alignment: Qt.AlignVCenter
+                          spacing: 1
+                          Text {
+                            textFormat: Text.PlainText
+                            width: parent.width
+                            text: root.tr(modelData.titleKey)
+                            color: Color.popups.text
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                            elide: Text.ElideRight
+                          }
+                          Text {
+                            textFormat: Text.PlainText
+                            width: parent.width
+                            text: root.tr(modelData.descKey)
+                            color: root.dimText(0.62)
+                            font.family: Style.font.family
+                            font.pixelSize: Style.font.caption - 1
+                            wrapMode: Text.WordWrap
+                          }
+                        }
+
+                        Pill {
+                          Layout.alignment: Qt.AlignVCenter
+                          label: prBadgeRow.shipped
+                                 ? ("★ " + root.tr("upstreamStateDefault"))
+                                 : prBadgeRow.activeBackport
+                                   ? ("✓ " + root.tr("upstreamStateBackport"))
+                                   : prBadgeRow.needsReboot
+                                     ? ("↻ " + root.tr("closedReboot"))
+                                     : ("○ " + root.tr("upstreamStateOlder"))
+                          tint: (prBadgeRow.shipped || prBadgeRow.activeBackport)
+                                ? Color.accent
+                                : (prBadgeRow.needsReboot ? Color.warning : root.dimText(0.55))
+                        }
+                      }
+
+                      MouseArea {
+                        id: prRowMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Qt.openUrlExternally(modelData.url)
+                      }
+                    }
+                  }
+                }
+
+                // Cleanup row: shown ONLY when redundant or retired TM files exist on disk.
+                PrefRow {
+                  visible: (root.sysLegacyCount + root.sysRedundantCount) > 0
+                  title: root.trFmt("upstreamCleanupHint", root.sysLegacyCount + root.sysRedundantCount)
+                  Chip {
+                    label: root.tr("upstreamCleanupBtn")
                     active: true
                     onClicked: root.runOsSetup("cleanup")
                   }
                 }
 
+                // Older Omarchy backport / revert row: hidden completely once Omarchy
+                // ships the drop-ins natively and no redundant TM copies remain.
                 PrefRow {
+                  visible: root.sysMissingCount > 0
+                           || (root.sysInstalledCount > 0 && root.sysLegacyCount === 0 && root.sysRedundantCount === 0)
                   title: root.sysMissingCount > 0
                          ? root.trFmt("sysPatchesMissing", root.sysMissingCount)
                          : (root.sysNeedsReboot
@@ -5121,6 +6096,151 @@ BarWidget {
                     label: root.tr("sysPatchesApply")
                     active: true
                     onClicked: root.runOsSetup("apply")
+                  }
+                }
+              }
+
+              // Optional closed-upstream tweaks (#22644 Blur X-Ray / #22832 two-tier
+              // zram): completely hidden on machines where neither helps and neither
+              // is installed, and shown with Apply/Remove only where genuinely useful.
+              PrefCard {
+                visible: root.sysPatchesLoaded && root.launcherPathSafe && root.showClosedCard
+                title: root.tr("closedTitle")
+                hint: root.tr("closedHint")
+
+                Column {
+                  width: parent.width
+                  spacing: Style.space(3)
+                  visible: root.showClosedXray
+                  Flow {
+                    width: parent.width
+                    spacing: Style.space(4)
+                    Rectangle {
+                      implicitWidth: xrayPrLbl.implicitWidth + 10
+                      implicitHeight: 18
+                      radius: 4
+                      color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b,
+                                     xrayPrMa.containsMouse ? 0.24 : 0.14)
+                      border.width: 1
+                      border.color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.45)
+                      Text {
+                        id: xrayPrLbl
+                        textFormat: Text.PlainText
+                        anchors.centerIn: parent
+                        text: root.trFmt("closedBadge", 22644) + " ↗"
+                        color: Color.warning
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption - 1
+                        font.bold: true
+                      }
+                      MouseArea {
+                        id: xrayPrMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Qt.openUrlExternally("https://github.com/omacom/omarchy/pull/22644")
+                      }
+                    }
+                    Pill {
+                      visible: root.closedXraySuggest
+                      label: root.tr("closedSuggest")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedXrayState === "on"
+                      label: "✓ " + root.tr("closedActive")
+                      tint: Color.accent
+                    }
+                  }
+                  PrefRow {
+                    title: root.tr("closedXray")
+                    desc: root.tr("closedXrayDesc")
+                    Chip {
+                      label: root.closedXrayState === "on" ? root.tr("remove") : root.tr("apply")
+                      active: root.closedXrayState !== "on"
+                      onClicked: root.configure("xray", root.closedXrayState === "on" ? "remove" : "apply")
+                    }
+                  }
+                }
+
+                Rectangle {
+                  visible: root.showClosedXray && root.showClosedZram
+                  width: parent.width
+                  height: 1
+                  color: Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.10)
+                }
+
+                Column {
+                  width: parent.width
+                  spacing: Style.space(3)
+                  visible: root.showClosedZram
+                  Flow {
+                    width: parent.width
+                    spacing: Style.space(4)
+                    Rectangle {
+                      implicitWidth: zramPrLbl.implicitWidth + 10
+                      implicitHeight: 18
+                      radius: 4
+                      color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b,
+                                     zramPrMa.containsMouse ? 0.24 : 0.14)
+                      border.width: 1
+                      border.color: Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.45)
+                      Text {
+                        id: zramPrLbl
+                        textFormat: Text.PlainText
+                        anchors.centerIn: parent
+                        text: root.trFmt("closedBadge", 22832) + " ↗"
+                        color: Color.warning
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption - 1
+                        font.bold: true
+                      }
+                      MouseArea {
+                        id: zramPrMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Qt.openUrlExternally("https://github.com/omacom/omarchy/pull/22832")
+                      }
+                    }
+                    Pill {
+                      visible: root.closedZramSuggest
+                      label: root.tr("closedSuggest")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedZramState === "active"
+                      label: "✓ " + root.tr("closedActive")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedZramState === "legacy"
+                      label: "✓ " + root.tr("closedLegacy")
+                      tint: Color.accent
+                    }
+                    Pill {
+                      visible: root.closedZramState === "installed"
+                      label: "↻ " + root.tr("closedReboot")
+                      tint: Color.warning
+                    }
+                  }
+                  PrefRow {
+                    title: root.tr("closedZram")
+                    desc: root.closedZramState === "legacy"
+                          ? root.tr("closedZramLegacy")
+                          : root.trFmt("closedZramDesc", root.closedZramPrimary || "lzo-rle")
+                    Chip {
+                      visible: ["active", "installed", "legacy"].indexOf(root.closedZramState) >= 0
+                      label: root.tr("remove")
+                      onClicked: root.runOsSetup("zram-remove")
+                    }
+                    Chip {
+                      visible: (root.closedZramState === "missing" && root.closedZramPrimary !== "zstd")
+                               || root.closedZramState === "legacy"
+                      label: root.closedZramState === "legacy" ? root.tr("closedMigrate") : root.tr("apply")
+                      active: true
+                      onClicked: root.runOsSetup("zram-apply")
+                    }
                   }
                 }
               }
@@ -5295,14 +6415,9 @@ BarWidget {
             }
           }
 
-          Rectangle {
-            visible: prefsFlick.contentHeight > prefsFlick.height
-            anchors.right: parent.right
-            width: 3
-            radius: 1.5
-            y: prefsFlick.visibleArea.yPosition * prefsFlick.height
-            height: Math.max(24, prefsFlick.visibleArea.heightRatio * prefsFlick.height)
-            color: root.dimText(0.28)
+          FlickScrollBar {
+            flick: prefsFlick
+            tint: root.dimText(0.9)
           }
         }
 
@@ -5446,9 +6561,51 @@ BarWidget {
           trFn: function(k) { return root.tr(k) }
         }
 
+        // Detailed live Process Inspector (shown when a row sparkline is clicked).
+        ProcessDetailView {
+          id: procDetailView
+          visible: !root.prefsOpen && root.activeTab === "processes" && root.inspectorOpen
+          Layout.fillWidth: true
+          Layout.fillHeight: true
+          detail: root.inspectDetail
+          history: root.inspectHistory
+          memberCpu: root.inspectMemberCpu
+          liveCpuPct: root.inspectLiveCpu
+          liveReadKbs: root.inspectLiveReadKbs
+          liveWriteKbs: root.inspectLiveWriteKbs
+          liveCtxtRate: root.inspectLiveCtxtRate
+          alive: root.inspectAlive
+          waiting: root.inspectWaiting
+          canFocus: !!(root.inspectTarget && root.inspectTarget.canFocus)
+          followByName: root.inspectFollowByName
+          followName: root.inspectFollowName
+          runCount: root.inspectRunCount
+          textColor: Color.popups.text
+          accentColor: Color.accent
+          warnColor: Color.warning
+          critColor: Color.urgent
+          bgColor: Color.popups.background
+          borderColor: Color.popups.border
+          fontFamily: Style.font.family
+          iconFamily: root.iconFont
+          cornerRadius: Style.cornerRadius
+          bodySize: Style.font.body
+          captionSize: Style.font.caption
+          trFn: function(k) { return root.tr(k) }
+          fmtMemFn: function(mb) { return root.fmtMem(mb) }
+          onBackRequested: root.closeInspector()
+          onPopOutRequested: root.popOutCurrentInspector()
+          onToggleFollowName: function(on, q) { root.setInlineFollowName(on, q) }
+          onActionRequested: function(verb, obj) {
+            if (!obj) return
+            root.action(verb, obj)
+            Qt.callLater(function() { root.pollInspect() })
+          }
+        }
+
         // Search + segmented quick filters, then the column titles.
         RowLayout {
-          visible: !root.prefsOpen && root.activeTab === "processes"
+          visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen
           Layout.fillWidth: true
           Layout.fillHeight: false
           spacing: Style.space(6)
@@ -5591,8 +6748,198 @@ BarWidget {
             }
           }
         }
+        // Inline feedback banner for Live Park actions (parked, unsaved prompt, error).
+        Rectangle {
+          visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen && root.parkNotice !== null
+          Layout.fillWidth: true
+          Layout.fillHeight: false
+          implicitHeight: parkNoticeRow.implicitHeight + Style.space(10)
+          radius: Style.cornerRadius - 2
+          color: (root.parkNotice && root.parkNotice.kind === "prompting")
+                 ? Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.13)
+                 : (root.parkNotice && root.parkNotice.kind === "error")
+                   ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, 0.13)
+                   : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.11)
+          border.width: 1
+          border.color: (root.parkNotice && root.parkNotice.kind === "prompting")
+                        ? Qt.rgba(Color.warning.r, Color.warning.g, Color.warning.b, 0.45)
+                        : (root.parkNotice && root.parkNotice.kind === "error")
+                          ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, 0.45)
+                          : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.35)
+          RowLayout {
+            id: parkNoticeRow
+            width: parent.width - Style.space(14)
+            anchors.centerIn: parent
+            spacing: Style.space(6)
+            Text {
+              textFormat: Text.PlainText
+              Layout.fillWidth: true
+              text: root.parkNotice ? root.parkNotice.text : ""
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+            Rectangle {
+              implicitWidth: 20; implicitHeight: 20; radius: 4
+              color: dismissNoticeMa.containsMouse ? root.dimText(0.14) : "transparent"
+              Text {
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: "\uDB80\uDD56"
+                color: root.dimText(0.70)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption - 1
+              }
+              MouseArea {
+                id: dismissNoticeMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.parkNotice = null
+              }
+            }
+          }
+        }
+
+        // Live-Parked Apps section inside the popup (mirrors the top bar chips).
+        Rectangle {
+          id: parkedCard
+          visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen && root.parkedEntries.length > 0
+          Layout.fillWidth: true
+          Layout.fillHeight: false
+          implicitHeight: parkedCol.implicitHeight + Style.space(12)
+          radius: Style.cornerRadius - 2
+          color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.05)
+          border.width: 1
+          border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.22)
+          Column {
+            id: parkedCol
+            width: parent.width - Style.space(14)
+            anchors.centerIn: parent
+            spacing: Style.space(5)
+            RowLayout {
+              width: parent.width
+              spacing: Style.space(6)
+              Text {
+                textFormat: Text.PlainText
+                text: "\uF187  " + root.tr("parkPanelTitle") + "  ·  " + root.parkedEntries.length
+                      + (root.parkedTotalSavedMb() > 0 ? ("  ·  " + root.fmtMem(root.parkedTotalSavedMb()) + " zram") : "")
+                color: Color.accent
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.parkedCollapsed = !root.parkedCollapsed
+                }
+              }
+              Rectangle {
+                implicitWidth: restoreAllCardTxt.implicitWidth + 12
+                implicitHeight: 20
+                radius: 4
+                color: restoreAllCardMa.containsMouse ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.24)
+                                                      : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.12)
+                border.width: 1
+                border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.40)
+                Text {
+                  id: restoreAllCardTxt
+                  textFormat: Text.PlainText
+                  anchors.centerIn: parent
+                  text: "\uDB81\uDC0A " + root.tr("parkRestoreAll")
+                  color: Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption - 1
+                  font.bold: true
+                }
+                MouseArea {
+                  id: restoreAllCardMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.unparkAll()
+                }
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: root.parkedCollapsed ? "▸" : "▾"
+                color: root.dimText(0.65)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.parkedCollapsed = !root.parkedCollapsed
+                }
+              }
+            }
+
+            Repeater {
+              model: root.parkedCollapsed ? [] : root.parkedEntries.slice(0, 6)
+              Rectangle {
+                required property var modelData
+                readonly property var item: modelData || ({})
+                width: parkedCol.width
+                height: 30
+                radius: Style.cornerRadius - 3
+                color: parkedRowMa.containsMouse ? root.dimText(0.08) : root.dimText(0.03)
+                MouseArea {
+                  id: parkedRowMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.unparkEntry(item)
+                }
+                RowLayout {
+                  anchors.fill: parent
+                  anchors.leftMargin: 8
+                  anchors.rightMargin: 6
+                  spacing: 6
+                  AppIcon { name: item.app || ""; dim: true }
+                  Text {
+                    textFormat: Text.PlainText
+                    Layout.fillWidth: true
+                    text: (item.app || "") + (item.title && item.title !== item.app ? "  ·  " + item.title : "")
+                    color: Color.popups.text
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    elide: Text.ElideRight
+                  }
+                  Pill {
+                    label: "WS " + (item.workspace || 1)
+                    tint: root.dimText(0.70)
+                  }
+                  Pill {
+                    visible: (item.window_count || 1) > 1
+                    label: root.trFmt("parkWinCount", item.window_count)
+                    tint: root.dimText(0.65)
+                  }
+                  Pill {
+                    label: item.frozen ? root.tr("parkFrozenTag") : root.tr("parkHiddenTag")
+                    tint: item.frozen ? Color.accent : root.dimText(0.60)
+                  }
+                  RowBtn {
+                    glyph: "\uDB81\uDC0A"
+                    accent: true
+                    onClicked: root.unparkEntry(item)
+                  }
+                  RowBtn {
+                    glyph: "\uDB80\uDD56"
+                    danger: true
+                    onClicked: root.parkCloseEntry(item)
+                  }
+                }
+              }
+            }
+          }
+        }
+
         RowLayout {
-          visible: !root.prefsOpen && root.activeTab === "processes"
+          visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen
           Layout.fillWidth: true
           Layout.fillHeight: false
           Layout.leftMargin: Style.space(8)
@@ -5603,7 +6950,7 @@ BarWidget {
           Item { visible: root.pref("sparklines", false); Layout.preferredWidth: 54; height: 1 }
           ColHead { key: "cpu"; cellWidth: root.cpuColW }
           ColHead { key: "ram"; cellWidth: root.ramColW }
-          Item { Layout.preferredWidth: 44 + Style.space(8); height: 1 }
+          Item { Layout.preferredWidth: 66 + Style.space(12); height: 1 }
         }
 
         // The list FLEXES: it absorbs leftover card space, so the Activity
@@ -5613,32 +6960,29 @@ BarWidget {
         // each 2s poll — and it scrolls natively.
         ListView {
           id: listFlick
-          visible: !root.prefsOpen && root.activeTab === "processes"
+          readonly property int scrollGutter: 10
+          visible: !root.prefsOpen && root.activeTab === "processes" && !root.inspectorOpen
           Layout.fillWidth: true
           Layout.fillHeight: true
           Layout.minimumHeight: 110
           clip: true
           spacing: Style.space(5)
+          boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.VerticalFlick
           model: appsModel
 
-          // Subtle scroll indicator on the right edge when content overflows.
-          Rectangle {
-            visible: listFlick.contentHeight > listFlick.height
-            z: 5
-            anchors.right: parent.right
-            width: 3
-            radius: 1.5
-            y: listFlick.visibleArea.yPosition * listFlick.height
-            height: Math.max(24, listFlick.visibleArea.heightRatio * listFlick.height)
-            color: root.dimText(0.28)
+          // Draggable scrollbar + direct Wayland wheel/touchpad handler.
+          FlickScrollBar {
+            flick: listFlick
+            tint: root.dimText(0.9)
           }
 
           header: Text {
             textFormat: Text.PlainText
-            width: listFlick.width
+            width: listFlick.width - listFlick.scrollGutter
             // An invisible header still takes its height in a ListView.
             height: visible ? implicitHeight + Style.space(6) : 0
-            visible: root.apps.length === 0 && root.engineReady
+            visible: root.apps.length === 0 && root.background.length === 0 && root.system.length === 0 && root.engineReady
             text: root.filterText !== "" || root.quickFilter !== "all" ? root.tr("noMatch") : root.tr("noApps")
             color: Qt.darker(Color.popups.text, 1.4)
             font.family: Style.font.family
@@ -5653,7 +6997,7 @@ BarWidget {
             // reconcileApps() keeps model order == root.apps order, and the
             // binding re-evaluates on every poll without recreating rows.
             property var app: (index >= 0 && index < root.apps.length && root.apps[index]) ? root.apps[index] : ({})
-            width: listFlick.width
+            width: listFlick.width - listFlick.scrollGutter
             spacing: 0
 
                 Rectangle {
@@ -5809,11 +7153,13 @@ BarWidget {
                       }
                     }
 
-                    // Per-row smooth CPU sparkline (shared 2s glide clock).
+                    // Per-row smooth CPU sparkline (click to inspect; hover ↗ to pop out).
                     RowSparkline {
                       id: sparkCanvas
                       sd: root.sparkFor(app.unit, app.pid, 24 + root.sparkShiftSteps)
-                      muted: app.frozen
+                      muted: !!app.frozen
+                      onClicked: root.openInspector(app)
+                      onPopOutClicked: root.popOutRow(app)
                     }
 
                     ValueCell {
@@ -5821,6 +7167,11 @@ BarWidget {
                       property real v: root.cpuVal(app.unit, app.pid)
                       text: root.cpuFor(app.unit, app.pid) || "—"
                       color: app.frozen ? root.dimText(0.45) : root.cpuColor(v)
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: function(me) { me.accepted = true; root.openInspector(app) }
+                      }
                     }
                     ValueCell {
                       cellWidth: root.ramColW
@@ -5829,6 +7180,11 @@ BarWidget {
                       color: app.frozen ? root.dimText(0.45) : root.memColor(totalMb)
                       font.pixelSize: Style.font.body
                       font.bold: true
+                    }
+                    RowBtn {
+                      glyph: root.parkedPidMap[app.pid] ? "\uDB81\uDC0A" : "\uF187"
+                      accent: !!root.parkedPidMap[app.pid]
+                      onClicked: root.parkApp(app)
                     }
                     RowBtn {
                       glyph: app.frozen ? "\uDB81\uDC0A" : "\uDB80\uDFE4"
@@ -5935,7 +7291,7 @@ BarWidget {
                 }
               }
           footer: Column {
-            width: listFlick.width
+            width: listFlick.width - listFlick.scrollGutter
             spacing: Style.space(5)
 
             // --- background processes (no window), grouped by comm ---
@@ -5969,7 +7325,7 @@ BarWidget {
                 required property var modelData
                 required property int index
                 property var bg: modelData
-                width: listFlick.width
+                width: listFlick.width - listFlick.scrollGutter
                 height: bgRow.implicitHeight + Style.space(8)
                 HoverHandler { id: bgRowHover }
                 color: ((root.apps.length + index) === root.selIdx && !root.pinned)
@@ -6036,7 +7392,9 @@ BarWidget {
                       width: parent.width
                       visible: text !== ""
                       text: (bg.procs > 1 ? bg.procs + " " + root.tr("procs") : "")
-                            + (bg.procs > 1 && bg.swap_mb > 0 ? "  ·  " : "")
+                            + (bg.procs > 1 && bg.unit ? "  ·  " : "")
+                            + (bg.unit ? bg.unit : "")
+                            + ((bg.procs > 1 || bg.unit) && bg.swap_mb > 0 ? "  ·  " : "")
                             + (bg.swap_mb > 0 ? "swap " + root.fmtMem(bg.swap_mb) : "")
                       color: root.dimText(0.55)
                       font.family: Style.font.family
@@ -6044,33 +7402,47 @@ BarWidget {
                       elide: Text.ElideRight
                     }
                   }
-                  // Same smooth sparkline as the windowed rows.
+                  // Same smooth sparkline as the windowed rows (click to inspect; hover ↗ to pop out).
                   RowSparkline {
                     sd: root.sparkFor(bg.hkey, bg.pid, 24 + root.sparkShiftSteps)
-                    muted: bg.frozen
+                    muted: !!bg.frozen
+                    onClicked: root.openInspector(bg)
+                    onPopOutClicked: root.popOutRow(bg)
                   }
                   ValueCell {
                     cellWidth: root.cpuColW
                     property real v: root.cpuVal(bg.hkey, bg.pid)
                     text: root.cpuFor(bg.hkey, bg.pid) || "—"
                     color: bg.frozen ? root.dimText(0.45) : root.cpuColor(v)
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: function(me) { me.accepted = true; root.openInspector(bg) }
+                    }
                   }
                   ValueCell {
                     cellWidth: root.ramColW
-                    text: root.fmtMem(bg.rss_mb || 0)
-                    color: bg.frozen ? root.dimText(0.45) : root.memColor(bg.rss_mb || 0)
+                    text: root.fmtMemRow(bg)
+                    color: bg.frozen ? root.dimText(0.45) : root.memColor((bg.rss_mb || 0) + (bg.gpu_mb || 0))
                     font.bold: true
                   }
-                  // Pause (scope or signal fallback) + kill, on every row.
+                  // Pause (scope or signal fallback) + kill, hidden on protected daemons found via search.
                   RowBtn {
+                    visible: !bg.protected
                     glyph: bg.frozen ? "\uDB81\uDC0A" : "\uDB80\uDFE4"
                     accent: bg.frozen
                     onClicked: root.action(bg.frozen ? "thaw" : "freeze", bg)
                   }
                   RowBtn {
+                    visible: !bg.protected
                     glyph: "\uDB80\uDD56"
                     danger: true
                     onClicked: root.action("kill", bg)
+                  }
+                  Item {
+                    visible: !!bg.protected
+                    Layout.preferredWidth: 44 + Style.space(8)
+                    height: 1
                   }
                 }
               }
@@ -6108,7 +7480,7 @@ BarWidget {
               Rectangle {
                 required property var modelData
                 property var sys: modelData
-                width: listFlick.width
+                width: listFlick.width - listFlick.scrollGutter
                 height: sysRow.implicitHeight + Style.space(8)
                 color: "transparent"
                 radius: Style.cornerRadius - 2
@@ -6133,19 +7505,26 @@ BarWidget {
                     font.pixelSize: Style.font.caption
                     elide: Text.ElideRight
                   }
-                  // Muted smooth sparkline + CPU%: informational, like the row.
+                  // Muted smooth sparkline + CPU%: informational, clickable to inspect / pop out.
                   RowSparkline {
                     sd: root.sparkFor(sys.hkey, sys.pid, 24 + root.sparkShiftSteps)
                     muted: true
+                    onClicked: root.openInspector(sys)
+                    onPopOutClicked: root.popOutRow(sys)
                   }
                   ValueCell {
                     cellWidth: root.cpuColW
                     text: root.cpuFor(sys.hkey, sys.pid) || "—"
                     color: Qt.darker(Color.popups.text, 1.6)
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: function(me) { me.accepted = true; root.openInspector(sys) }
+                    }
                   }
                   ValueCell {
                     cellWidth: root.ramColW
-                    text: root.fmtMem(sys.rss_mb || 0)
+                    text: root.fmtMemRow(sys)
                     color: Qt.darker(Color.popups.text, 1.6)
                   }
                   // Same width as the action buttons of the rows above.
@@ -6161,7 +7540,7 @@ BarWidget {
           id: activitySection
           Layout.fillWidth: true
           spacing: Style.space(4)
-          visible: root.pref("showGraphs", true) && !root.prefsOpen && root.activeTab === "processes" && popupWin.height >= 460
+          visible: root.pref("showGraphs", true) && !root.prefsOpen && !root.inspectorOpen && root.activeTab === "processes" && popupWin.height >= 460
 
           RowLayout {
             width: parent.width
@@ -6341,14 +7720,179 @@ BarWidget {
     }
   }
 
-  // --- bar pill ---
+  // --- bar pill (+ top-bar Parked Apps chips + down-arrow mini-panel) ---
   Item {
     anchors.fill: parent
 
+    // Parked apps chips strip on the left of the TM pill (0 px when nothing is parked).
+    Row {
+      id: parkedBarRow
+      visible: root.parkedEntries.length > 0
+      anchors.left: parent.left
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: 4
+      readonly property bool compactIcons: root.parkedEntries.length >= 3 || root.barMode === "graph"
+      readonly property var visibleChips: root.parkedEntries.length >= 6
+                                          ? root.parkedEntries.slice(0, 4)
+                                          : root.parkedEntries.slice(0, 5)
+      readonly property int overflowCount: Math.max(0, root.parkedEntries.length - visibleChips.length)
+
+      Repeater {
+        model: parkedBarRow.visibleChips
+        delegate: Rectangle {
+          required property var modelData
+          readonly property var pe: modelData || ({})
+          implicitWidth: chipRow.implicitWidth + 10
+          implicitHeight: Math.min(parent.parent.height - 4, 22)
+          height: implicitHeight
+          radius: Math.max(4, Style.cornerRadius - 4)
+          anchors.verticalCenter: parent.verticalCenter
+          scale: root.parkChipPulse ? 1.08 : 1.0
+          Behavior on scale { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutBack } }
+          color: chipMa.containsMouse
+                 ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.24)
+                 : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.12)
+          border.width: 1
+          border.color: chipMa.containsMouse
+                        ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.72)
+                        : Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.36)
+
+          Row {
+            id: chipRow
+            anchors.centerIn: parent
+            spacing: 4
+            Image {
+              id: chipImg
+              width: 13; height: 13
+              anchors.verticalCenter: parent.verticalCenter
+              source: {
+                var t = Safe.themeName(pe.app || "")
+                return t !== "" ? ("image://icon/" + t) : ""
+              }
+              visible: source !== "" && status === Image.Ready
+            }
+            Text {
+              visible: !parkedBarRow.compactIcons || !chipImg.visible
+              textFormat: Text.PlainText
+              anchors.verticalCenter: parent.verticalCenter
+              text: parkedBarRow.compactIcons
+                    ? String(pe.app || "?").slice(0, 1).toUpperCase()
+                    : String(pe.app || "").slice(0, 12)
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption - 1
+              font.bold: true
+            }
+          }
+
+          MouseArea {
+            id: chipMa
+            anchors.fill: parent
+            hoverEnabled: true
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            cursorShape: Qt.PointingHandCursor
+            onEntered: {
+              parkHoverDelay.pendingEntry = pe
+              parkHoverDelay.restart()
+            }
+            onExited: {
+              parkHoverDelay.stop()
+              if (parkedOverlay.hoverEntry && parkedOverlay.hoverEntry.id === pe.id)
+                parkedOverlay.hoverEntry = null
+            }
+            onClicked: function(me) {
+              me.accepted = true
+              if (me.button === Qt.RightButton) {
+                parkedOverlay.hoverEntry = null
+                parkedOverlay.miniOpen = !parkedOverlay.miniOpen
+              } else {
+                root.unparkEntry(pe)
+              }
+            }
+          }
+        }
+      }
+
+      // Overflow "+N" badge when >=6 apps are parked
+      Rectangle {
+        visible: parkedBarRow.overflowCount > 0
+        implicitWidth: ovLbl.implicitWidth + 8
+        implicitHeight: Math.min(parent.parent.height - 4, 22)
+        height: implicitHeight
+        radius: 4
+        anchors.verticalCenter: parent.verticalCenter
+        color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.16)
+        border.width: 1
+        border.color: Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.40)
+        Text {
+          id: ovLbl
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: "+" + parkedBarRow.overflowCount
+          color: Color.accent
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption - 2
+          font.bold: true
+        }
+        MouseArea {
+          anchors.fill: parent
+          cursorShape: Qt.PointingHandCursor
+          onClicked: function(me) {
+            me.accepted = true
+            parkedOverlay.hoverEntry = null
+            parkedOverlay.miniOpen = !parkedOverlay.miniOpen
+          }
+        }
+      }
+
+      // Down-arrow (▾) toggle button opening the Parked Windows mini-panel
+      Rectangle {
+        implicitWidth: 20
+        implicitHeight: Math.min(parent.parent.height - 4, 22)
+        height: implicitHeight
+        radius: 4
+        anchors.verticalCenter: parent.verticalCenter
+        color: (parkedOverlay.miniOpen || miniArrowMa.containsMouse)
+               ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.26)
+               : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.08)
+        border.width: 1
+        border.color: parkedOverlay.miniOpen
+                      ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.70)
+                      : Qt.rgba(Color.popups.text.r, Color.popups.text.g, Color.popups.text.b, 0.22)
+        Text {
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: parkedOverlay.miniOpen ? "▴" : "▾"
+          color: parkedOverlay.miniOpen ? Color.accent : Color.popups.text
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+        MouseArea {
+          id: miniArrowMa
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: function(me) {
+            me.accepted = true
+            parkHoverDelay.stop()
+            parkedOverlay.hoverEntry = null
+            parkedOverlay.miniOpen = !parkedOverlay.miniOpen
+          }
+        }
+      }
+    }
+
+    // Main Task Manager pill slot (right-aligned inside total widget width).
+    Item {
+      id: tmPillSlot
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      width: root.baseBarW
+
     // Centered inside the FIXED-width slot: the slot never resizes, so the
     // cluster is stable across modes and never pushes bar neighbors.
-    // (anchors.right broke rendering: the bar slot sizes from implicitWidth
-    // and the row collapsed off-slot.)
     Row {
       anchors.centerIn: parent
       spacing: 4
@@ -6552,17 +8096,19 @@ BarWidget {
         font.bold: true
       }
     }
-  }
 
-  MouseArea {
-    anchors.fill: parent
-    hoverEnabled: true
-    onClicked: function(mouse) {
-      if (mouse.button === Qt.LeftButton) {
-        root.writePopupState(!root.popupOpen)
-        if (root.veilOwner && !root.popupOpen && !root.streamAlive) root.refresh()
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      onClicked: function(mouse) {
+        if (mouse.button === Qt.LeftButton) {
+          parkedOverlay.miniOpen = false
+          root.writePopupState(!root.popupOpen)
+          if (root.veilOwner && !root.popupOpen && !root.streamAlive) root.refresh()
+        }
       }
     }
+    } // end tmPillSlot
   }
 
   Component.onCompleted: {

@@ -54,19 +54,23 @@ class Placement(unittest.TestCase):
         ipc.hypr_dispatch.return_value=True
         return ipc
 
-    def test_float_resize_move_then_confirm_actual_geometry(self):
+    def test_float_frameless_resize_move_then_confirm_actual_geometry(self):
         ipc=self.fake_ipc()
         with contextlib.redirect_stdout(io.StringIO()):self.assertEqual(p.place(ipc,560,640),0)
         commands=[c.args[0] for c in ipc.hypr_dispatch.call_args_list]
-        self.assertIn('float',commands[0]);self.assertIn('resize',commands[2])
-        self.assertIn('x = 680, y = 233',commands[3])
+        self.assertIn('float',commands[0])
+        self.assertIn('prop = "border_size", value = "0"',commands[1])
+        self.assertIn('prop = "decorate", value = "false"',commands[2])
+        self.assertIn('prop = "no_shadow", value = "true"',commands[3])
+        self.assertIn('resize',commands[5])
+        self.assertIn('x = 680, y = 233',commands[6])
         self.assertTrue(all('address:0xabc' in c for c in commands))
 
     def test_geometry_not_settled_retries_instead_of_persisting_tiled_size(self):
         ipc=self.fake_ipc(after={'address':'0xabc','floating':True,'at':[-2,-2],'size':[1920,1080]})
         with contextlib.redirect_stdout(io.StringIO()):self.assertEqual(p.place(ipc,560,640),75)
 
-    def test_already_floating_is_not_toggled_back_to_tiled(self):
+    def test_already_floating_is_not_toggled_but_still_strips_border(self):
         ipc=self.fake_ipc()
         original=ipc.hypr_query.side_effect
         def query(topic):
@@ -75,8 +79,36 @@ class Placement(unittest.TestCase):
             return result
         ipc.hypr_query.side_effect=query
         with contextlib.redirect_stdout(io.StringIO()):self.assertEqual(p.place(ipc,560,640),0)
-        self.assertEqual(ipc.hypr_dispatch.call_count,3)
-        self.assertTrue(all('window.float' not in c.args[0] for c in ipc.hypr_dispatch.call_args_list))
+        commands=[c.args[0] for c in ipc.hypr_dispatch.call_args_list]
+        self.assertEqual(len(commands),6)
+        self.assertTrue(all('window.float' not in c for c in commands))
+        self.assertIn('prop = "border_size", value = "0"',commands[0])
+        self.assertIn('prop = "decorate", value = "false"',commands[1])
+        self.assertIn('prop = "no_shadow", value = "true"',commands[2])
+
+    def test_custom_title_and_compact_bounds_for_monitor_windows(self):
+        first={'initialTitle':'Omarchy Monitor · Orbital Rings','class':'org.quickshell',
+               'address':'0xdef','monitor':0,'floating':False,'at':[0,0],'size':[1920,1080]}
+        final=dict(first,floating=True,at=[825,418],size=[270,270])
+        ipc=Mock(); count=[0]
+        def query(topic):
+            if topic=='clients':
+                count[0]+=1
+                return [first if count[0]==1 else final]
+            return [self.monitor()] if topic=='monitors' else {'x':100,'y':100}
+        ipc.hypr_query.side_effect=query
+        ipc.valid_address.return_value=True
+        ipc.hypr_dispatch.return_value=True
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(p.place(ipc,270,270,title='Omarchy Monitor · Orbital Rings',min_w=160,min_h=120),0)
+        commands=[c.args[0] for c in ipc.hypr_dispatch.call_args_list]
+        self.assertIn('prop = "border_size", value = "0"',commands[1])
+        self.assertIn('x = 270, y = 270',commands[5])
+
+    def test_best_effort_set_prop_failure_does_not_block_placement(self):
+        ipc=self.fake_ipc()
+        ipc.hypr_dispatch.side_effect=lambda cmd: False if 'set_prop' in cmd else True
+        with contextlib.redirect_stdout(io.StringIO()):self.assertEqual(p.place(ipc,560,640),0)
 
     def test_no_window_never_dispatches(self):
         ipc=self.fake_ipc();ipc.hypr_query.side_effect=lambda topic: []

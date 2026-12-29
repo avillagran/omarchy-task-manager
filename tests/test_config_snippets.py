@@ -82,14 +82,14 @@ class Snippets(unittest.TestCase):
             self.assertEqual(self.main.read_bytes(),original)
             self.assertEqual(self.module.read_bytes(),self.content)
 
-    def test_real_shell_wrapper_all_three_snippets(self):
+    def test_real_shell_wrapper_all_snippets(self):
         config=self.root/'config/hypr';config.mkdir(parents=True)
         main=config/'hyprland.lua';main.write_bytes(self.original)
         tools=self.root/'tools';tools.mkdir()
         for cmd in ['gum','hyprctl']:
             p=tools/cmd;p.write_text('#!/bin/sh\nexit 0\n');p.chmod(0o700)
         env=dict(os.environ,XDG_CONFIG_HOME=str(self.root/'config'),PATH=str(tools)+':'+os.environ['PATH'])
-        for snippet in ['show','reset','veil']:
+        for snippet in ['show','reset','veil','xray']:
             for action in ['apply','remove']:
                 r=subprocess.run(['bash',str(ROOT/'bin/task-manager-configure.sh'),snippet,action],env=env,
                                  capture_output=True,text=True,timeout=4)

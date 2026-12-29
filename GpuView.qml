@@ -41,14 +41,21 @@ Item {
     enabled: gv.visible && gv.animate
     NumberAnimation { duration: 680; easing.type: Easing.OutCubic }
   }
-  NumberAnimation {
+  // Glide stepped by a ~10 fps Timer instead of a vsync-driven animation:
+  // the curve moves about one sample width per second, so higher rates
+  // only re-rasterize the Canvas (software, at the output scale) for no
+  // visible gain. On a 120 Hz HiDPI panel the animation cost ~90% CPU.
+  Timer {
     id: slideAnim
-    target: gv
-    property: "slideT"
-    from: 0.0
-    to: 1.0
-    duration: Math.max(250, Math.round(gv.sampleSeconds * 1000))
-    easing.type: Easing.Linear
+    interval: 100
+    repeat: true
+    property double t0: 0
+    function begin() { t0 = Date.now(); restart() }
+    onTriggered: {
+      let f = Math.min(1, (Date.now() - t0) / Math.max(250, Math.round(gv.sampleSeconds * 1000)))
+      gv.slideT = f
+      if (f >= 1) stop()
+    }
   }
 
   // Theme & typography tokens passed from BarWidget (Omarchy Commons.Color / Style).
@@ -359,7 +366,7 @@ Item {
     if (gv.visible && gv.animate && plot.count >= 2 && gid !== "" && gid === gv._lastAnimGpuId
         && gv.activeGpu && gv.activeGpu.power_state !== "suspended") {
       gv.slideT = 0.0
-      slideAnim.restart()
+      slideAnim.begin()
     } else {
       slideAnim.stop()
       gv.slideT = 1.0
@@ -372,23 +379,25 @@ Item {
   onSlideTChanged: {
     if (!gv.visible) return
     let now = Date.now()
-    if (gv.slideT <= 0.001 || gv.slideT >= 0.999 || (now - gv._lastSlidePaintMs) >= 16) {
+    // The history curves slide by translation and the tip markers are
+    // bound to slideT, so a glide step needs no repaint.
+    if (gv.slideT <= 0.001 || gv.slideT >= 0.999 || (now - gv._lastSlidePaintMs) >= 95) {
       gv._lastSlidePaintMs = now
-      histCanvas.requestPaint()
-      gv.slideTick()
     }
   }
+  // Gauge and ring tweens repaint at ~10 fps: each step re-rasterizes a
+  // canvas, and with a new sample every second the tween never rests.
   onAnimUtilPctChanged: {
     if (!gv.visible) return
     let now = Date.now()
-    if (Math.abs(gv.animUtilPct - gv.utilPct) < 0.05 || (now - gv._lastGaugePaintMs) >= 16) {
+    if (Math.abs(gv.animUtilPct - gv.utilPct) < 0.05 || (now - gv._lastGaugePaintMs) >= 100) {
       gv._lastGaugePaintMs = now
       gaugeCanvas.requestPaint()
     }
   }
   onActiveGpuChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint() }
   onActiveHistChanged: { if (!slideAnim.running) { histCanvas.requestPaint(); gv.slideTick() } }
-  onTextColorChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint(); gv.slideTick() }
+  onTextColorChanged: { gaugeCanvas.requestPaint(); histGrid.requestPaint(); histCanvas.requestPaint(); gv.slideTick() }
   onAccentColorChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint(); gv.slideTick() }
   onBgColorChanged: { gaugeCanvas.requestPaint(); histCanvas.requestPaint(); gv.slideTick() }
   onShowUtilChanged: histCanvas.requestPaint()
@@ -407,7 +416,9 @@ Item {
     property color tintColor: gv.accentColor
     Connections {
       target: gv
-      function onSlideTick() { if (sp.opacity > 0 && gv.visible) sp.requestPaint() }
+      // Tiny sparklines skip the glide: repainting several canvases per
+      // glide step cost far more than the sub-pixel motion was worth.
+      function onSlideTick() {}
     }
     onSeriesChanged: requestPaint()
     onTintColorChanged: requestPaint()
@@ -429,7 +440,7 @@ Item {
       let c = sp.tintColor
       let xr = w - 3
       let xstep = (xr - 1) / (slots - 1)
-      let shift = (1.0 - gv.slideT) * xstep
+      let shift = 0
       let xAt = function(i) { return xr - (n - 1 - i) * xstep + shift }
       let ys = new Array(n)
       for (let i = 0; i < n; i++) {
@@ -458,7 +469,7 @@ Item {
       gv.traceHermite(ctx, xAt, ys, m)
       ctx.stroke()
       ctx.restore()
-      let tipY = gv.hermiteTailY(ys, m, gv.slideT)
+      let tipY = gv.hermiteTailY(ys, m, 1.0)
       ctx.fillStyle = c
       ctx.beginPath()
       ctx.arc(xr, tipY, 1.9, 0, Math.PI * 2, false)
@@ -793,7 +804,7 @@ Item {
           onAnimUPctChanged: {
             if (!gv.visible) return
             let now = Date.now()
-            if (Math.abs(animUPct - uPct) < 0.05 || (now - _lastRingMs) >= 16) {
+            if (Math.abs(animUPct - uPct) < 0.05 || (now - _lastRingMs) >= 100) {
               _lastRingMs = now
               ring.requestPaint()
             }
@@ -1459,7 +1470,9 @@ Item {
             readonly property int gutter: 34
             readonly property real y0: 7
             readonly property real y1: Math.max(y0 + 1, height - 1.5)
-            readonly property real xr: Math.max(2, histCanvas.width - 6)
+            readonly property real xr: Math.max(2, histGrid.width - 6)
+            // Tip markers of the last paint: [{ys, m, r, color, ring}].
+            property var tips: []
             readonly property real xstep: xr / Math.max(1, gv.historySlots - 1)
             readonly property int count: (gv.activeHist && gv.activeHist.util) ? gv.activeHist.util.length : 0
             property int hoverIdx: -1
@@ -1468,8 +1481,9 @@ Item {
             function powerPctOf(w) { return gv.powerCap > 0 ? (w / gv.powerCap) * 100 : 0 }
             onCountChanged: if (plot.hoverIdx >= plot.count) plot.hoverIdx = -1
 
+            // Static layer: rules and time divisions, painted on resize only.
             Canvas {
-              id: histCanvas
+              id: histGrid
               anchors.left: parent.left
               anchors.top: parent.top
               anchors.bottom: parent.bottom
@@ -1481,10 +1495,7 @@ Item {
                 ctx.reset()
                 let w = width, h = height
                 if (w <= 8 || h <= 12) return
-                let fg = gv.textColor, ac = gv.accentColor, bg = gv.bgColor
-                let hst = gv.activeHist || ({})
-                let n = plot.count
-
+                let fg = gv.textColor
                 // Crisp horizontal rules: 0% baseline strongest, quarters faint.
                 ctx.lineWidth = 1
                 for (let q = 0; q <= 4; q++) {
@@ -1506,127 +1517,151 @@ Item {
                   ctx.lineTo(gx, plot.y1)
                   ctx.stroke()
                 }
-                if (n < 2) return
-
-                let xAt = function(i) { return plot.xOf(i) }
-                let buildYs = function(arr, map) {
-                  let ys = new Array(n)
-                  for (let i = 0; i < n; i++) ys[i] = plot.yOf(map ? map(arr[i]) : arr[i])
-                  return ys
-                }
-                let line = function(arr, map, style, lw, dash) {
-                  if (!arr || arr.length < n) return
-                  let ys = buildYs(arr, map)
-                  let m = gv.smoothTangents(ys)
-                  ctx.save()
-                  ctx.beginPath()
-                  ctx.rect(0, 0, plot.xr + 0.5, h)
-                  ctx.clip()
-                  ctx.strokeStyle = style
-                  ctx.lineWidth = lw
-                  ctx.lineJoin = "round"
-                  if (ctx.setLineDash) ctx.setLineDash(dash || [])
-                  ctx.beginPath()
-                  gv.traceHermite(ctx, xAt, ys, m)
-                  ctx.stroke()
-                  if (ctx.setLineDash) ctx.setLineDash([])
-                  ctx.restore()
-                  let tipY = gv.hermiteTailY(ys, m, gv.slideT)
-                  ctx.fillStyle = style
-                  ctx.beginPath()
-                  ctx.arc(plot.xr, tipY, lw + 0.6, 0, Math.PI * 2, false)
-                  ctx.fill()
-                }
-
-                if (gv.showTemp) line(hst.temp, null, gv.tint(gv.urgentColor, 0.85), 1.25, [4, 3])
-                if (gv.showPower) line(hst.power, plot.powerPctOf, gv.tint(gv.warningColor, 0.90), 1.25, [4, 3])
-                let makeLoadGrad = function(baseCol, alpha) {
-                  let a = (alpha === undefined) ? 1.0 : alpha
-                  let g = ctx.createLinearGradient(0, plot.y0, 0, plot.y1)
-                  g.addColorStop(0.00, gv.tint(gv.urgentColor, a))
-                  g.addColorStop(0.16, gv.tint(gv.urgentColor, a))   // >= 84% (high)
-                  g.addColorStop(0.24, gv.tint(gv.warningColor, a))  // 76% (mid)
-                  g.addColorStop(0.38, gv.tint(gv.warningColor, a))  // 62% (mid)
-                  g.addColorStop(0.46, gv.tint(baseCol, a))          // <= 54% (normal)
-                  g.addColorStop(1.00, gv.tint(baseCol, a))
-                  return g
-                }
-                let pointCol = function(v, baseCol, alpha) {
-                  let a = (alpha === undefined) ? 1.0 : alpha
-                  if (v >= 82) return gv.tint(gv.urgentColor, a)
-                  if (v >= 58) return gv.tint(gv.warningColor, a)
-                  return gv.tint(baseCol, a)
-                }
-                if (gv.showMem && hst.mem && hst.mem.length >= n) {
-                  let ysM = buildYs(hst.mem, null)
-                  let mM = gv.smoothTangents(ysM)
-                  ctx.save()
-                  ctx.beginPath()
-                  ctx.rect(0, 0, plot.xr + 0.5, h)
-                  ctx.clip()
-                  ctx.strokeStyle = makeLoadGrad(fg, 0.62)
-                  ctx.lineWidth = 1.5
-                  ctx.lineJoin = "round"
-                  ctx.beginPath()
-                  gv.traceHermite(ctx, xAt, ysM, mM)
-                  ctx.stroke()
-                  ctx.restore()
-                  let tipYM = gv.hermiteTailY(ysM, mM, gv.slideT)
-                  let lastM = hst.mem[n - 1] || 0
-                  ctx.fillStyle = pointCol(lastM, fg, lastM >= 58 ? 0.90 : 0.62)
-                  ctx.beginPath()
-                  ctx.arc(plot.xr, tipYM, 2.1, 0, Math.PI * 2, false)
-                  ctx.fill()
-                }
-
-                if (gv.showUtil && hst.util) {
-                  let ys = buildYs(hst.util, null)
-                  let m = gv.smoothTangents(ys)
-                  let grad = ctx.createLinearGradient(0, plot.y0, 0, plot.y1)
-                  grad.addColorStop(0.00, gv.tint(gv.urgentColor, 0.36))
-                  grad.addColorStop(0.16, gv.tint(gv.urgentColor, 0.30))
-                  grad.addColorStop(0.28, gv.tint(gv.warningColor, 0.28))
-                  grad.addColorStop(0.44, gv.tint(ac, 0.24))
-                  grad.addColorStop(1.00, gv.tint(ac, 0.02))
-                  ctx.save()
-                  ctx.beginPath()
-                  ctx.rect(0, 0, plot.xr + 0.5, h)
-                  ctx.clip()
-                  ctx.beginPath()
-                  gv.traceHermite(ctx, xAt, ys, m)
-                  ctx.lineTo(xAt(n - 1), plot.y1)
-                  ctx.lineTo(xAt(0), plot.y1)
-                  ctx.closePath()
-                  ctx.fillStyle = grad
-                  ctx.fill()
-
-                  ctx.strokeStyle = makeLoadGrad(ac, 1.0)
-                  ctx.lineWidth = 2
-                  ctx.lineJoin = "round"
-                  ctx.beginPath()
-                  gv.traceHermite(ctx, xAt, ys, m)
-                  ctx.stroke()
-                  ctx.restore()
-
-                  // Latest-sample marker glides along x = xr on the exact curve tip.
-                  let lastU = hst.util[n - 1] || 0
-                  let tipCol = (lastU >= 82) ? gv.urgentColor : (lastU >= 58 ? gv.warningColor : ac)
-                  let lx = plot.xr, ly = gv.hermiteTailY(ys, m, gv.slideT)
-                  ctx.fillStyle = gv.tint(tipCol, 0.22)
-                  ctx.beginPath()
-                  ctx.arc(lx, ly, 6.5, 0, Math.PI * 2, false)
-                  ctx.fill()
-                  ctx.fillStyle = bg
-                  ctx.beginPath()
-                  ctx.arc(lx, ly, 4.2, 0, Math.PI * 2, false)
-                  ctx.fill()
-                  ctx.fillStyle = tipCol
-                  ctx.beginPath()
-                  ctx.arc(lx, ly, 2.9, 0, Math.PI * 2, false)
-                  ctx.fill()
-                }
               }
               Component.onCompleted: requestPaint()
+            }
+
+            // Curves: painted once per sample into a left-padded canvas that
+            // only slides by the glide offset (a GPU composite, no repaint),
+            // clipped at x = xr + 0.5 like before.
+            Item {
+              id: histClip
+              anchors.left: parent.left
+              anchors.top: parent.top
+              anchors.bottom: parent.bottom
+              width: Math.max(0, plot.xr + 0.5)
+              clip: true
+
+              Canvas {
+                id: histCanvas
+                readonly property real padX: Math.ceil(plot.xstep) + 2
+                x: -padX + (1.0 - gv.slideT) * plot.xstep
+                width: histGrid.width + padX
+                height: parent.height
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                onPaint: {
+                  let ctx = getContext("2d")
+                  ctx.reset()
+                  let h = height
+                  let tips = []
+                  if (histGrid.width <= 8 || h <= 12) { plot.tips = tips; return }
+                  let fg = gv.textColor, ac = gv.accentColor
+                  let hst = gv.activeHist || ({})
+                  let n = plot.count
+                  if (n < 2) { plot.tips = tips; return }
+
+                  let ox = histCanvas.padX + plot.xr
+                  let xAt = function(i) { return ox - (n - 1 - i) * plot.xstep }
+                  let buildYs = function(arr, map) {
+                    let ys = new Array(n)
+                    for (let i = 0; i < n; i++) ys[i] = plot.yOf(map ? map(arr[i]) : arr[i])
+                    return ys
+                  }
+                  let line = function(arr, map, style, lw, dash) {
+                    if (!arr || arr.length < n) return
+                    let ys = buildYs(arr, map)
+                    let m = gv.smoothTangents(ys)
+                    ctx.strokeStyle = style
+                    ctx.lineWidth = lw
+                    ctx.lineJoin = "round"
+                    if (ctx.setLineDash) ctx.setLineDash(dash || [])
+                    ctx.beginPath()
+                    gv.traceHermite(ctx, xAt, ys, m)
+                    ctx.stroke()
+                    if (ctx.setLineDash) ctx.setLineDash([])
+                    tips.push({ ys: ys, m: m, r: lw + 0.6, color: style, ring: false })
+                  }
+
+                  if (gv.showTemp) line(hst.temp, null, gv.tint(gv.urgentColor, 0.85), 1.25, [4, 3])
+                  if (gv.showPower) line(hst.power, plot.powerPctOf, gv.tint(gv.warningColor, 0.90), 1.25, [4, 3])
+                  let makeLoadGrad = function(baseCol, alpha) {
+                    let a = (alpha === undefined) ? 1.0 : alpha
+                    let g = ctx.createLinearGradient(0, plot.y0, 0, plot.y1)
+                    g.addColorStop(0.00, gv.tint(gv.urgentColor, a))
+                    g.addColorStop(0.16, gv.tint(gv.urgentColor, a))   // >= 84% (high)
+                    g.addColorStop(0.24, gv.tint(gv.warningColor, a))  // 76% (mid)
+                    g.addColorStop(0.38, gv.tint(gv.warningColor, a))  // 62% (mid)
+                    g.addColorStop(0.46, gv.tint(baseCol, a))          // <= 54% (normal)
+                    g.addColorStop(1.00, gv.tint(baseCol, a))
+                    return g
+                  }
+                  let pointCol = function(v, baseCol, alpha) {
+                    let a = (alpha === undefined) ? 1.0 : alpha
+                    if (v >= 82) return gv.tint(gv.urgentColor, a)
+                    if (v >= 58) return gv.tint(gv.warningColor, a)
+                    return gv.tint(baseCol, a)
+                  }
+                  if (gv.showMem && hst.mem && hst.mem.length >= n) {
+                    let ysM = buildYs(hst.mem, null)
+                    let mM = gv.smoothTangents(ysM)
+                    ctx.strokeStyle = makeLoadGrad(fg, 0.62)
+                    ctx.lineWidth = 1.5
+                    ctx.lineJoin = "round"
+                    ctx.beginPath()
+                    gv.traceHermite(ctx, xAt, ysM, mM)
+                    ctx.stroke()
+                    let lastM = hst.mem[n - 1] || 0
+                    tips.push({ ys: ysM, m: mM, r: 2.1, color: pointCol(lastM, fg, lastM >= 58 ? 0.90 : 0.62), ring: false })
+                  }
+
+                  if (gv.showUtil && hst.util) {
+                    let ys = buildYs(hst.util, null)
+                    let m = gv.smoothTangents(ys)
+                    let grad = ctx.createLinearGradient(0, plot.y0, 0, plot.y1)
+                    grad.addColorStop(0.00, gv.tint(gv.urgentColor, 0.36))
+                    grad.addColorStop(0.16, gv.tint(gv.urgentColor, 0.30))
+                    grad.addColorStop(0.28, gv.tint(gv.warningColor, 0.28))
+                    grad.addColorStop(0.44, gv.tint(ac, 0.24))
+                    grad.addColorStop(1.00, gv.tint(ac, 0.02))
+                    ctx.beginPath()
+                    gv.traceHermite(ctx, xAt, ys, m)
+                    ctx.lineTo(xAt(n - 1), plot.y1)
+                    ctx.lineTo(xAt(0), plot.y1)
+                    ctx.closePath()
+                    ctx.fillStyle = grad
+                    ctx.fill()
+
+                    ctx.strokeStyle = makeLoadGrad(ac, 1.0)
+                    ctx.lineWidth = 2
+                    ctx.lineJoin = "round"
+                    ctx.beginPath()
+                    gv.traceHermite(ctx, xAt, ys, m)
+                    ctx.stroke()
+
+                    let lastU = hst.util[n - 1] || 0
+                    let tipCol = (lastU >= 82) ? gv.urgentColor : (lastU >= 58 ? gv.warningColor : ac)
+                    tips.push({ ys: ys, m: m, r: 2.9, color: tipCol, ring: true })
+                  }
+                  plot.tips = tips
+                }
+                Component.onCompleted: requestPaint()
+              }
+            }
+
+            // Latest-sample markers glide along x = xr on the exact curve tips.
+            Repeater {
+              model: plot.tips
+              delegate: Item {
+                required property var modelData
+                x: plot.xr
+                y: gv.hermiteTailY(modelData.ys, modelData.m, gv.slideT)
+                Rectangle {
+                  visible: modelData.ring
+                  width: 13; height: 13; radius: 6.5; x: -6.5; y: -6.5
+                  color: gv.tint(modelData.color, 0.22)
+                }
+                Rectangle {
+                  visible: modelData.ring
+                  width: 8.4; height: 8.4; radius: 4.2; x: -4.2; y: -4.2
+                  color: gv.bgColor
+                }
+                Rectangle {
+                  width: modelData.r * 2; height: modelData.r * 2; radius: modelData.r
+                  x: -modelData.r; y: -modelData.r
+                  color: modelData.color
+                }
+              }
             }
 
             // Right-aligned Y-axis labels, centered on their rules.
@@ -1635,7 +1670,7 @@ Item {
               delegate: Text {
                 required property int modelData
                 textFormat: Text.PlainText
-                x: histCanvas.width
+                x: histGrid.width
                 width: plot.gutter
                 y: Math.round(Math.max(0, Math.min(plot.height - height, plot.yOf(modelData) - height / 2)))
                 horizontalAlignment: Text.AlignRight
@@ -1650,7 +1685,7 @@ Item {
             // repaints for pointer movement).
             MouseArea {
               id: plotMa
-              anchors.fill: histCanvas
+              anchors.fill: histGrid
               hoverEnabled: true
               acceptedButtons: Qt.NoButton
               onPositionChanged: function(mouse) {
@@ -1674,7 +1709,7 @@ Item {
               id: hoverTip
               visible: plot.hoverIdx >= 0
               readonly property real anchorX: plot.xOf(Math.max(0, plot.hoverIdx))
-              x: Math.round(anchorX > histCanvas.width / 2 ? anchorX - width - 8 : anchorX + 8)
+              x: Math.round(anchorX > histGrid.width / 2 ? anchorX - width - 8 : anchorX + 8)
               y: 0
               width: hoverTxt.implicitWidth + 14
               height: hoverTxt.implicitHeight + 6
@@ -1862,14 +1897,15 @@ Item {
     //    delegates (and the hovered Kill button) alive across 2s polls.
     ListView {
       id: procList
-      readonly property bool overflow: contentHeight > height
-      readonly property int gutter: overflow ? 7 : 0
+      readonly property bool overflow: contentHeight > height + 1
+      readonly property int gutter: overflow ? 10 : 0
       Layout.fillWidth: true
       Layout.fillHeight: true
       Layout.minimumHeight: 76
       clip: true
       spacing: 2
       boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
       model: gv.filteredProcs.length
 
       Text {
@@ -1882,16 +1918,9 @@ Item {
         font.pixelSize: gv.captionSize
       }
 
-      // Slim scroll indicator.
-      Rectangle {
-        visible: procList.overflow
-        z: 5
-        anchors.right: parent.right
-        width: 3
-        radius: 1.5
-        y: procList.visibleArea.yPosition * procList.height
-        height: Math.max(24, procList.visibleArea.heightRatio * procList.height)
-        color: gv.dim(0.28)
+      FlickScrollBar {
+        flick: procList
+        tint: gv.dim(0.9)
       }
 
       delegate: Rectangle {

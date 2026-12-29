@@ -14,9 +14,13 @@
 //   - "strata"  : Swiss 10x10 hardware memory cell bank + live CPU micro-bar strip
 import QtQuick 6.11
 import Quickshell
+import Quickshell.Io
 
 FloatingWindow {
   id: win
+
+  property string binDir: ""
+  property bool placing: true
 
   // Canonical launcher slot identity (restored whenever this window re-opens)
   property string slotMode: "rings"
@@ -97,6 +101,41 @@ FloatingWindow {
 
   onClosed: win.closeRequested()
 
+  Timer {
+    id: monPlaceRetry
+    interval: 40
+    repeat: true
+    property int attempts: 0
+    onRunningChanged: if (running) attempts = 0
+    onTriggered: {
+      if (monPlaceProc.running) return
+      if (win.binDir === "" || ++attempts > 50) {
+        stop()
+        win.placing = false
+        return
+      }
+      monPlaceProc.running = true
+    }
+  }
+  Process {
+    id: monPlaceProc
+    command: ["sh", "-c", "set -o pipefail; timeout -k 1 6 \"$@\" 2>/dev/null | head -c 2049", "sh",
+              "python3", "-I", "-S", win.binDir + "/task-manager-place.py",
+              String(win.implicitWidth), String(win.implicitHeight), win.title, "160", "120"]
+    onExited: function(code) {
+      if (code === 0) {
+        monPlaceRetry.stop()
+        win.placing = false
+      }
+    }
+  }
+  Component.onCompleted: {
+    if (win.visible) {
+      win.placing = true
+      monPlaceRetry.restart()
+    }
+  }
+
   // Smoothed visual metrics (so gauges, needles & fluid glide instead of jumping)
   property real sCpu: cpuPct
   property real sMem: memPct
@@ -165,9 +204,13 @@ FloatingWindow {
   onAccentColorChanged: if (visible) stageCanvas.requestPaint()
   onVisibleChanged: {
     if (visible) {
+      win.placing = true
+      monPlaceRetry.restart()
       viewMode = slotMode
       refreshCores()
       stageCanvas.requestPaint()
+    } else {
+      monPlaceRetry.stop()
     }
   }
 
@@ -230,6 +273,7 @@ FloatingWindow {
 
   Rectangle {
     id: shell
+    opacity: win.placing ? 0 : 1
     anchors.fill: parent
     radius: win.surfaceMode === "clear" ? 16 : 18
     color: {
