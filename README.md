@@ -24,6 +24,7 @@ omarchy plugin update io.github.avillagran.omarchy-task-manager --yes
 
 Rootless direct install for Omarchy. It places **Task Manager** on your bar and enables the **memory management fixes** out of the box:
 
+- **v0.9.8 More Accurate Memory & Apple Silicon GPU Accounting** — fixes double-subtraction of `Unevictable` and UMA GPU memory from swappable anonymous headroom, subtracts `session.slice` anonymous memory when `memory.swap.max=0`, passes capped swappable headroom into the zram-aware watchdog gate (now active on both Rust and Python engines) with a scaled floor for 2 GB hosts, and requires `>= 256 MiB` of zram data before trusting live compression ratios; introduces cached global cross-PID `(driver, pdev, client-id)` DRM deduplication (climbing the process tree and breaking ties by earliest `starttime`, with client-keyed engine deltas), eliminating phantom double-billed GPU memory from inherited non-`O_CLOEXEC` render FDs on Apple Silicon; restores GPU memory cap reporting on M1/M2-class `aurora` GPUs (`limit=0`, `>= 99%` unreclaimable -> `unreclaimable_limit`); and adds a conservative PSI-scaled `GPUReclaim / 2` credit to effective availability without changing raw `MemAvailable` or OOM floors.
 - **v0.9.7 Live App Parking, Detached Inspector, Frameless Fresh-Install Windows & Upstream Star Badges** — introduces zero-modification **Live App Parking** (cgroup freeze + ZRAM reclaim + isolated `special:tm-parked-*` workspaces with live `grim` thumbnails, clipboard re-hosting, MPRIS pause, implosion/expansion animation, adaptive top-bar chips, hover preview + `▾` mini-panel, single-instance relaunch interception, and shutdown unpark while preserving Pause + Omi veils); automatically strips Hyprland borders (`border_size=0`), decorations (`decorate=false`), and shadows (`no_shadow=true`) via live IPC on fresh installs for Task Manager, System Monitor widgets, and detached Process Inspectors without editing `hyprland.lua`; adds multi-term `+` deep process search and pop-out `ProcessDetailWindow` with follow-across-restarts; replaces Settings → Lab patch clutter with clickable **`★ Built into Omarchy`** upstream PR badges (`#22607`, `#23096`, `#23302` with stable backport + 1-click cleanup) and a reversible **Observer mode (Disable optimizations)** A/B toggle; and upgrades CPU/RAM/GPU graphs to 10 fps translation glides, 1:1 Wayland scrolling, and GEM VRAM / layer-shell / `SIGSTOP` `memory.high` livelock protection.
 - **v0.9.6 compositor-accurate veil Z-order & in-app Changelog tab** — fixes frozen-app veil Z-order on Hyprland 0.57+ across both Rust (`veil.rs`) and Python (`task_manager_light.py`) engines by preserving Hyprland's real `m_windows` stacking order instead of sorting by `focusHistoryID` (preventing buried paused apps focused via `follow_mouse` or `hl.dsp.focus` from raising their veil above the front window), self-healing misplaced veils on normal syncs, and gating `placed_veils` fade-in on confirmed Z-order; adds a lazy-loaded, 5-language **Changelog** tab right after **Hyprland** in `Settings` (`1`–`5` / `Tab`).
 - **v0.9.5 deterministic Hardware Check & Auto-Configure (`task-manager probe`), atomic `prefs-batch` Undo, `timerslack_ns` procfs fix & clean upstream-only drop-ins** — adds an instant (`~3 ms` Rust / `~28 ms` Python), 100% rootless **Hardware Check & Auto-Configure** card at the top of `Settings → Lab` that inspects hardware/kernel invariants (RAM tier, zram, CPU P/E topology, `sched_ext`, root disk scheduler, rotational HDD, Btrfs, D3cold-safe GPU class) and verifies live syscall capabilities (`timerslack_ns`, `uclamp`, `ioprio_set`, `EEVDF slice`, `RLIMIT_NICE >= 20`) on an ephemeral self-thread with zero synthetic load, showing a transparent **Current → Recommended + reason** preview (respecting manual overrides) with single-click atomic **Apply** and exact **Undo** (`prefs-batch` with `__unset__`); fixes a silent Linux procfs path bug where `timerslack_ns` read `/proc/<pid>/task/<tid>/timerslack_ns` (`ENOENT`) instead of `/proc/<tid>/timerslack_ns` (restoring real Chromium/Electron UserNS timer coalescing); enforces `>= 4 P-cores` on hybrid CPUs in `focus_slice_target` (protecting fanless `2P+4E` chips); and purges all retired upstream proposals (`+io`/`Delegate=io`/`io.max`, two-tier `zram`, `mTHP`, `MGLRU`) while keeping **Remove retired** (`cleanup`) and startup release-only shims for v0.9.0–v0.9.3 upgraders.
@@ -304,9 +305,13 @@ than a large one, so each size gets its own profile (the RAM percentages are
 | 21–40 GB | 92% | 20% | 11% | 90 s / 30 s | 512 / 1024 MB | 64 MB | ¼ of RAM, at least 2 GB |
 | > 40 GB | 94% | 15% | 8% | 120 s / 45 s | 768 / 1536 MB | 96 MB | ¼ of RAM, at most 12 GB |
 
-The watchdog freezes an app once available memory drops below 100% minus
-the max RAM setting (the gear panel overrides the default; the
-`TM_CRIT_AVAIL_PCT` environment variable overrides both). The freeze floor
+The watchdog freezes an app on real scarcity (both Rust and Python engines):
+when available memory drops below the raw emergency floor (`4–6%`, capped at
+the configured threshold), when memory stalls severely (`psi_full >= 30`) near
+the threshold, or when available memory drops below 100% minus the max RAM
+setting *and* capped swappable zram headroom / effective availability cannot
+cover it (the gear panel overrides the default; the `TM_CRIT_AVAIL_PCT`
+environment variable overrides both). The freeze floor
 is the `memory.high` a frozen app is held at after its pages are pushed to
 zram; the app's own original `memory.high` is recorded and put back when it
 resumes. Run `task-manager governor-explain` to see the active profile and
@@ -361,8 +366,11 @@ Additional macOS-inspired rootless protections built into the governor:
   restored like the memory limits. `task-manager governor-explain` prints
   where each weight would go without writing anything.
 - **Unified GPU memory (`DRM/GEM`):** reads `/proc/<pid>/fdinfo/*` for
-  `/dev/dri/*` descriptors (`drm-resident-*`, deduplicated by client ID) so
-  app memory totals reflect real unified GPU + RAM footprint.
+  `/dev/dri/*` descriptors (`drm-resident-*`, globally deduplicated across all
+  same-user processes by `(driver, pdev, client-id)` and attributed to the
+  topmost process-tree owner, breaking ties by earliest `starttime`) so app
+  memory totals reflect real unified GPU + RAM footprint without double-billing
+  inherited render FDs.
 
 ### Measured on 16 GB Apple M2 Pro (Omarchy / Asahi, 7.5 h session)
 

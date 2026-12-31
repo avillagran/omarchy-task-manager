@@ -11,12 +11,14 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SAMPLE_FILE: &str = "gpu_sample.json";
 const MIB: u64 = 1024 * 1024;
 const MAX_CMD_OUT: usize = 256 * 1024;
+const CAP_FDINFO: u64 = 16 * 1024;
+const GLOBAL_DRM_TTL: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
 pub struct EngineStat {
@@ -75,9 +77,32 @@ struct AgxStats {
 
 #[derive(Debug, Default, Clone)]
 struct AgxMem {
+    user_committed: u64,
     user_resident: u64,
+    user_unreclaimable: u64,
     kernel_resident: u64,
     limit: u64,
+    unreclaimable_limit: u64,
+}
+
+impl AgxMem {
+    /// Effective upper cap for Apple Silicon `aurora` GPU memory telemetry.
+    /// Newer `aurora` kernels set `limit 0` and expose separate `held_limit`
+    /// (eviction threshold, NOT a hard cap) and `unreclaimable_limit`. Only
+    /// fall back to `unreclaimable_limit` when virtually all committed GPU
+    /// memory (`>= 99%`) is unreclaimable (e.g. G13/G14 without idle reclaim).
+    fn effective_limit(&self) -> u64 {
+        if self.limit > 0 {
+            self.limit
+        } else if self.user_committed > 0
+            && self.unreclaimable_limit > 0
+            && (self.user_unreclaimable as u128) * 100 >= (self.user_committed as u128) * 99
+        {
+            self.unreclaimable_limit
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -186,9 +211,12 @@ fn parse_agx_mem(text: &str) -> AgxMem {
         };
         let Ok(n) = v.parse::<u64>() else { continue };
         match k {
+            "user_committed" => m.user_committed = n,
             "user_resident" => m.user_resident = n,
+            "user_unreclaimable" => m.user_unreclaimable = n,
             "kernel_resident" => m.kernel_resident = n,
             "limit" => m.limit = n,
+            "unreclaimable_limit" => m.unreclaimable_limit = n,
             _ => {}
         }
     }
@@ -1342,11 +1370,196 @@ fn write_sample(v: &Value) {
     }
 }
 
+/// Parse `(ppid, starttime)` from raw `/proc/{pid}/stat` bytes (lossy UTF-8 so
+/// 15-byte kernel `comm` truncation of multibyte characters never fails).
+pub fn parse_proc_stat_ppid_start(bytes: &[u8]) -> Option<(u64, u64)> {
+    let s = String::from_utf8_lossy(bytes);
+    let after = s.rsplit_once(')')?.1;
+    let mut it = after.split_whitespace();
+    let _state = it.next()?;
+    let ppid = it.next()?.parse::<u64>().ok()?;
+    // After `ppid` (index 1 in `after`), `starttime` is index 19 -> skip 17 fields.
+    let start = it.nth(17)?.parse::<u64>().ok()?;
+    Some((ppid, start))
+}
+
+/// Read `/proc/{pid}/stat` fields 4 (`ppid`) and 22 (`starttime`) in one pass.
+fn pid_ppid_starttime(pid: u64) -> Option<(u64, u64)> {
+    let bytes = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_ppid_start(&bytes)
+}
+
 /// Read `/proc/{pid}/stat` field 22 (`starttime`) for PID-reuse safety.
 fn pid_starttime(pid: u64) -> Option<u64> {
-    let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after = s.rsplit_once(')')?.1;
-    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+    pid_ppid_starttime(pid).map(|(_, st)| st)
+}
+
+/// Populate `(ppid, starttime)` for every PID in `pids` AND all of their living
+/// ancestors so `resolve_drm_client_owner` can climb past intermediate processes
+/// that do not themselves hold the DRM FD.
+fn collect_proc_ancestry_meta(pids: &[u64]) -> BTreeMap<u64, (u64, u64)> {
+    let mut meta: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for &start_pid in pids {
+        let mut cur = start_pid;
+        for _ in 0..64 {
+            if cur <= 1 || meta.contains_key(&cur) {
+                break;
+            }
+            let Some((ppid, st)) = pid_ppid_starttime(cur) else {
+                break;
+            };
+            meta.insert(cur, (ppid, st));
+            if ppid == cur {
+                break;
+            }
+            cur = ppid;
+        }
+    }
+    meta
+}
+
+/// Pick the single owning PID for a shared DRM client (`(driver, pdev, client_id)`).
+/// Climbs each holder's `ppid` chain past non-holder ancestors so any descendant
+/// that inherited a non-`O_CLOEXEC` DRM FD yields to its topmost holder ancestor;
+/// among root holders, breaks ties by earliest `/proc/<pid>/stat` `starttime`,
+/// then lowest PID (safe against PID wraparound).
+pub fn resolve_drm_client_owner(holders: &[u64], meta: &BTreeMap<u64, (u64, u64)>) -> u64 {
+    let holder_set: BTreeSet<u64> = holders.iter().copied().collect();
+    let mut roots: Vec<u64> = Vec::new();
+    for &h in &holder_set {
+        let mut has_holder_ancestor = false;
+        let mut cur = h;
+        let mut visited: BTreeSet<u64> = BTreeSet::new();
+        for _ in 0..64 {
+            visited.insert(cur);
+            let Some(&(ppid, _)) = meta.get(&cur) else {
+                break;
+            };
+            if ppid <= 1 || ppid == cur || visited.contains(&ppid) {
+                break;
+            }
+            if holder_set.contains(&ppid) {
+                has_holder_ancestor = true;
+                break;
+            }
+            cur = ppid;
+        }
+        if !has_holder_ancestor {
+            roots.push(h);
+        }
+    }
+    if roots.is_empty() {
+        roots = holder_set.into_iter().collect();
+    }
+    roots
+        .into_iter()
+        .min_by_key(|&p| (meta.get(&p).map(|&(_, st)| st).unwrap_or(u64::MAX), p))
+        .unwrap_or(0)
+}
+
+/// Globally deduplicate `(driver, pdev, client_id)` across all processes for
+/// both resident memory and engine nanoseconds (taking max across holders and
+/// attributing the client to its single process-tree owner).
+pub fn dedup_drm_clients(
+    entries: &[(u64, FdinfoDrm)],
+    meta: &BTreeMap<u64, (u64, u64)>,
+) -> Vec<(u64, FdinfoDrm)> {
+    struct Acc {
+        holders: Vec<u64>,
+        info: FdinfoDrm,
+    }
+    let mut by_client: BTreeMap<(String, String, String), Acc> = BTreeMap::new();
+    for (pid, fd) in entries {
+        let key = (fd.driver.clone(), fd.pdev.clone(), fd.client_id.clone());
+        match by_client.get_mut(&key) {
+            Some(acc) => {
+                acc.holders.push(*pid);
+                if fd.resident_bytes > acc.info.resident_bytes {
+                    acc.info.resident_bytes = fd.resident_bytes;
+                }
+                for (eng, &ns) in &fd.engines_ns {
+                    let e = acc.info.engines_ns.entry(eng.clone()).or_insert(0);
+                    if ns > *e {
+                        *e = ns;
+                    }
+                }
+            }
+            None => {
+                by_client.insert(
+                    key,
+                    Acc {
+                        holders: vec![*pid],
+                        info: fd.clone(),
+                    },
+                );
+            }
+        }
+    }
+    by_client
+        .into_values()
+        .map(|acc| {
+            let owner = resolve_drm_client_owner(&acc.holders, meta);
+            (owner, acc.info)
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct GlobalDrmCache {
+    fd_cache: BTreeMap<(u64, u64), Vec<String>>,
+    last_result: BTreeMap<u64, u64>,
+    last_at: Option<Instant>,
+    refresh_count: u64,
+}
+
+/// Fast 8-byte kthread check on `/proc/{pid}/statm` without reading the whole file.
+fn is_kthread_statm_fast(pid: u64) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(format!("/proc/{pid}/statm")) else {
+        return false;
+    };
+    let mut buf = [0u8; 8];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    n >= 2 && buf[0] == b'0' && buf[1] == b' '
+}
+
+/// Single-pass global DRM resident memory map (`owning_pid -> KiB`), deduplicated
+/// across all processes of the current user by `(driver, pdev, client_id)` so
+/// leaked non-`O_CLOEXEC` DRM FDs are never double-billed to child apps.
+/// Uses a short 1.5 s result TTL + cached `(pid, starttime) -> fd` list across
+/// ticks so open-card streams, `procs`, and emergency freezes avoid redundant
+/// full `/proc/*/fd` `readlink` storms.
+pub fn global_drm_per_pid_kb() -> BTreeMap<u64, u64> {
+    static CACHE: OnceLock<Mutex<GlobalDrmCache>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(GlobalDrmCache::default()));
+    let Ok(mut state) = lock.lock() else {
+        return BTreeMap::new();
+    };
+    if let Some(at) = state.last_at {
+        if at.elapsed() < GLOBAL_DRM_TTL {
+            return state.last_result.clone();
+        }
+    }
+    let full_scan = state.refresh_count % 5 == 0 || state.fd_cache.is_empty();
+    state.refresh_count = state.refresh_count.wrapping_add(1);
+    let raw = scan_drm_procs_cached(Some(&mut state.fd_cache), full_scan);
+    let mut per_pid: BTreeMap<u64, u64> = BTreeMap::new();
+    if !raw.is_empty() {
+        let pids: Vec<u64> = raw.iter().map(|(p, _)| *p).collect();
+        let meta = collect_proc_ancestry_meta(&pids);
+        for (owner, fd) in dedup_drm_clients(&raw, &meta) {
+            let kb = fd.resident_bytes / 1024;
+            if kb > 0 {
+                let e = per_pid.entry(owner).or_insert(0);
+                *e = e.saturating_add(kb);
+            }
+        }
+    }
+    state.last_result = per_pid.clone();
+    state.last_at = Some(Instant::now());
+    per_pid
 }
 
 /// Scan DRM `/proc/<pid>/fdinfo/*` entries, skipping kernel threads and foreign
@@ -1368,13 +1581,13 @@ fn scan_drm_procs_cached(
                     dead.push((pid, start));
                     continue;
                 }
-                let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
                 for fd_name in fds {
-                    let Some(text) = read_trim(&format!("/proc/{pid}/fdinfo/{fd_name}")) else {
+                    let Some(text) = crate::read_capped(&format!("/proc/{pid}/fdinfo/{fd_name}"), CAP_FDINFO) else {
                         continue;
                     };
                     if let Some(info) = parse_drm_fdinfo_full(&text) {
-                        if seen.insert((info.driver.clone(), info.client_id.clone())) {
+                        if seen.insert((info.driver.clone(), info.pdev.clone(), info.client_id.clone())) {
                             out.push((pid, info));
                         }
                     }
@@ -1403,16 +1616,14 @@ fn scan_drm_procs_cached(
             }
         }
         // Skip kernel threads (statm starts with "0 ").
-        if let Ok(statm) = fs::read_to_string(format!("/proc/{pid}/statm")) {
-            if statm.starts_with("0 ") {
-                continue;
-            }
+        if is_kthread_statm_fast(pid) {
+            continue;
         }
         let fd_dir = format!("/proc/{pid}/fd");
         let Ok(fds) = fs::read_dir(&fd_dir) else {
             continue;
         };
-        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut matched_fds: Vec<String> = Vec::new();
         for f in fds.flatten().take(1024) {
             let Ok(target) = fs::read_link(f.path()) else {
@@ -1424,12 +1635,12 @@ fn scan_drm_procs_cached(
             let Some(fd_name) = f.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            let Some(text) = read_trim(&format!("/proc/{pid}/fdinfo/{fd_name}")) else {
+            let Some(text) = crate::read_capped(&format!("/proc/{pid}/fdinfo/{fd_name}"), CAP_FDINFO) else {
                 continue;
             };
             if let Some(info) = parse_drm_fdinfo_full(&text) {
                 matched_fds.push(fd_name);
-                if seen.insert((info.driver.clone(), info.client_id.clone())) {
+                if seen.insert((info.driver.clone(), info.pdev.clone(), info.client_id.clone())) {
                     out.push((pid, info));
                 }
             }
@@ -1606,7 +1817,7 @@ fn collect_drm(
                 json!({"jobs": stats.jobs, "busy_ns": stats.busy_ns}),
             );
             let used_mb = (mem.user_resident.saturating_add(mem.kernel_resident)) / MIB;
-            let total_mb = mem.limit / MIB;
+            let total_mb = mem.effective_limit() / MIB;
             gpus.push(GpuInfo {
                 id: gpu_id,
                 index: idx,
@@ -1700,12 +1911,16 @@ fn collect_drm(
         return (Vec::new(), Vec::new());
     }
 
-    // Per-process DRM fdinfo scan (resident memory + live engine % deltas).
+    // Per-process DRM fdinfo scan (resident memory + live engine % deltas),
+    // globally deduplicated across all PIDs by `(driver, pdev, client_id)`.
     let prev_procs = prev.get("procs").and_then(Value::as_object);
     let mut by_gpu_pid: BTreeMap<(usize, u64), (u64, BTreeMap<String, f64>)> = BTreeMap::new();
     let mut gpu_eng_totals: BTreeMap<(usize, String), f64> = BTreeMap::new();
 
-    for (pid, fd) in scan_drm_procs_cached(fd_cache, full_fd_scan) {
+    let raw_drm = scan_drm_procs_cached(fd_cache, full_fd_scan);
+    let raw_pids: Vec<u64> = raw_drm.iter().map(|(p, _)| *p).collect();
+    let proc_meta = collect_proc_ancestry_meta(&raw_pids);
+    for (pid, fd) in dedup_drm_clients(&raw_drm, &proc_meta) {
         // Match by PCI BDF (`drm-pdev`) first so dual-AMD APU+dGPU systems attribute
         // processes to the right card; fall back to driver name, then single-GPU
         // family match (e.g. sysfs `aurora-g16` vs fdinfo `aurora`/`asahi`, never
@@ -1729,7 +1944,9 @@ fn collect_drm(
         else {
             continue;
         };
-        let key = format!("{pid}:{}:{}", fd.driver, fd.client_id);
+        // Key previous engine timestamps by DRM client (not PID) so owner
+        // transitions never create a false engine % spike.
+        let key = format!("{}:{}:{}", fd.driver, fd.pdev, fd.client_id);
         let mut eng_ns_obj = Map::new();
         let entry = by_gpu_pid.entry((g_idx, pid)).or_insert_with(|| (0, BTreeMap::new()));
         entry.0 = entry.0.saturating_add(fd.resident_bytes);
@@ -2047,7 +2264,87 @@ mod tests {
         let mem = parse_agx_mem("user_committed 2942786456\nuser_resident 2942783416\nkernel_resident 13402112\nlimit 10803564544\n");
         assert_eq!((mem.user_resident + mem.kernel_resident) / MIB, 2819);
         assert_eq!(mem.limit / MIB, 10303);
+        assert_eq!(mem.effective_limit() / MIB, 10303);
         assert_eq!(apple_gpu_name("apple,agx-t6020\0apple,agx-g14x"), "Apple M2 Pro GPU");
+
+        // Modern aurora G14 (`limit 0`, 100% unreclaimable) falls back to unreclaimable_limit.
+        let g14 = parse_agx_mem(
+            "user_committed 1441939672\nuser_resident 1441937512\nkernel_resident 7618560\nlimit 0\nheld_limit 8061313024\nuser_unreclaimable 1441939672\nunreclaimable_limit 10802159452\n",
+        );
+        assert_eq!(g14.effective_limit(), 10802159452);
+
+        // Modern aurora G17 (`limit 0`, 43.8% unreclaimable) must NOT use unreclaimable_limit or held_limit.
+        let g17 = parse_agx_mem(
+            "user_committed 778772480\nuser_resident 778772480\nkernel_resident 471859200\nlimit 0\nheld_limit 24159191040\nuser_unreclaimable 341204992\nunreclaimable_limit 32212254720\n",
+        );
+        assert_eq!(g17.effective_limit(), 0);
+    }
+
+    #[test]
+    fn global_drm_dedup_climbs_past_non_holder_and_dedups_engines() {
+        // 1. Real M2 Pro Apple Silicon leak shape: Hyprland (3245) owns cid=14 (88.7 MiB);
+        // non-holder intermediate (3368) sits between Hyprland and quickshell (3381),
+        // which spawns task-manager (6713) and wrapped-PID grandchild (50).
+        let mut meta = BTreeMap::new();
+        meta.insert(3245, (2323, 2008)); // Hyprland
+        meta.insert(3368, (3245, 2095)); // intermediate NOT holding cid=14
+        meta.insert(3381, (3368, 2096)); // quickshell
+        meta.insert(6713, (3381, 2709)); // task-manager
+        meta.insert(50, (3381, 9000));   // wrapped-PID grandchild
+
+        let mut eng_h = BTreeMap::new();
+        eng_h.insert("Fragment".to_string(), 1_000_000);
+        let mut eng_q = BTreeMap::new();
+        eng_q.insert("Fragment".to_string(), 1_000_500);
+
+        let entries = vec![
+            (3245, FdinfoDrm { driver: "aurora".into(), pdev: "".into(), client_id: "14".into(), resident_bytes: 92_997_264, engines_ns: eng_h }),
+            (3381, FdinfoDrm { driver: "aurora".into(), pdev: "".into(), client_id: "14".into(), resident_bytes: 92_997_264, engines_ns: eng_q }),
+            (6713, FdinfoDrm { driver: "aurora".into(), pdev: "".into(), client_id: "14".into(), resident_bytes: 92_997_264, engines_ns: BTreeMap::new() }),
+            (50,   FdinfoDrm { driver: "aurora".into(), pdev: "".into(), client_id: "14".into(), resident_bytes: 92_997_264, engines_ns: BTreeMap::new() }),
+            (3381, FdinfoDrm { driver: "aurora".into(), pdev: "".into(), client_id: "24".into(), resident_bytes: 463_825_288, engines_ns: BTreeMap::new() }),
+        ];
+
+        let deduped = dedup_drm_clients(&entries, &meta);
+        assert_eq!(deduped.len(), 2);
+        let c14 = deduped.iter().find(|(_, f)| f.client_id == "14").unwrap();
+        assert_eq!(c14.0, 3245);
+        assert_eq!(c14.1.resident_bytes, 92_997_264);
+        assert_eq!(c14.1.engines_ns.get("Fragment"), Some(&1_000_500));
+        let c24 = deduped.iter().find(|(_, f)| f.client_id == "24").unwrap();
+        assert_eq!(c24.0, 3381);
+        assert_eq!(c24.1.resident_bytes, 463_825_288);
+
+        // 2. Same-tick starttime tie with lower child PID: proves ancestor climbing
+        // (past non-holder 4001) beats lowest-PID fallback.
+        let mut tie_meta = BTreeMap::new();
+        tie_meta.insert(5000, (1, 100));    // parent holder (higher PID, same starttime)
+        tie_meta.insert(4001, (5000, 100)); // non-holder intermediate
+        tie_meta.insert(42, (4001, 100));   // child holder (lower PID, same starttime)
+        assert_eq!(resolve_drm_client_owner(&[42, 5000], &tie_meta), 5000);
+
+        // 3. Unrelated root holders (or reparented child with ppid=1 after launcher exit):
+        // proves starttime tie-break picks the older process even when its PID is higher.
+        let mut rep_meta = BTreeMap::new();
+        rep_meta.insert(9000, (2323, 500)); // older live holder (higher PID)
+        rep_meta.insert(120, (1, 800));     // reparented younger holder (lower PID)
+        assert_eq!(resolve_drm_client_owner(&[120, 9000], &rep_meta), 9000);
+
+        // 4. Dual-GPU same driver (`amdgpu`), same client_id ("14"), different `drm-pdev`:
+        // MUST stay two separate clients, never collapsed into one.
+        let dual = vec![
+            (3245, FdinfoDrm { driver: "amdgpu".into(), pdev: "0000:03:00.0".into(), client_id: "14".into(), resident_bytes: 100 * MIB, engines_ns: BTreeMap::new() }),
+            (3245, FdinfoDrm { driver: "amdgpu".into(), pdev: "0000:0c:00.0".into(), client_id: "14".into(), resident_bytes: 200 * MIB, engines_ns: BTreeMap::new() }),
+        ];
+        let dual_out = dedup_drm_clients(&dual, &meta);
+        assert_eq!(dual_out.len(), 2);
+        assert_eq!(dual_out.iter().map(|(_, f)| f.resident_bytes).sum::<u64>(), 300 * MIB);
+
+        // 5. `/proc/<pid>/stat` parsing survives spaces, parens, and truncated non-UTF-8 `comm`.
+        let mut bad_utf8 = b"1234 (app (x) ".to_vec();
+        bad_utf8.extend_from_slice(&[0xC3]); // truncated 2-byte UTF-8 sequence
+        bad_utf8.extend_from_slice(b") S 999 1234 1234 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 424242 0\n");
+        assert_eq!(parse_proc_stat_ppid_start(&bad_utf8), Some((999, 424242)));
     }
 
     #[test]
