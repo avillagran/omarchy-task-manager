@@ -541,45 +541,176 @@ def drm_clients_to_per_pid(entries):
     return per_pid
 
 
-def drm_per_pid_kb(pids):
-    """Resident DRM/GEM unified GPU memory (KiB) per owning pid across a family.
-    Pre-filters via /proc/PID/fd/* symlinks so non-DRM fds are never opened."""
-    unique = sorted(set(pids))
-    if len(unique) > 64:
-        unique = sorted(sorted(unique, key=rss_kb, reverse=True)[:64])
-    entries = []
-    for pid in unique:
-        fd_dir = "/proc/%d/fd" % pid
-        try:
-            it = os.scandir(fd_dir)
-        except OSError:
-            continue
-        seen = 0
-        with it:
-            for e in it:
-                seen += 1
-                if seen > 256:
-                    break
-                if not (e.name.isdigit() and e.name.isascii()):
-                    continue
-                try:
-                    target = os.readlink(e.path)
-                except OSError:
-                    continue
-                if not target.startswith("/dev/dri/"):
-                    continue
-                info = read_trim("/proc/%d/fdinfo/%s" % (pid, e.name), CAP_FDINFO)
-                if not info:
-                    continue
-                parsed = parse_drm_fdinfo(info)
-                if parsed is not None:
-                    entries.append((pid, parsed[0], parsed[1]))
-    return drm_clients_to_per_pid(entries)
+def _pid_ppid_starttime(pid):
+    txt = read_trim("/proc/%d/stat" % pid, 2048)
+    if not txt:
+        return None
+    rp = txt.rfind(")")
+    if rp < 0:
+        return None
+    fields = txt[rp + 2:].split()
+    if len(fields) < 20:
+        return None
+    try:
+        return int(fields[1]), int(fields[19])
+    except ValueError:
+        return None
 
 
-def drm_family_kb(pids):
+def _collect_proc_ancestry_meta(pids):
+    meta = {}
+    for sp in pids:
+        cur = sp
+        for _ in range(64):
+            if cur <= 1 or cur in meta:
+                break
+            ps = _pid_ppid_starttime(cur)
+            if ps is None:
+                break
+            meta[cur] = ps
+            if ps[0] == cur:
+                break
+            cur = ps[0]
+    return meta
+
+
+def resolve_drm_client_owner(holders, meta):
+    """Pick the single owning PID for a shared DRM client: climbs past
+    non-holder ancestors to find topmost holder root(s), breaking ties by
+    earliest starttime then lowest PID."""
+    hset = set(holders)
+    roots = []
+    for h in hset:
+        has_anc = False
+        cur = h
+        visited = set()
+        for _ in range(64):
+            visited.add(cur)
+            info = meta.get(cur)
+            if not info:
+                break
+            ppid = info[0]
+            if ppid <= 1 or ppid == cur or ppid in visited:
+                break
+            if ppid in hset:
+                has_anc = True
+                break
+            cur = ppid
+        if not has_anc:
+            roots.append(h)
+    if not roots:
+        roots = list(hset)
+    return min(roots, key=lambda p: (meta[p][1] if p in meta else (1 << 63), p)) if roots else 0
+
+
+def dedup_drm_clients(entries, meta):
+    """Globally deduplicate (pid, info_dict) by (driver, pdev, client_id) for
+    both resident_bytes and engines_ns, attributing each client to its root owner."""
+    by_c = {}
+    for pid, info in entries:
+        ck = (info.get("driver", ""), info.get("pdev", ""), info.get("client_id", ""))
+        acc = by_c.get(ck)
+        if acc is None:
+            by_c[ck] = ([pid], {
+                "driver": info.get("driver", ""),
+                "pdev": info.get("pdev", ""),
+                "client_id": info.get("client_id", ""),
+                "resident_bytes": info.get("resident_bytes", 0),
+                "engines_ns": dict(info.get("engines_ns") or {}),
+            })
+        else:
+            acc[0].append(pid)
+            if info.get("resident_bytes", 0) > acc[1]["resident_bytes"]:
+                acc[1]["resident_bytes"] = info["resident_bytes"]
+            for en, ns in (info.get("engines_ns") or {}).items():
+                if ns > acc[1]["engines_ns"].get(en, 0):
+                    acc[1]["engines_ns"][en] = ns
+    return [(resolve_drm_client_owner(holders, meta), inf) for holders, inf in by_c.values()]
+
+
+_GLOBAL_DRM_CACHE = {"ts": 0.0, "result": {}}
+
+
+def global_drm_per_pid_kb():
+    """Single-pass global DRM resident memory map (owning_pid -> KiB) across
+    all same-UID processes, globally deduplicated by (driver, pdev, client_id).
+    Cached for 1.5 s to avoid repeated full `/proc/*/fd` scans within a tick."""
+    now = time.monotonic()
+    if now - _GLOBAL_DRM_CACHE["ts"] < 1.5:
+        return dict(_GLOBAL_DRM_CACHE["result"])
+    raw = []
+    my_uid = os.getuid()
+    try:
+        it = os.scandir("/proc")
+    except OSError:
+        return {}
+    with it:
+        for ent in it:
+            if not ent.name.isdigit():
+                continue
+            pid = int(ent.name)
+            try:
+                if my_uid != 0 and ent.stat().st_uid != my_uid:
+                    continue
+            except OSError:
+                continue
+            if _is_kthread_statm(pid):
+                continue
+            fd_dir = "/proc/%d/fd" % pid
+            try:
+                fdit = os.scandir(fd_dir)
+            except OSError:
+                continue
+            seen_c = set()
+            seen = 0
+            with fdit:
+                for e in fdit:
+                    seen += 1
+                    if seen > 1024:
+                        break
+                    if not (e.name.isdigit() and e.name.isascii()):
+                        continue
+                    try:
+                        target = os.readlink(e.path)
+                    except OSError:
+                        continue
+                    if not target.startswith("/dev/dri/"):
+                        continue
+                    info_txt = read_trim("/proc/%d/fdinfo/%s" % (pid, e.name), CAP_FDINFO)
+                    if not info_txt:
+                        continue
+                    parsed = parse_drm_fdinfo_full(info_txt)
+                    if parsed is None:
+                        continue
+                    ck = (parsed["driver"], parsed["pdev"], parsed["client_id"])
+                    if ck not in seen_c:
+                        seen_c.add(ck)
+                        raw.append((pid, parsed))
+    if not raw:
+        _GLOBAL_DRM_CACHE["ts"] = now
+        _GLOBAL_DRM_CACHE["result"] = {}
+        return {}
+    meta = _collect_proc_ancestry_meta([p for p, _ in raw])
+    per_pid = {}
+    for owner, inf in dedup_drm_clients(raw, meta):
+        kb = inf["resident_bytes"] // 1024
+        if kb > 0:
+            per_pid[owner] = per_pid.get(owner, 0) + kb
+    _GLOBAL_DRM_CACHE["ts"] = now
+    _GLOBAL_DRM_CACHE["result"] = per_pid
+    return dict(per_pid)
+
+
+def drm_per_pid_kb(pids, global_map=None):
+    """Resident DRM/GEM unified GPU memory (KiB) per owning pid across a family,
+    globally deduplicated across all processes of the current user."""
+    gmap = global_drm_per_pid_kb() if global_map is None else global_map
+    return {p: gmap[p] for p in set(pids) if p in gmap}
+
+
+def drm_family_kb(pids, global_map=None):
     """Resident DRM/GEM unified GPU memory (KiB) across an app's family."""
-    return sum(drm_per_pid_kb(pids).values())
+    return sum(drm_per_pid_kb(pids, global_map).values())
 
 
 def rss_kb(pid):
@@ -2148,21 +2279,111 @@ def file_cache_mb():
     return (active + inactive) // 1024
 
 
-def effective_avail_pct_with_ratio(total_mb, avail_mb, free_swap_mb, zram_backed, psi_some, ratio):
-    """macOS kern.memorystatus_level-style informational availability index:
-    combines MemAvailable with real-ratio compressible zram headroom when stalls are low."""
+_MIN_ZRAM_RATIO_ORIG_BYTES = 256 * 1024 * 1024
+
+
+def zram_effective_ratio_from(orig_eff, used_sum):
+    if used_sum > 0 and orig_eff >= _MIN_ZRAM_RATIO_ORIG_BYTES:
+        return max(1.0, min(8.0, float(orig_eff) / float(used_sum)))
+    return 2.0
+
+
+def zram_effective_ratio_and_free_from(mm_stats, base_free_mb, page_size=4096):
+    orig_eff = used_sum = 0
+    limit_room = None
+    for txt in mm_stats:
+        cols = []
+        for tok in (txt or "").split():
+            try:
+                cols.append(int(tok))
+            except ValueError:
+                pass
+        if len(cols) < 3:
+            continue
+        orig, used = cols[0], cols[2]
+        mem_limit = cols[3] if len(cols) > 3 else 0
+        same_b = (cols[5] if len(cols) > 5 else 0) * page_size
+        orig_eff += max(0, orig - same_b)
+        used_sum += used
+        if mem_limit > 0:
+            room = max(0, mem_limit - used)
+            limit_room = room if limit_room is None else (limit_room + room)
+    ratio = zram_effective_ratio_from(orig_eff, used_sum)
+    eff_free = min(base_free_mb, limit_room // (1024 * 1024)) if limit_room is not None else base_free_mb
+    return ratio, eff_free
+
+
+def zram_effective_ratio_and_free(base_free_mb):
+    ps = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+    texts = []
+    for i in range(4):
+        txt = read_trim("/sys/block/zram%d/mm_stat" % i)
+        if txt:
+            texts.append(txt)
+    return zram_effective_ratio_and_free_from(texts, base_free_mb, ps)
+
+
+def swappable_anon_mb_from(meminfo, session_swap_max=None, session_mem_stat=None):
+    act = inact = 0
+    for line in (meminfo or "").splitlines():
+        k, _, rest = line.partition(":")
+        if k == "Active(anon)":
+            act = _first_int(rest)
+        elif k == "Inactive(anon)":
+            inact = _first_int(rest)
+    sess_kb = 0
+    if session_swap_max is not None and session_swap_max.strip() == "0" and session_mem_stat:
+        sa = si = 0
+        for line in session_mem_stat.splitlines():
+            if line.startswith("active_anon "):
+                sa = _first_int(line[12:])
+            elif line.startswith("inactive_anon "):
+                si = _first_int(line[14:])
+        sess_kb = (sa + si) // 1024
+    return max(0, act + inact - sess_kb) // 1024
+
+
+def swappable_anon_mb():
+    mi = read_trim("/proc/meminfo") or ""
+    uid = os.getuid()
+    sdir = "%s/user.slice/user-%d.slice/user@%d.service/session.slice" % (CGROOT, uid, uid)
+    smax = read_trim(sdir + "/memory.swap.max")
+    sstat = read_trim(sdir + "/memory.stat") if (smax is not None and smax.strip() == "0") else None
+    return swappable_anon_mb_from(mi, smax, sstat)
+
+
+def gpu_reclaim_mb_from(meminfo):
+    for line in (meminfo or "").splitlines():
+        if line.startswith("GPUReclaim:"):
+            return _first_int(line[11:]) // 1024
+    return 0
+
+
+def gpu_reclaim_mb():
+    return gpu_reclaim_mb_from(read_trim("/proc/meminfo") or "")
+
+
+def effective_avail_pct_full(total_mb, avail_mb, free_swap_mb, zram_backed, gpu_reclaim_mb_, psi_some, ratio):
+    """macOS kern.memorystatus_level-style effective availability percentage:
+    combines MemAvailable with compressible zram headroom (capped to swappable
+    anon) and conservative GPUReclaim / 2 credit when memory stalls are low.
+    Never alters raw avail_pct or raw OOM emergency floors."""
     if total_mb <= 0:
         return 0.0
     base = (avail_mb / total_mb) * 100.0
-    if zram_backed and free_swap_mb > 0 and psi_some < 10.0:
-        r = min(max(float(ratio), 1.0), 20.0)
-        frac = max(0.0, 1.0 - 1.0 / r)
-        cap = min(free_swap_mb * frac, total_mb / 4.0)
-        credit = cap * (1.0 - max(psi_some, 0.0) / 10.0)
-    else:
-        credit = 0.0
-    eff = ((avail_mb + credit) / total_mb) * 100.0
+    psi_scale = (1.0 - max(psi_some, 0.0) / 10.0) if psi_some < 10.0 else 0.0
+    zram_credit = 0.0
+    if zram_backed and free_swap_mb > 0 and psi_scale > 0.0:
+        r = min(max(float(ratio), 1.2), 8.0)
+        frac = min(max(1.0 - 1.0 / r, 0.15), 0.85)
+        zram_credit = min(free_swap_mb * frac, total_mb / 4.0) * psi_scale
+    gpu_credit = (gpu_reclaim_mb_ * 0.5 * psi_scale) if (gpu_reclaim_mb_ > 0 and psi_scale > 0.0) else 0.0
+    eff = ((avail_mb + zram_credit + gpu_credit) / total_mb) * 100.0
     return min(max(eff, base), 99.0)
+
+
+def effective_avail_pct_with_ratio(total_mb, avail_mb, free_swap_mb, zram_backed, psi_some, ratio):
+    return effective_avail_pct_full(total_mb, avail_mb, free_swap_mb, zram_backed, 0, psi_some, ratio)
 
 
 def effective_avail_pct(total_mb, avail_mb, free_swap_mb, zram_backed, psi_some):
@@ -2502,11 +2723,51 @@ def freeze_critical(pct, crit, psi_full, crit_psi):
     return pct < crit or (pct < crit * 1.5 and psi_full >= crit_psi)
 
 
-def pressure(total, avail, psi_full, crit=None):
+def raw_emergency_floor(crit):
+    return min(max(crit * 0.5, 4.0), 6.0, crit)
+
+
+def freeze_critical_v2(pct, eff_pct, crit, psi_full, crit_psi, zram_backed, zram_free_mb_, total_mb):
+    raw_floor = raw_emergency_floor(crit)
+    if pct < raw_floor:
+        return True
+    if pct < crit * 1.5 and psi_full >= crit_psi:
+        return True
+    min_zram_free = max(total_mb // 20, min(512, total_mb // 8))
+    if pct < crit:
+        if (not zram_backed) or zram_free_mb_ < min_zram_free or eff_pct < crit or psi_full >= 10.0:
+            return True
+    return False
+
+
+def pressure_details(total, avail, psi_some, psi_full, crit=None):
     pct = avail * 100.0 / total if total > 0 else 100.0
     if crit is None:
         crit = crit_avail_pct()
-    return pct, freeze_critical(pct, crit, psi_full, _env_num("TM_CRIT_PSI", 30.0))
+    zram_cap, zram_free_raw = zram_stats()
+    zram_backed = zram_cap > 0
+    if zram_backed:
+        ratio, zram_free = zram_effective_ratio_and_free(zram_free_raw)
+    else:
+        ratio, zram_free = 2.0, 0
+    capped_zram_free = min(zram_free, swappable_anon_mb())
+    eff_pct = effective_avail_pct_full(
+        total, avail, capped_zram_free, zram_backed, gpu_reclaim_mb(), psi_some, ratio
+    )
+    crit_flag = freeze_critical_v2(
+        pct, eff_pct, crit, psi_full, _env_num("TM_CRIT_PSI", 30.0), zram_backed, capped_zram_free, total
+    )
+    return pct, eff_pct, crit_flag
+
+
+def pressure(total, avail, psi_some, psi_full, crit=None):
+    pct = avail * 100.0 / total if total > 0 else 100.0
+    if crit is None:
+        crit = crit_avail_pct()
+    if pct >= crit:
+        return pct, (pct < crit * 1.5 and psi_full >= _env_num("TM_CRIT_PSI", 30.0))
+    _, _, crit_flag = pressure_details(total, avail, psi_some, psi_full, crit)
+    return pct, crit_flag
 
 
 def cpu_times():
@@ -2615,6 +2876,7 @@ def app_rows(by_pid, brief=False):
     for the veils and the badge matters) looks at the window's own process
     instead of walking /proc for its whole family."""
     marks, units = marker_pids(), marker_units()
+    global_drm = {} if (brief or not by_pid) else global_drm_per_pid_kb()
     apps = []
     for pid, wins in by_pid.items():
         c = comm(pid)
@@ -2622,7 +2884,7 @@ def app_rows(by_pid, brief=False):
             continue
         family = [pid] if brief else comm_family(pid)
         scopes = family_scopes(family)
-        drm_kb = 0 if brief else drm_family_kb(family)
+        drm_kb = 0 if brief else drm_family_kb(family, global_drm)
         rss = sum(rss_kb(p) for p in family) if brief else family_mem_kb(family, drm_kb)
         swp_kb = 0 if brief else sum(swap_kb(p) for p in family)
         gpu_mb = drm_kb // 1024
@@ -2665,9 +2927,7 @@ def cmd_state(brief=False):
     fc_mb = file_cache_mb()
     zs_avail, zs_on, zram = zswap_status()
     comp = comp_stats()
-    comp_ratio = (comp["orig_mb"] / comp["used_mb"]) if (comp and comp["used_mb"] > 0 and comp["orig_mb"] > 0) else 2.0
-    avail_pct, critical = pressure(total, avail, psi_full)
-    eff_avail = effective_avail_pct_with_ratio(total, avail, zram_free_mb(), zram, psi, comp_ratio)
+    avail_pct, eff_avail, critical = pressure_details(total, avail, psi, psi_full)
     disk_swp_mb = disk_swap_used_mb()
     uma_mb = uma_gpu_mb()
     sug = []
@@ -3341,6 +3601,7 @@ def cmd_search(raw_query):
         if not g[4] and unit:
             g[4] = unit
 
+    global_drm = global_drm_per_pid_kb()
     bg_rows = []
     for name, (rkb, skb, pids, cmdl, unit_hint) in bg_groups.items():
         biggest = max(pids, key=rss_kb)
@@ -3354,7 +3615,7 @@ def cmd_search(raw_query):
             mechanism = "none" if prot else "signal"
             unit = cg_info[1] if cg_info else unit_hint
             frozen = (not prot) and (biggest in marks) and pid_stopped(biggest)
-        drm_kb = drm_family_kb(pids)
+        drm_kb = drm_family_kb(pids, global_drm)
         pss_kb = family_mem_kb(pids, drm_kb)
         bg_rows.append((pss_kb + drm_kb + skb, {
             "name": cap_str(name),
@@ -9031,6 +9292,7 @@ def freeze_biggest(skip):
     facts = veto_facts(fstate, fcg[0] if fcg else None, all_win_pids, marks, m_init["scopes"], markers_ok=True)
     best = None
     seen = set()
+    global_drm = global_drm_per_pid_kb()
     rules = mem_rules()
 
     def consider(name, family, need_scope):
@@ -9038,7 +9300,7 @@ def freeze_biggest(skip):
         if name in skip or rules.get(name) == "pin" or name in seen:
             return
         seen.add(name)
-        drm_kb = drm_family_kb(family)
+        drm_kb = drm_family_kb(family, global_drm)
         # Emergency OOM freeze path: rank by reclaimable memory (excluding
         # pinned UMA GPU allocations that freezing cannot free).
         rss_sum = sum(rss_kb(p) for p in family)
@@ -9445,7 +9707,7 @@ def cmd_watch(lifeline):
         total, avail, some, full = mem_info()[:4]
         s_us, f_us = mem_psi_totals()
         gov.sample_fast(total, avail, s_us, f_us)
-        pct, crit = pressure(total, avail, full, crit_avail)
+        pct, crit = pressure(total, avail, some, full, crit_avail)
         mem_crit = crit
         # Governor every 2 s: squeeze background work early so the freeze
         # below stays a last resort.
@@ -9827,7 +10089,10 @@ def parse_agx_stats(text):
 
 
 def parse_agx_mem(text):
-    out = {"user_resident": 0, "kernel_resident": 0, "limit": 0}
+    out = {
+        "user_committed": 0, "user_resident": 0, "user_unreclaimable": 0,
+        "kernel_resident": 0, "limit": 0, "unreclaimable_limit": 0,
+    }
     for line in text.splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[0] in out:
@@ -9838,14 +10103,27 @@ def parse_agx_mem(text):
     return out
 
 
+def agx_effective_limit(mm):
+    if mm.get("limit", 0) > 0:
+        return mm["limit"]
+    uc = mm.get("user_committed", 0)
+    uu = mm.get("user_unreclaimable", 0)
+    ul = mm.get("unreclaimable_limit", 0)
+    if uc > 0 and ul > 0 and uu * 100 >= uc * 99:
+        return ul
+    return 0
+
+
 def parse_drm_fdinfo_full(text):
-    driver = client_id = ""
+    driver = pdev = client_id = ""
     res_bytes = 0
     engines = {}
     found = False
     for line in text.splitlines():
         if line.startswith("drm-driver:"):
             driver = line[11:].strip()
+        elif line.startswith("drm-pdev:"):
+            pdev = line[9:].strip().lower()
         elif line.startswith("drm-client-id:"):
             client_id = line[14:].strip()
         elif line.startswith("drm-resident-"):
@@ -9875,6 +10153,8 @@ def parse_drm_fdinfo_full(text):
             res_bytes += b
             found = True
         elif line.startswith("drm-engine-"):
+            if line.startswith("drm-engine-capacity-"):
+                continue
             key, sep, rest = line[11:].partition(":")
             if not sep:
                 continue
@@ -9896,7 +10176,7 @@ def parse_drm_fdinfo_full(text):
             engines[ename] = engines.get(ename, 0) + val * mult
             found = True
     if found and driver and client_id:
-        return {"driver": driver, "client_id": client_id, "resident_bytes": res_bytes, "engines_ns": engines}
+        return {"driver": driver, "pdev": pdev, "client_id": client_id, "resident_bytes": res_bytes, "engines_ns": engines}
     return None
 
 
@@ -10132,8 +10412,27 @@ def _read_hwmon(dev_path):
     return None, None, None, None
 
 
+def _match_drm_gpu_index(fd_driver, fd_pdev, gpus, pdev_to_gpu, driver_to_gpu):
+    """Match a deduplicated DRM client to its GPU card index: PCI BDF (`drm-pdev`)
+    first so multi-GPU same-driver setups attribute processes to the right card,
+    then exact driver name, then single-GPU Apple Silicon family fallback
+    (`aurora-g16` vs `aurora`/`asahi`, never `nvidia*`)."""
+    if fd_pdev and fd_pdev in pdev_to_gpu:
+        return pdev_to_gpu[fd_pdev]
+    if fd_driver in driver_to_gpu:
+        return driver_to_gpu[fd_driver]
+    if len(gpus) == 1 and not fd_pdev and not fd_driver.startswith("nvidia"):
+        gd = gpus[0]["driver"]
+        if (gd.startswith(fd_driver + "-") or fd_driver.startswith(gd + "-")
+                or (gd.startswith("aurora") and fd_driver == "asahi")
+                or (gd == "asahi" and fd_driver.startswith("aurora"))):
+            return 0
+    return None
+
+
 def _collect_drm(skip_nvidia, prev, dt_s, next_agx, next_procs):
     gpus = []
+    pdev_to_gpu = {}
     driver_to_gpu = {}
     try:
         cards = sorted(c for c in os.listdir("/sys/class/drm") if c.startswith("card") and c[4:].isdigit())
@@ -10159,6 +10458,12 @@ def _collect_drm(skip_nvidia, prev, dt_s, next_agx, next_procs):
         if not has_agx and not has_amd and not has_render:
             continue
         idx = len(gpus)
+        try:
+            bdf = os.path.basename(os.readlink(dev)).lower()
+            if bdf:
+                pdev_to_gpu[bdf] = idx
+        except OSError:
+            pass
         driver_to_gpu.setdefault(driver, idx)
         gid = "drm:" + card
         if has_agx:
@@ -10176,7 +10481,7 @@ def _collect_drm(skip_nvidia, prev, dt_s, next_agx, next_procs):
                     jps = int(round((st["jobs"] - pj) / dt_s))
             next_agx[card] = {"jobs": st["jobs"], "busy_ns": st["busy_ns"]}
             used_mb = (mm["user_resident"] + mm["kernel_resident"]) // MIB
-            total_mb = mm["limit"] // MIB
+            total_mb = agx_effective_limit(mm) // MIB
             gpus.append({
                 "id": gid, "index": idx, "name": _apple_gpu_name(compat),
                 "vendor": "apple", "driver": driver, "unified": True,
@@ -10223,54 +10528,71 @@ def _collect_drm(skip_nvidia, prev, dt_s, next_agx, next_procs):
     prev_procs = prev.get("procs") if isinstance(prev.get("procs"), dict) else {}
     by_gp = {}
     gpu_eng = {}
+    raw_drm = []
+    my_uid = os.getuid()
     try:
-        pids = [int(n) for n in os.listdir("/proc") if n.isdigit()]
+        proc_it = os.scandir("/proc")
     except OSError:
-        pids = []
-    for pid in pids:
-        fd_dir = "/proc/%d/fd" % pid
-        try:
-            it = os.scandir(fd_dir)
-        except OSError:
-            continue
-        seen_c = set()
-        count = 0
-        with it:
-            for e in it:
-                count += 1
-                if count > 1024:
-                    break
+        proc_it = None
+    if proc_it is not None:
+        with proc_it:
+            for ent in proc_it:
+                if not ent.name.isdigit():
+                    continue
+                pid = int(ent.name)
                 try:
-                    target = os.readlink(e.path)
+                    if my_uid != 0 and ent.stat().st_uid != my_uid:
+                        continue
                 except OSError:
                     continue
-                if not target.startswith("/dev/dri/"):
+                if _is_kthread_statm(pid):
                     continue
-                txt = read_trim("/proc/%d/fdinfo/%s" % (pid, e.name))
-                if not txt:
+                fd_dir = "/proc/%d/fd" % pid
+                try:
+                    it = os.scandir(fd_dir)
+                except OSError:
                     continue
-                info = parse_drm_fdinfo_full(txt)
-                if not info:
-                    continue
-                ck = (info["driver"], info["client_id"])
-                if ck in seen_c:
-                    continue
-                seen_c.add(ck)
-                gidx = driver_to_gpu.get(info["driver"])
-                if gidx is None:
-                    continue
-                skey = "%d:%s:%s" % (pid, info["driver"], info["client_id"])
-                rec = by_gp.setdefault((gidx, pid), [0, {}])
-                rec[0] += info["resident_bytes"]
-                if info["engines_ns"]:
-                    next_procs[skey] = dict(info["engines_ns"])
-                prev_e = prev_procs.get(skey) if isinstance(prev_procs.get(skey), dict) else {}
-                for ename, ns in info["engines_ns"].items():
-                    if dt_s is not None and isinstance(prev_e.get(ename), int) and ns >= prev_e[ename]:
-                        pct = max(0.0, min(100.0, (ns - prev_e[ename]) / (dt_s * 1e7)))
-                        if pct >= 0.05:
-                            rec[1][ename] = rec[1].get(ename, 0.0) + pct
-                            gpu_eng[(gidx, ename)] = gpu_eng.get((gidx, ename), 0.0) + pct
+                seen_c = set()
+                count = 0
+                with it:
+                    for e in it:
+                        count += 1
+                        if count > 1024:
+                            break
+                        try:
+                            target = os.readlink(e.path)
+                        except OSError:
+                            continue
+                        if not target.startswith("/dev/dri/"):
+                            continue
+                        txt = read_trim("/proc/%d/fdinfo/%s" % (pid, e.name), CAP_FDINFO)
+                        if not txt:
+                            continue
+                        info = parse_drm_fdinfo_full(txt)
+                        if not info:
+                            continue
+                        ck = (info["driver"], info["pdev"], info["client_id"])
+                        if ck in seen_c:
+                            continue
+                        seen_c.add(ck)
+                        raw_drm.append((pid, info))
+    meta = _collect_proc_ancestry_meta([p for p, _ in raw_drm])
+    for pid, info in dedup_drm_clients(raw_drm, meta):
+        gidx = _match_drm_gpu_index(info["driver"], info["pdev"], gpus, pdev_to_gpu, driver_to_gpu)
+        if gidx is None:
+            continue
+        skey = "%s:%s:%s" % (info["driver"], info["pdev"], info["client_id"])
+        rec = by_gp.setdefault((gidx, pid), [0, {}])
+        rec[0] += info["resident_bytes"]
+        if info["engines_ns"]:
+            next_procs[skey] = dict(info["engines_ns"])
+        prev_e = prev_procs.get(skey) if isinstance(prev_procs.get(skey), dict) else {}
+        for ename, ns in info["engines_ns"].items():
+            if dt_s is not None and isinstance(prev_e.get(ename), int) and ns >= prev_e[ename]:
+                pct = max(0.0, min(100.0, (ns - prev_e[ename]) / (dt_s * 1e7)))
+                if pct >= 0.05:
+                    rec[1][ename] = rec[1].get(ename, 0.0) + pct
+                    gpu_eng[(gidx, ename)] = gpu_eng.get((gidx, ename), 0.0) + pct
     for gidx, g in enumerate(gpus):
         engs = [{"name": en, "pct": round(min(100.0, pct), 1)}
                 for (gi, en), pct in gpu_eng.items() if gi == gidx]

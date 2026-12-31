@@ -283,7 +283,7 @@ BarWidget {
     } else if (root.govStallSomeMs >= 50) {
       calm.push(root.trFmt("govStalls5m", root.govStallSomeMs))
     }
-    if (root.zramBacked && root.memEffectiveAvailPct > (100 - root.memUsedPct + 3)) {
+    if (root.memEffectiveAvailPct > (100 - root.memUsedPct + 3)) {
       calm.push(root.trFmt("govEffFree", Math.round(root.memEffectiveAvailPct)))
     }
     return calm.join("  ·  ")

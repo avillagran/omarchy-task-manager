@@ -720,7 +720,21 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(tm.parse_agx_stats("temperature_raw 2824\ntemperature_scale 1\n")["temp_c"], 44.1)
         mm = tm.parse_agx_mem("user_resident 2942783416\nkernel_resident 13402112\nlimit 10803564544\n")
         self.assertEqual((mm["user_resident"] + mm["kernel_resident"]) // tm.MIB, 2819)
+        self.assertEqual(tm.agx_effective_limit(mm), 10803564544)
         self.assertEqual(tm._apple_gpu_name("apple,agx-t6020\x00apple,agx-g14x"), "Apple M2 Pro GPU")
+
+        # Modern aurora G14 (`limit 0`, 100% unreclaimable) falls back to unreclaimable_limit.
+        g14 = tm.parse_agx_mem(
+            "user_committed 1441939672\nuser_resident 1441937512\nkernel_resident 7618560\n"
+            "limit 0\nheld_limit 8061313024\nuser_unreclaimable 1441939672\nunreclaimable_limit 10802159452\n"
+        )
+        self.assertEqual(tm.agx_effective_limit(g14), 10802159452)
+        # Modern aurora G16S/G17 (`limit 0`, 43.8% unreclaimable) stays 0 (never held_limit).
+        g17 = tm.parse_agx_mem(
+            "user_committed 778772480\nuser_resident 778772480\nkernel_resident 471859200\n"
+            "limit 0\nheld_limit 24159191040\nuser_unreclaimable 341204992\nunreclaimable_limit 32212254720\n"
+        )
+        self.assertEqual(tm.agx_effective_limit(g17), 0)
 
         fd = ("pos:\t0\ndrm-driver:\taurora\ndrm-client-id:\t17\n"
               "drm-engine-vertex:\t724526118842 ns\ndrm-engine-fragment:\t6742127190332 ns\n"
@@ -746,6 +760,117 @@ class LightEngine(unittest.TestCase):
         self.assertEqual(procs[0]["gpu_pct"], 34.0)
         self.assertEqual(procs[0]["mem_mb"], 4430)
         self.assertEqual(tm.parse_pp_dpm_sclk("0: 500Mhz \n1: 1800Mhz *\n2: 2450Mhz \n"), (1800, 2450))
+
+    def test_v098_memory_pressure_and_global_drm_dedup(self):
+        # Fix 1: Active(anon)+Inactive(anon) without Unevictable subtraction,
+        # minus session.slice anon when memory.swap.max == 0.
+        m2_mi = "Active(anon):     155024 kB\nInactive(anon):  3357984 kB\nUnevictable:     1434944 kB\nGPUReclaim:            0 kB\n"
+        m2_sess = "anon 770654208\ninactive_anon 834404352\nactive_anon 19316736\nunevictable 968032256\n"
+        self.assertEqual(tm.swappable_anon_mb_from(m2_mi, "0\n", m2_sess), 2616)
+        self.assertEqual(tm.swappable_anon_mb_from(m2_mi, "max\n", m2_sess), 3430)
+        self.assertEqual(tm.gpu_reclaim_mb_from(m2_mi), 0)
+
+        # 256 MiB zram ratio floor + mm_stat fold (`same_pages` excluded, `mem_limit` caps free).
+        self.assertAlmostEqual(tm.zram_effective_ratio_from(80 * 1024 * 1024, 20 * 1024 * 1024), 2.0, places=3)
+        self.assertAlmostEqual(tm.zram_effective_ratio_from(512 * 1024 * 1024, 128 * 1024 * 1024), 4.0, places=3)
+        mm_txt = "%d 0 %d %d 0 25600 0 0" % (600 * tm.MIB, 125 * tm.MIB, 256 * tm.MIB)
+        r_fold, free_fold = tm.zram_effective_ratio_and_free_from([mm_txt], 4096, 4096)
+        self.assertAlmostEqual(r_fold, 4.0, places=2)
+        self.assertEqual(free_fold, 131)
+
+        # Missing session.slice (`None`) skips subtraction cleanly; 99% clamp holds.
+        self.assertEqual(tm.swappable_anon_mb_from(m2_mi, None, None), 3430)
+        self.assertEqual(tm.effective_avail_pct_full(1000, 980, 1000, True, 500, 0.0, 4.0), 99.0)
+
+        # Scaled min_zram_free on 2 GB MINI (1792 MiB -> 224 MiB threshold).
+        self.assertTrue(tm.freeze_critical_v2(10.0, 20.0, 12.0, 0.0, 30.0, True, 98, 1792))
+        self.assertFalse(tm.freeze_critical_v2(10.0, 20.0, 12.0, 0.0, 30.0, True, 300, 1792))
+
+        # Fix 3: conservative GPUReclaim / 2 credit scaled by PSI.
+        xps_mi = "GPUReclaim:      2181036 kB\n"
+        self.assertEqual(tm.gpu_reclaim_mb_from(xps_mi), 2129)
+        base = tm.effective_avail_pct_full(15549, 5424, 0, False, 0, 0.0, 2.0)
+        with_gpu = tm.effective_avail_pct_full(15549, 5424, 0, False, 2129, 0.0, 2.0)
+        self.assertAlmostEqual(with_gpu - base, (2129 * 0.5 / 15549.0) * 100.0, places=1)
+        high_psi = tm.effective_avail_pct_full(15549, 5424, 0, False, 2129, 10.0, 2.0)
+        self.assertAlmostEqual(high_psi, base, places=2)
+
+        # Fix 2: global DRM dedup climbs past non-holder ancestors, breaks same-tick
+        # ties by climbing, breaks unrelated ties by starttime, handles reparenting
+        # to ppid=1, keeps dual-GPU same-driver different-pdev separate, and routes
+        # both dual-AMD pdev and Apple M4 `aurora-g16` correctly.
+        meta = {
+            3245: (2323, 2008),  # Hyprland
+            3368: (3245, 2095),  # non-holder intermediate
+            3381: (3368, 2096),  # quickshell
+            6713: (3381, 2709),  # task-manager
+            50:   (3381, 9000),  # wrapped-PID grandchild
+        }
+        entries = [
+            (3245, {"driver": "aurora", "pdev": "", "client_id": "14", "resident_bytes": 92997264, "engines_ns": {"Fragment": 1000000}}),
+            (3381, {"driver": "aurora", "pdev": "", "client_id": "14", "resident_bytes": 92997264, "engines_ns": {"Fragment": 1000500}}),
+            (6713, {"driver": "aurora", "pdev": "", "client_id": "14", "resident_bytes": 92997264, "engines_ns": {}}),
+            (50,   {"driver": "aurora", "pdev": "", "client_id": "14", "resident_bytes": 92997264, "engines_ns": {}}),
+            (3381, {"driver": "aurora", "pdev": "", "client_id": "24", "resident_bytes": 463825288, "engines_ns": {}}),
+        ]
+        deduped = dict((inf["client_id"], (owner, inf)) for owner, inf in tm.dedup_drm_clients(entries, meta))
+        self.assertEqual(deduped["14"][0], 3245)
+        self.assertEqual(deduped["14"][1]["engines_ns"]["Fragment"], 1000500)
+        self.assertEqual(deduped["24"][0], 3381)
+
+        # Same-tick starttime tie with lower child PID -> ancestor climbing wins.
+        self.assertEqual(tm.resolve_drm_client_owner([42, 5000], {5000: (1, 100), 4001: (5000, 100), 42: (4001, 100)}), 5000)
+        # Reparented younger child (ppid=1, lower PID) vs older live holder (higher PID) -> older starttime wins.
+        self.assertEqual(tm.resolve_drm_client_owner([120, 9000], {9000: (2323, 500), 120: (1, 800)}), 9000)
+        # Dual-GPU same driver (`amdgpu`) with distinct `drm-pdev` stays two clients and routes to right GPU.
+        dual = [
+            (3245, {"driver": "amdgpu", "pdev": "0000:03:00.0", "client_id": "14", "resident_bytes": 100 * tm.MIB, "engines_ns": {}}),
+            (3245, {"driver": "amdgpu", "pdev": "0000:0c:00.0", "client_id": "14", "resident_bytes": 200 * tm.MIB, "engines_ns": {}}),
+        ]
+        self.assertEqual(len(tm.dedup_drm_clients(dual, meta)), 2)
+        dual_gpus = [{"driver": "amdgpu"}, {"driver": "amdgpu"}]
+        pdev_map = {"0000:03:00.0": 0, "0000:0c:00.0": 1}
+        drv_map = {"amdgpu": 0}
+        self.assertEqual(tm._match_drm_gpu_index("amdgpu", "0000:0c:00.0", dual_gpus, pdev_map, drv_map), 1)
+        # Single-GPU Apple M4 (`aurora-g16` sysfs vs `aurora` fdinfo) fallback matches card 0.
+        self.assertEqual(tm._match_drm_gpu_index("aurora", "", [{"driver": "aurora-g16"}], {}, {"aurora-g16": 0}), 0)
+        # `drm-engine-capacity-*` lines are ignored.
+        cap_fd = "drm-driver:\txe\ndrm-client-id:\t9\ndrm-engine-capacity-render:\t2\ndrm-engine-render:\t5000 ns\n"
+        self.assertEqual(tm.parse_drm_fdinfo_full(cap_fd)["engines_ns"], {"Render": 5000})
+
+        # Watchdog pressure() call path MUST honor psi_some, capped swappable_anon_mb
+        # (NOT raw zram_free, NOT subtracting uma_gpu_mb), and GPUReclaim credit.
+        with unittest.mock.patch.dict(os.environ, {"TM_CRIT_PSI": "30.0"}), \
+             unittest.mock.patch.object(tm, "zram_stats", return_value=(8192, 6144)), \
+             unittest.mock.patch.object(tm, "zram_effective_ratio_and_free", return_value=(2.5, 6144)), \
+             unittest.mock.patch.object(tm, "swappable_anon_mb", return_value=2600), \
+             unittest.mock.patch.object(tm, "uma_gpu_mb", return_value=2500), \
+             unittest.mock.patch.object(tm, "gpu_reclaim_mb", return_value=2000):
+            # Raw 8.5% avail (< 10% crit), psi_some=0 -> ample zram+GPUReclaim credit -> NOT critical
+            # (even though uma_gpu_mb=2500; proves UMA is NOT subtracted from swappable_anon_mb).
+            pct0, crit0 = tm.pressure(16000, 1360, 0.0, 0.0, 10.0)
+            self.assertAlmostEqual(pct0, 8.5, places=1)
+            self.assertFalse(crit0)
+            # Same raw 8.5% avail, psi_some=12.0 (>= 10) -> credit drops to 0 -> CRITICAL.
+            pct1, crit1 = tm.pressure(16000, 1360, 12.0, 0.0, 10.0)
+            self.assertAlmostEqual(pct1, 8.5, places=1)
+            self.assertTrue(crit1)
+        # Capped swappable_anon_mb=98 MiB on 2 GB MINI triggers critical even when raw zram_free=1600.
+        with unittest.mock.patch.dict(os.environ, {"TM_CRIT_PSI": "30.0"}), \
+             unittest.mock.patch.object(tm, "zram_stats", return_value=(1792, 1600)), \
+             unittest.mock.patch.object(tm, "zram_effective_ratio_and_free", return_value=(2.0, 1600)), \
+             unittest.mock.patch.object(tm, "swappable_anon_mb", return_value=98), \
+             unittest.mock.patch.object(tm, "gpu_reclaim_mb", return_value=0):
+            _, crit_mini = tm.pressure(1792, 161, 0.0, 0.0, 12.0)
+            self.assertTrue(crit_mini)
+        # GPUReclaim alone lifts eff_pct above crit (12%) when swappable zram credit alone (820*0.5=410 -> 11.1%) would not.
+        with unittest.mock.patch.dict(os.environ, {"TM_CRIT_PSI": "30.0"}), \
+             unittest.mock.patch.object(tm, "zram_stats", return_value=(8192, 4000)), \
+             unittest.mock.patch.object(tm, "zram_effective_ratio_and_free", return_value=(2.0, 4000)), \
+             unittest.mock.patch.object(tm, "swappable_anon_mb", return_value=820), \
+             unittest.mock.patch.object(tm, "gpu_reclaim_mb", return_value=2000):
+            _, crit_gpu_only = tm.pressure(16000, 1360, 0.0, 0.0, 12.0)
+            self.assertFalse(crit_gpu_only)
 
     def test_v05_browser_electron_policy_aimd_holt_and_rules(self):
         st = tm.parse_memory_stat(

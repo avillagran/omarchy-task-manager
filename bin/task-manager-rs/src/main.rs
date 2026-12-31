@@ -56,7 +56,6 @@ const MAX_CLIENTS: usize = 1024;
 const CAP_DEFAULT: u64 = 1024 * 1024;
 const CAP_STATUS: u64 = 64 * 1024;
 const CAP_CMDLINE: u64 = 256 * 1024;
-const CAP_FDINFO: u64 = 4 * 1024;
 
 /// Never touch the compositor, shell, audio stack, or terminals (a frozen
 /// terminal would freeze the shell/agent running inside it).
@@ -509,6 +508,7 @@ pub fn is_shell_process(pid: u64) -> bool {
 /// Parse a single `/proc/PID/fdinfo/FD` text for DRM/GEM unified GPU memory
 /// usage (`Documentation/gpu/drm-usage-stats.rst`). Returns `(client_key, resident_kb)`
 /// deduplicated by driver + client id. Handles B, KiB, MiB, GiB units.
+#[cfg(test)]
 fn parse_drm_fdinfo(text: &str) -> Option<(String, u64)> {
     let mut driver = "";
     let mut client_id = "";
@@ -546,6 +546,7 @@ fn parse_drm_fdinfo(text: &str) -> Option<(String, u64)> {
 /// single owning pid (the first pid holding that client, so sorted pid lists
 /// assign inherited FDs to the parent). The sum of values equals the family
 /// DRM total without double-counting shared clients.
+#[cfg(test)]
 fn drm_clients_to_per_pid(entries: &[(u64, String, u64)]) -> BTreeMap<u64, u64> {
     let mut by_client: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for (pid, key, kb) in entries {
@@ -568,57 +569,38 @@ fn drm_clients_to_per_pid(entries: &[(u64, String, u64)]) -> BTreeMap<u64, u64> 
     per_pid
 }
 
-/// Resident DRM/GEM unified GPU memory in KiB per owning pid across a process
-/// family. Pre-filters via `/proc/PID/fd/*` symlinks so non-DRM FDs are never
-/// opened; deduplicates shared DRM clients by `(driver, client-id)`.
-fn drm_per_pid_kb(pids: &[u64]) -> BTreeMap<u64, u64> {
-    let mut selected: Vec<u64> = pids.to_vec();
-    selected.sort_unstable();
-    selected.dedup();
-    if selected.len() > 64 {
-        // Prioritize largest RSS members so Chromium/Electron's --type=gpu-process
-        // is never dropped when a browser has > 64 renderer tabs, then re-sort
-        // ascending so inherited FDs attribute to the lowest/parent pid.
-        selected.sort_by_cached_key(|p| std::cmp::Reverse(rss_kb(*p)));
-        selected.truncate(64);
-        selected.sort_unstable();
-    }
-    let mut entries: Vec<(u64, String, u64)> = Vec::new();
-    for pid in selected {
-        let Ok(rd) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-            continue;
-        };
-        for entry in rd.flatten().take(256) {
-            let name = entry.file_name();
-            let Some(fd_name) = name.to_str() else {
-                continue;
-            };
-            if !fd_name.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(target) = fs::read_link(entry.path()) else {
-                continue;
-            };
-            if !target.to_string_lossy().starts_with("/dev/dri/") {
-                continue;
-            }
-            let Some(info) = read_capped(&format!("/proc/{pid}/fdinfo/{fd_name}"), CAP_FDINFO) else {
-                continue;
-            };
-            if let Some((key, kb)) = parse_drm_fdinfo(&info) {
-                entries.push((pid, key, kb));
+/// Look up deduplicated DRM/GEM resident memory (KiB) for a family from the
+/// precomputed global owner map (so leaked non-`O_CLOEXEC` FDs are never
+/// double-billed across unrelated app families).
+fn drm_family_kb_from(pids: &[u64], global: &BTreeMap<u64, u64>) -> u64 {
+    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut sum = 0u64;
+    for &p in pids {
+        if seen.insert(p) {
+            if let Some(&kb) = global.get(&p) {
+                sum = sum.saturating_add(kb);
             }
         }
     }
-    drm_clients_to_per_pid(&entries)
+    sum
 }
 
-/// Resident DRM/GEM unified GPU memory in KiB across an app's process family.
-fn drm_family_kb(pids: &[u64]) -> u64 {
-    drm_per_pid_kb(pids)
-        .values()
-        .copied()
-        .fold(0u64, u64::saturating_add)
+/// Filter the global deduplicated DRM owner map down to `pids`.
+fn drm_per_pid_kb_from(pids: &[u64], global: &BTreeMap<u64, u64>) -> BTreeMap<u64, u64> {
+    let mut out = BTreeMap::new();
+    for &p in pids {
+        if let Some(&kb) = global.get(&p) {
+            out.insert(p, kb);
+        }
+    }
+    out
+}
+
+/// Resident DRM/GEM unified GPU memory in KiB per owning pid across a process
+/// family, globally deduplicated across all processes of the current user.
+fn drm_per_pid_kb(pids: &[u64]) -> BTreeMap<u64, u64> {
+    let global = gpu::global_drm_per_pid_kb();
+    drm_per_pid_kb_from(pids, &global)
 }
 
 /// Cross-namespace check (2 s TTL) for whether any active FUSE connection exists
@@ -2214,19 +2196,29 @@ pub fn parse_zram_mm_stat(text: &str) -> Option<(u64, u64, u64)> {
     Some((orig, compr, used))
 }
 
-/// Extended `mm_stat` read across `zram0..zram3`: returns
-/// `(effective_ratio, effective_free_mb)` where `same_pages` are excluded from
-/// `orig` (preventing zero-page ratio inflation) and any nonzero `mem_limit`
-/// caps the reported free headroom.
-fn zram_effective_ratio_and_free(base_free_mb: u64) -> (f64, u64) {
-    let ps = sys::page_size();
+/// Minimum non-same-page zram `orig_data_size` (256 MiB) required before trusting
+/// the live compression ratio; below this floor, small samples produce noisy ratios.
+const MIN_ZRAM_RATIO_ORIG_BYTES: u64 = 256 * 1024 * 1024;
+
+fn zram_effective_ratio_from(orig_eff: u64, used_sum: u64) -> f64 {
+    if used_sum > 0 && orig_eff >= MIN_ZRAM_RATIO_ORIG_BYTES {
+        (orig_eff as f64 / used_sum as f64).clamp(1.0, 8.0)
+    } else {
+        2.0
+    }
+}
+
+/// Pure fold across `zram*/mm_stat` texts: excludes `same_pages` from `orig`,
+/// enforces the 256 MiB ratio floor, and caps `base_free_mb` by `mem_limit`.
+pub fn zram_effective_ratio_and_free_from(
+    mm_stats: &[&str],
+    base_free_mb: u64,
+    page_size: u64,
+) -> (f64, u64) {
     let mut orig_eff = 0u64;
     let mut used_sum = 0u64;
     let mut limit_room_bytes: Option<u64> = None;
-    for i in 0..4 {
-        let Some(text) = read_trim(&format!("/sys/block/zram{i}/mm_stat")) else {
-            continue;
-        };
+    for text in mm_stats {
         let cols: Vec<u64> = text
             .split_whitespace()
             .filter_map(|s| s.parse::<u64>().ok())
@@ -2237,7 +2229,7 @@ fn zram_effective_ratio_and_free(base_free_mb: u64) -> (f64, u64) {
         let orig = cols[0];
         let used = cols[2];
         let mem_limit = cols.get(3).copied().unwrap_or(0);
-        let same_bytes = cols.get(5).copied().unwrap_or(0).saturating_mul(ps);
+        let same_bytes = cols.get(5).copied().unwrap_or(0).saturating_mul(page_size);
         orig_eff = orig_eff.saturating_add(orig.saturating_sub(same_bytes));
         used_sum = used_sum.saturating_add(used);
         if mem_limit > 0 {
@@ -2245,11 +2237,7 @@ fn zram_effective_ratio_and_free(base_free_mb: u64) -> (f64, u64) {
             limit_room_bytes = Some(limit_room_bytes.unwrap_or(0).saturating_add(room));
         }
     }
-    let ratio = if used_sum > 0 && orig_eff > 0 {
-        (orig_eff as f64 / used_sum as f64).clamp(1.0, 8.0)
-    } else {
-        2.0
-    };
+    let ratio = zram_effective_ratio_from(orig_eff, used_sum);
     let eff_free = match limit_room_bytes {
         Some(room_b) => base_free_mb.min(room_b / (1024 * 1024)),
         None => base_free_mb,
@@ -2257,24 +2245,90 @@ fn zram_effective_ratio_and_free(base_free_mb: u64) -> (f64, u64) {
     (ratio, eff_free)
 }
 
-/// Actually swappable anonymous memory in MiB (`Active(anon) + Inactive(anon) - Unevictable`).
-fn swappable_anon_mb() -> u64 {
-    let mut act = 0u64;
-    let mut inact = 0u64;
-    let mut unevict = 0u64;
-    if let Some(mi) = read_trim("/proc/meminfo") {
-        let kb = |r: &str| r.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
-        for line in mi.lines() {
-            if let Some(r) = line.strip_prefix("Active(anon):") {
-                act = kb(r);
-            } else if let Some(r) = line.strip_prefix("Inactive(anon):") {
-                inact = kb(r);
-            } else if let Some(r) = line.strip_prefix("Unevictable:") {
-                unevict = kb(r);
-            }
+/// Extended `mm_stat` read across `zram0..zram3`: returns
+/// `(effective_ratio, effective_free_mb)` where `same_pages` are excluded from
+/// `orig` (preventing zero-page ratio inflation), ratios require >= 256 MiB of
+/// live sample, and any nonzero `mem_limit` caps the reported free headroom.
+fn zram_effective_ratio_and_free(base_free_mb: u64) -> (f64, u64) {
+    let mut texts: Vec<String> = Vec::new();
+    for i in 0..4 {
+        if let Some(text) = read_trim(&format!("/sys/block/zram{i}/mm_stat")) {
+            texts.push(text);
         }
     }
-    act.saturating_add(inact).saturating_sub(unevict) / 1024
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    zram_effective_ratio_and_free_from(&refs, base_free_mb, sys::page_size())
+}
+
+/// Pure calculation of swappable anonymous memory in MiB:
+/// `Active(anon) + Inactive(anon)` (Linux LRU lists already exclude `Unevictable`),
+/// minus `session.slice`'s `active_anon + inactive_anon` when `memory.swap.max == 0`.
+pub fn swappable_anon_mb_from(
+    meminfo: &str,
+    session_swap_max: Option<&str>,
+    session_mem_stat: Option<&str>,
+) -> u64 {
+    let kb = |r: &str| r.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let mut act_kb = 0u64;
+    let mut inact_kb = 0u64;
+    for line in meminfo.lines() {
+        if let Some(r) = line.strip_prefix("Active(anon):") {
+            act_kb = kb(r);
+        } else if let Some(r) = line.strip_prefix("Inactive(anon):") {
+            inact_kb = kb(r);
+        }
+    }
+    let mut sess_anon_kb = 0u64;
+    if session_swap_max.map(str::trim) == Some("0") {
+        if let Some(st) = session_mem_stat {
+            let mut sa = 0u64;
+            let mut si = 0u64;
+            for line in st.lines() {
+                if let Some(r) = line.strip_prefix("active_anon ") {
+                    sa = kb(r);
+                } else if let Some(r) = line.strip_prefix("inactive_anon ") {
+                    si = kb(r);
+                }
+            }
+            sess_anon_kb = sa.saturating_add(si) / 1024;
+        }
+    }
+    act_kb.saturating_add(inact_kb).saturating_sub(sess_anon_kb) / 1024
+}
+
+/// Read `/proc/meminfo` once and return `(swappable_anon_mb, gpu_reclaim_mb)`.
+fn meminfo_swappable_and_gpu_reclaim_mb() -> (u64, u64) {
+    let Some(mi) = read_trim("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let uid = current_uid();
+    let sdir = format!("{CGROOT}/user.slice/user-{uid}.slice/user@{uid}.service/session.slice");
+    let swap_max = read_trim(&format!("{sdir}/memory.swap.max"));
+    let mem_stat = if swap_max.as_deref().map(str::trim) == Some("0") {
+        read_trim(&format!("{sdir}/memory.stat"))
+    } else {
+        None
+    };
+    (
+        swappable_anon_mb_from(&mi, swap_max.as_deref(), mem_stat.as_deref()),
+        gpu_reclaim_mb_from(&mi),
+    )
+}
+
+/// Reclaimable GPU pool reported by kernel drivers (`GPUReclaim:` in `/proc/meminfo`;
+/// 0 on drivers without `GPUReclaim`).
+pub fn gpu_reclaim_mb_from(meminfo: &str) -> u64 {
+    for line in meminfo.lines() {
+        if let Some(r) = line.strip_prefix("GPUReclaim:") {
+            let kb = r
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            return kb / 1024;
+        }
+    }
+    0
 }
 
 /// Sum `(orig_data_size, mem_used_total)` in exact bytes across zram devices (`zram0..zram3`).
@@ -2517,13 +2571,51 @@ fn max_freeze_per_episode() -> u32 {
         .unwrap_or(3)
 }
 
-/// (avail_pct, critical)
-fn pressure(total: u64, avail: u64, psi_some: f64, psi_full: f64) -> (f64, bool) {
+/// Pure evaluation of `(avail_pct, eff_avail_pct, critical)` from pre-read
+/// inputs (shared by both the watchdog and `state`, and directly unit-testable).
+pub fn pressure_eval(
+    total: u64,
+    avail: u64,
+    psi_some: f64,
+    psi_full: f64,
+    crit: f64,
+    crit_psi_val: f64,
+    zram_backed: bool,
+    zram_free: u64,
+    ratio: f64,
+    swappable_cap: u64,
+    gpu_reclaim: u64,
+) -> (f64, f64, bool) {
     let pct = if total > 0 {
         avail as f64 * 100.0 / total as f64
     } else {
         100.0
     };
+    let capped_zram_free = if zram_backed { zram_free.min(swappable_cap) } else { 0 };
+    let eff_pct = effective_avail_pct_full(
+        total,
+        avail,
+        capped_zram_free,
+        zram_backed,
+        gpu_reclaim,
+        psi_some,
+        ratio,
+    );
+    let critical = freeze_critical_v2(
+        pct,
+        eff_pct,
+        crit,
+        psi_full,
+        crit_psi_val,
+        zram_backed,
+        capped_zram_free,
+        total,
+    );
+    (pct, eff_pct, critical)
+}
+
+/// `(avail_pct, eff_avail_pct, critical)` shared by both the watchdog and `state`.
+fn pressure_details(total: u64, avail: u64, psi_some: f64, psi_full: f64) -> (f64, f64, bool) {
     let (zram_cap, zram_free_raw) = zram_stats();
     let zram_backed = zram_cap > 0;
     let (ratio, zram_free) = if zram_backed {
@@ -2531,13 +2623,37 @@ fn pressure(total: u64, avail: u64, psi_some: f64, psi_full: f64) -> (f64, bool)
     } else {
         (2.0, 0)
     };
-    let swappable_cap = swappable_anon_mb().saturating_sub(uma_gpu_mb());
-    let capped_zram_free = zram_free.min(swappable_cap);
-    let eff_pct = effective_avail_pct_with_ratio(total, avail, capped_zram_free, zram_backed, psi_some, ratio);
-    (
-        pct,
-        freeze_critical_v2(pct, eff_pct, crit_avail_pct(), psi_full, crit_psi(), zram_backed, zram_free, total),
+    let (swappable_cap, gpu_reclaim) = meminfo_swappable_and_gpu_reclaim_mb();
+    pressure_eval(
+        total,
+        avail,
+        psi_some,
+        psi_full,
+        crit_avail_pct(),
+        crit_psi(),
+        zram_backed,
+        zram_free,
+        ratio,
+        swappable_cap,
+        gpu_reclaim,
     )
+}
+
+/// (avail_pct, critical) — fast-paths idle ticks where `pct >= crit` so the
+/// watchdog skips `/proc/meminfo`, `session.slice/memory.stat`, `/proc/swaps`,
+/// and `zram*/mm_stat` whenever `eff_pct` cannot influence the gate.
+fn pressure(total: u64, avail: u64, psi_some: f64, psi_full: f64) -> (f64, bool) {
+    let pct = if total > 0 {
+        avail as f64 * 100.0 / total as f64
+    } else {
+        100.0
+    };
+    let crit = crit_avail_pct();
+    if pct >= crit {
+        return (pct, pct < crit * 1.5 && psi_full >= crit_psi());
+    }
+    let (_, _, critical) = pressure_details(total, avail, psi_some, psi_full);
+    (pct, critical)
 }
 
 /// Legacy pure helper kept for regression tests.
@@ -2552,9 +2668,9 @@ pub fn raw_emergency_floor(crit: f64) -> f64 {
 }
 
 /// ZRAM-aware real-scarcity watchdog gate:
-/// - Never freezes when ample fast ZRAM headroom exists (`>= max(512 MiB, 5% RAM)`)
+/// - Never freezes when ample fast ZRAM headroom exists (`>= max(total/20, min(512, total/8))`)
 ///   and `psi_full < 10.0` (prevents false-positive pause spirals on 16 GiB
-///   unified-memory Macs where 3 GiB GPU depresses raw `MemAvailable` while ZRAM sits empty).
+///   unified-memory Macs where GPU buffers depress raw `MemAvailable` while ZRAM sits empty).
 /// - Always preserves a hard raw floor (`4–6%`, capped at `crit`) so genuine sudden OOM never slips past.
 pub fn freeze_critical_v2(
     pct: f64,
@@ -2573,7 +2689,7 @@ pub fn freeze_critical_v2(
     if pct < crit * 1.5 && psi_full >= crit_psi {
         return true;
     }
-    let min_zram_free = 512u64.max(total_mb / 20);
+    let min_zram_free = (total_mb / 20).max(512u64.min(total_mb / 8));
     if pct < crit {
         if !zram_backed || zram_free_mb < min_zram_free || eff_pct < crit || psi_full >= 10.0 {
             return true;
@@ -2602,9 +2718,44 @@ fn file_cache_mb() -> u64 {
 }
 
 /// macOS `kern.memorystatus_level`-style effective availability percentage:
-/// combines Linux `MemAvailable` with compressible zram swap headroom when
-/// memory stalls are low. Purely informational (watchdog/governor safety
-/// thresholds still act on strict `avail_pct`).
+/// combines Linux `MemAvailable` with compressible zram swap headroom (capped
+/// to swappable anon) and a conservative `GPUReclaim / 2` shrinker-pool credit
+/// when memory stalls are low. Never alters raw `avail_pct` or raw OOM floors.
+pub fn effective_avail_pct_full(
+    total_mb: u64,
+    avail_mb: u64,
+    swap_free_mb: u64,
+    zram_backed: bool,
+    gpu_reclaim_mb: u64,
+    psi_some: f64,
+    ratio: f64,
+) -> f64 {
+    if total_mb == 0 {
+        return 0.0;
+    }
+    let base = (avail_mb as f64 / total_mb as f64) * 100.0;
+    let psi_scale = if psi_some < 10.0 {
+        1.0 - (psi_some.max(0.0) / 10.0)
+    } else {
+        0.0
+    };
+    let eff_gain = (1.0 - 1.0 / ratio.clamp(1.2, 8.0)).clamp(0.15, 0.85);
+    let zram_credit = if zram_backed && swap_free_mb > 0 && psi_scale > 0.0 {
+        let cap = ((swap_free_mb as f64) * eff_gain).min((total_mb / 4) as f64);
+        cap * psi_scale
+    } else {
+        0.0
+    };
+    let gpu_credit = if gpu_reclaim_mb > 0 && psi_scale > 0.0 {
+        (gpu_reclaim_mb as f64 * 0.5) * psi_scale
+    } else {
+        0.0
+    };
+    let eff = ((avail_mb as f64 + zram_credit + gpu_credit) / total_mb as f64) * 100.0;
+    eff.max(base).min(99.0)
+}
+
+#[cfg(test)]
 fn effective_avail_pct_with_ratio(
     total_mb: u64,
     avail_mb: u64,
@@ -2613,19 +2764,7 @@ fn effective_avail_pct_with_ratio(
     psi_some: f64,
     ratio: f64,
 ) -> f64 {
-    if total_mb == 0 {
-        return 0.0;
-    }
-    let base = (avail_mb as f64 / total_mb as f64) * 100.0;
-    let eff_gain = (1.0 - 1.0 / ratio.clamp(1.2, 8.0)).clamp(0.15, 0.85);
-    let credit_mb = if zram_backed && swap_free_mb > 0 && psi_some < 10.0 {
-        let cap = ((swap_free_mb as f64) * eff_gain).min((total_mb / 4) as f64);
-        cap * (1.0 - (psi_some.max(0.0) / 10.0))
-    } else {
-        0.0
-    };
-    let eff = ((avail_mb as f64 + credit_mb) / total_mb as f64) * 100.0;
-    eff.max(base).min(99.0)
+    effective_avail_pct_full(total_mb, avail_mb, swap_free_mb, zram_backed, 0, psi_some, ratio)
 }
 
 #[cfg(test)]
@@ -3072,6 +3211,11 @@ fn build_state_json(brief: bool) -> String {
 
     let our_marks = marker_pids();
     let our_units = marker_units();
+    let global_drm = if brief || by_pid.is_empty() {
+        BTreeMap::new()
+    } else {
+        gpu::global_drm_per_pid_kb()
+    };
     let mut pss_cache = if brief { None } else { Some(PssCache::load()) };
     let mut apps = Vec::new();
     for (pid, wins) in &by_pid {
@@ -3083,7 +3227,7 @@ fn build_state_json(brief: bool) -> String {
         // "background" scope-mates are inside this row's tree).
         let family = comm_family(*pid);
         let scopes = family_scopes(&family);
-        let drm_kb = if brief { 0 } else { drm_family_kb(&family) };
+        let drm_kb = if brief { 0 } else { drm_family_kb_from(&family, &global_drm) };
         let rss_total_kb: u64 = if brief {
             family.iter().map(|p| rss_kb(*p)).sum()
         } else if let Some(cache) = pss_cache.as_mut() {
@@ -3240,15 +3384,13 @@ fn build_state_json(brief: bool) -> String {
     let file_cache = file_cache_mb();
     let (zswap_avail, zswap_on, zram_backed) = zswap_status();
     let comp = comp_stats();
-    let comp_ratio = comp.as_ref().map(CompStats::ratio).unwrap_or(2.0);
     let comp_json = comp
         .as_ref()
         .map(|c| c.to_json().to_string())
         .unwrap_or_else(|| "null".to_string());
     let swap_disk_used = disk_swap_used_mb();
     let uma_gpu = uma_gpu_mb();
-    let (avail_pct, critical) = pressure(total, avail, psi, psi_full);
-    let eff_avail_pct = effective_avail_pct_with_ratio(total, avail, zram_free_mb(), zram_backed, psi, comp_ratio);
+    let (avail_pct, eff_avail_pct, critical) = pressure_details(total, avail, psi, psi_full);
     let now_json = match now_from_history() {
         Some((c, m)) => format!("{{\"cpu\":{c:.1},\"mem\":{m:.1}}}"),
         None => "null".to_string(),
@@ -4677,6 +4819,7 @@ fn cmd_search(raw_query: &str) {
         }
     }
 
+    let global_drm = gpu::global_drm_per_pid_kb();
     let mut bg_rows: Vec<(u64, String)> = Vec::new();
     for (name, (_rkb, skb, pids, cmdl, unit_hint)) in bg_groups {
         let biggest = pids
@@ -4702,7 +4845,7 @@ fn cmd_search(raw_query: &str) {
                 !prot && marks.contains(&biggest) && pid_stopped(biggest),
             ),
         };
-        let drm_kb = drm_family_kb(&pids);
+        let drm_kb = drm_family_kb_from(&pids, &global_drm);
         let pss_kb = family_mem_kb(&pids, drm_kb);
         let st = start_time(biggest).unwrap_or(0);
         let sort_key = pss_kb.saturating_add(drm_kb).saturating_add(skb);
@@ -5659,6 +5802,7 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
     }
     let mut best: Option<Cand> = None;
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let global_drm = gpu::global_drm_per_pid_kb();
     let rules = mem_rules();
     let mut consider = |name: String, family: Vec<u64>, need_scope: bool| {
         if skip.contains(&name)
@@ -5667,7 +5811,7 @@ fn freeze_biggest(skip: &std::collections::BTreeSet<String>) -> Pick {
         {
             return;
         }
-        let drm_kb = drm_family_kb(&family);
+        let drm_kb = drm_family_kb_from(&family, &global_drm);
         // Emergency OOM freeze path: rank by RECLAIMABLE memory (VmRSS minus
         // pinned UMA GPU RssShmem overlap — never add `drm_kb` because pausing
         // a process cannot reclaim pinned Aurora/iGPU GEM buffers).
@@ -8478,7 +8622,7 @@ mod tests {
         assert!(!super::freeze_critical_v2(8.5, 35.0, 10.0, 0.0, 30.0, true, 6144, 16384));
         // Raw 8.5% avail with genuine sustained stall (psi_full >= 10) -> YES.
         assert!(super::freeze_critical_v2(8.5, 35.0, 10.0, 12.0, 30.0, true, 6144, 16384));
-        // Raw 8.5% avail when zram is below max(512 MB, 5% RAM) -> YES.
+        // Raw 8.5% avail when capped zram is below max(total/20, min(512, total/8)) -> YES.
         assert!(super::freeze_critical_v2(8.5, 9.0, 10.0, 0.0, 30.0, true, 512, 16384));
         // Extreme raw emergency floor (< 5% on crit=10%) -> ALWAYS YES even if zram claims headroom.
         assert!(super::freeze_critical_v2(4.5, 30.0, 10.0, 0.0, 30.0, true, 6144, 16384));
@@ -8486,6 +8630,61 @@ mod tests {
         assert!(!super::freeze_critical_v2(3.0, 30.0, 2.0, 0.0, 30.0, true, 6144, 16384));
         // Without zram -> behaves like raw threshold.
         assert!(super::freeze_critical_v2(8.5, 8.5, 10.0, 0.0, 30.0, false, 0, 16384));
+        // 2 GB Mac mini (`total_mb=1792`): min_zram_free scales down to 224 MiB (total/8),
+        // so 98 MiB capped swappable triggers critical, while 300 MiB with healthy eff_pct passes.
+        assert!(super::freeze_critical_v2(10.0, 20.0, 12.0, 0.0, 30.0, true, 98, 1792));
+        assert!(!super::freeze_critical_v2(10.0, 20.0, 12.0, 0.0, 30.0, true, 300, 1792));
+    }
+
+    #[test]
+    fn v098_swappable_anon_gpu_reclaim_and_zram_floor() {
+        // M2 Pro real snapshot: Unevictable (1434944 kB) MUST NOT be subtracted from
+        // Active(anon)+Inactive(anon), while session.slice with swap.max=0 IS subtracted.
+        let m2_mi = "Active(anon):     155024 kB\nInactive(anon):  3357984 kB\nUnevictable:     1434944 kB\nGPUReclaim:            0 kB\n";
+        let m2_sess = "anon 770654208\ninactive_anon 834404352\nactive_anon 19316736\nunevictable 968032256\n";
+        // (155024 + 3357984 - (834404352+19316736)/1024) / 1024 = 2616 MiB.
+        assert_eq!(super::swappable_anon_mb_from(m2_mi, Some("0\n"), Some(m2_sess)), 2616);
+        // When session.slice allows swap (`max`), nothing is subtracted.
+        assert_eq!(super::swappable_anon_mb_from(m2_mi, Some("max\n"), Some(m2_sess)), 3430);
+        assert_eq!(super::gpu_reclaim_mb_from(m2_mi), 0);
+
+        // XPS 13 real snapshot with GPUReclaim: 2181036 kB (2129 MiB).
+        let xps_mi = "Active(anon):    2664136 kB\nInactive(anon):  1243092 kB\nUnevictable:       80688 kB\nGPUReclaim:      2181036 kB\n";
+        assert_eq!(super::gpu_reclaim_mb_from(xps_mi), 2129);
+        // Conservative GPUReclaim / 2 credit boosts eff_pct at PSI=0, drops to 0 at PSI>=10.
+        let base_eff = super::effective_avail_pct_full(15549, 5424, 0, false, 0, 0.0, 2.0);
+        let with_gpu = super::effective_avail_pct_full(15549, 5424, 0, false, 2129, 0.0, 2.0);
+        assert!((with_gpu - base_eff - (2129.0 * 0.5 / 15549.0 * 100.0)).abs() < 0.05);
+        let high_psi = super::effective_avail_pct_full(15549, 5424, 0, false, 2129, 10.0, 2.0);
+        assert!((high_psi - base_eff).abs() < 0.01);
+
+        // zram ratio floor + mm_stat fold (`same_pages` excluded, `mem_limit` caps free).
+        assert!((super::zram_effective_ratio_from(80 * 1024 * 1024, 20 * 1024 * 1024) - 2.0).abs() < 0.001);
+        assert!((super::zram_effective_ratio_from(512 * 1024 * 1024, 128 * 1024 * 1024) - 4.0).abs() < 0.001);
+        // 600 MiB orig, 100 MiB same_pages (25600 * 4K), 125 MiB used, 256 MiB mem_limit ->
+        // orig_eff=500 MiB -> ratio=4.0, limit_room=131 MiB < base_free=4096 MiB -> eff_free=131 MiB.
+        let mm = format!(
+            "{} 0 {} {} 0 25600 0 0",
+            600u64 * 1024 * 1024,
+            125u64 * 1024 * 1024,
+            256u64 * 1024 * 1024
+        );
+        let (r_fold, free_fold) = super::zram_effective_ratio_and_free_from(&[&mm], 4096, 4096);
+        assert!((r_fold - 4.0).abs() < 0.01);
+        assert_eq!(free_fold, 131);
+
+        // Missing session.slice (`None`) skips subtraction cleanly.
+        assert_eq!(super::swappable_anon_mb_from(m2_mi, None, None), 3430);
+
+        // 99% clamp in effective_avail_pct_full.
+        assert_eq!(super::effective_avail_pct_full(1000, 980, 1000, true, 500, 0.0, 4.0), 99.0);
+
+        // pressure_eval proves capped_zram_free (not raw zram_free) feeds freeze_critical_v2
+        // and GPUReclaim lifts eff_pct above crit when zram alone wouldn't.
+        let (_, _, crit_mini) = super::pressure_eval(1792, 161, 0.0, 0.0, 12.0, 30.0, true, 1600, 2.0, 98, 0);
+        assert!(crit_mini); // raw zram_free=1600 > 224, but swappable_cap=98 < 224 -> critical!
+        let (_, eff_gpu, crit_gpu) = super::pressure_eval(16000, 1360, 0.0, 0.0, 12.0, 30.0, true, 4000, 2.0, 820, 2000);
+        assert!(eff_gpu > 12.0 && !crit_gpu);
     }
 
     #[test]

@@ -1,5 +1,48 @@
 [
   {
+    "version": "0.9.8",
+    "date": "2026-12-31",
+    "title": {
+      "en": "More Accurate Memory & Apple Silicon GPU Accounting (Rust + Python Parity)",
+      "es": "Contabilidad más precisa de memoria y GPU en Apple Silicon (paridad Rust + Python)",
+      "pt": "Contabilidade mais precisa de memória e GPU no Apple Silicon (paridade Rust + Python)",
+      "fr": "Comptabilité mémoire et GPU Apple Silicon plus précise (parité Rust + Python)",
+      "de": "Genauere Speicher- & Apple-Silicon-GPU-Erfassung (Rust- + Python-Parität)"
+    },
+    "items": {
+      "en": [
+        "More accurate swappable headroom and zram-aware auto-pause in both engines: brings the zram-aware watchdog gate to the Python engine (fewer unnecessary auto-pauses when swappable zram room exists), stops double-subtracting Unevictable and UMA GPU memory from Active(anon)+Inactive(anon), subtracts session.slice anonymous memory when swap is disabled (memory.swap.max=0), passes capped swappable headroom with a scaled floor for 2 GB hosts, requires >= 256 MiB in zram before trusting live ratios, and fast-paths idle watchdog ticks.",
+        "Global cross-PID DRM GPU deduplication (memory + engine time): deduplicates shared (driver, pdev, client-id) handles across all user processes by walking up the process tree (breaking ties by earliest starttime) with client-keyed engine deltas and a 1.5 s cache, eliminating inherited non-CLOEXEC render-FD double-billing on Apple Silicon (live GPU error reduced from 89.9%–231.9% to 0.04%–0.63% across 7 of 8 Macs tested).",
+        "M1/M2-class aurora GPU cap & conservative GPUReclaim credit: restores GPU memory cap reporting on M1/M2-class GPUs where aurora reports limit=0 and >= 99% of committed memory is unreclaimable (falling back to unreclaimable_limit without misreporting held_limit; G16+ stays uncapped), and credits PSI-scaled GPUReclaim/2 to effective availability without changing raw MemAvailable or OOM floors.",
+        "Rust + Python parity for memory pressure & DRM dedup: aligns pressure calculations, PCI BDF (drm-pdev) multi-GPU routing, Apple M4 aurora-g16 family fallback, UID/kthread filtering, and non-UTF-8 process-name safety across both engines; verified live with identical v0.9.7 vs v0.9.8 binaries across 11 machines (M2 Pro, XPS 13, 8 GB MBP-Intel, 2 GB Mac mini, and 7 Omarchy Mac Lab models from M1 Pro to M4 Max)."
+      ],
+      "es": [
+        "Margen intercambiable más preciso y auto-pausa zram-aware en ambos motores: incorpora la compuerta zram-aware al watchdog de Python (menos auto-pausas innecesarias cuando queda espacio intercambiable en zram), elimina la doble resta de Unevictable y GPU UMA sobre Active(anon)+Inactive(anon), descuenta session.slice cuando el swap está deshabilitado (memory.swap.max=0), acota el zram con piso escalado para equipos de 2 GB, exige >= 256 MiB en zram para usar el ratio vivo y aplica fast-path en ticks ociosos.",
+        "Deduplicación global cross-PID de clientes DRM (memoria + tiempo de motor): deduplica handles (driver, pdev, client-id) entre todos los procesos del usuario subiendo por el árbol de procesos (desempatando por starttime más antiguo), indexa deltas de motor por cliente y añade caché de 1,5 s, eliminando el doble cobro por FDs heredados sin O_CLOEXEC en Apple Silicon (error GPU en vivo reducido de 89,9%–231,9% a 0,04%–0,63% en 7 de 8 Macs probados).",
+        "Cap de GPU aurora en equipos M1/M2 y crédito conservador GPUReclaim: restaura el límite de memoria GPU en GPUs clase M1/M2 donde aurora reporta limit=0 y >= 99% es no reclamable (usando unreclaimable_limit sin reportar held_limit; G16+ queda sin tope) y acredita GPUReclaim/2 escalado por PSI en la disponibilidad efectiva sin alterar MemAvailable crudo ni el piso OOM.",
+        "Paridad Rust + Python en presión de memoria y deduplicación DRM: alinea el cálculo de presión, el enrutado multi-GPU por drm-pdev, el fallback de familia aurora-g16 en Apple M4, el filtrado de UID/kthreads y la lectura tolerante a nombres UTF-8 truncados; verificado en vivo con los mismos binarios v0.9.7 vs v0.9.8 en 11 máquinas (M2 Pro, XPS 13, MBP-Intel 8 GB, Mac mini 2 GB y 7 modelos del Omarchy Mac Lab de M1 Pro a M4 Max)."
+      ],
+      "pt": [
+        "Margem swappable mais precisa e auto-pausa zram-aware nos dois motores: leva o gate zram-aware ao watchdog Python (menos auto-pausas desnecessárias quando há espaço swappable no zram), remove a dupla subtração de Unevictable e GPU UMA, desconta session.slice quando swap está desativado (memory.swap.max=0), usa piso escalado para máquinas de 2 GB, exige >= 256 MiB no zram antes de usar a taxa ao vivo e faz fast-path em ticks ociosos.",
+        "Deduplicação global cross-PID de clientes DRM (memória + motor): deduplica (driver, pdev, client-id) entre todos os processos do usuário subindo na árvore de processos (desempate por starttime mais antigo), indexa motores por cliente com cache de 1,5 s e elimina cobrança duplicada de FDs herdados sem O_CLOEXEC no Apple Silicon (erro GPU reduzido de 89,9%–231,9% para 0,04%–0,63% em 7 de 8 Macs testados).",
+        "Limite de GPU aurora em M1/M2 e crédito conservador GPUReclaim: restaura o limite em GPUs classe M1/M2 com limit=0 e >= 99% não reclamável (via unreclaimable_limit sem usar held_limit; G16+ segue sem teto) e adiciona crédito GPUReclaim/2 escalado por PSI sem alterar MemAvailable bruto nem o piso OOM.",
+        "Paridade Rust + Python em pressão de memória e deduplicação DRM: alinha pressão, roteamento multi-GPU via drm-pdev, fallback aurora-g16 no Apple M4, filtro de UID/kthreads e nomes truncados UTF-8; verificado ao vivo com binários idênticos v0.9.7 vs v0.9.8 em 11 máquinas (M2 Pro, XPS 13, MBP-Intel 8 GB, Mac mini 2 GB e 7 modelos do Omarchy Mac Lab de M1 Pro a M4 Max)."
+      ],
+      "fr": [
+        "Marge swappable plus précise et mise en pause zram-aware dans les deux moteurs : apporte le garde-fou zram-aware au watchdog Python (moins de pauses inutiles lorsqu'il reste de la marge zram swappable), supprime la double soustraction d'Unevictable et de la GPU UMA, déduit session.slice lorsque memory.swap.max=0, adapte le plancher aux machines de 2 Go, exige >= 256 Mio en zram pour le ratio temps réel et accélère les ticks inactifs.",
+        "Déduplication globale cross-PID des clients DRM (mémoire + moteurs) : déduplique (driver, pdev, client-id) sur tous les processus utilisateur en remontant l'arbre (départage par starttime le plus ancien) avec deltas par client et cache de 1,5 s, éliminant la double facturation des FD hérités sans O_CLOEXEC sur Apple Silicon (erreur GPU ramenée de 89,9 %–231,9 % à 0,04 %–0,63 % sur 7 des 8 Mac testés).",
+        "Plafond GPU aurora M1/M2 et crédit conservateur GPUReclaim : restaure le plafond mémoire sur GPU M1/M2 quand limit=0 et >= 99 % est non récupérable (via unreclaimable_limit sans utiliser held_limit ; G16+ reste sans plafond) et ajoute un crédit GPUReclaim/2 modulé par PSI sans toucher au MemAvailable brut ni au plancher OOM.",
+        "Parité Rust + Python pour la pression mémoire et la déduplication DRM : aligne le calcul de pression, le routage multi-GPU par drm-pdev, le repli aurora-g16 sur Apple M4, le filtrage UID/kthreads et la lecture UTF-8 tolérante ; vérifié en conditions réelles avec les mêmes binaires v0.9.7 vs v0.9.8 sur 11 machines (M2 Pro, XPS 13, MBP-Intel 8 Go, Mac mini 2 Go et 7 modèles du Omarchy Mac Lab du M1 Pro au M4 Max)."
+      ],
+      "de": [
+        "Genauere auslagerbare Reserve und zram-bewusstes Auto-Pausieren in beiden Engines: bringt das zram-bewusste Watchdog-Gate in die Python-Engine (weniger unnötige Auto-Pausen bei freiem zram), entfernt den doppelten Abzug von Unevictable und UMA-GPU, zieht session.slice bei memory.swap.max=0 ab, skaliert die Untergrenze für 2-GB-Systeme, verlangt >= 256 MiB zram-Daten für Live-Ratios und beschleunigt ruhige Watchdog-Ticks.",
+        "Globale prozessübergreifende DRM-Client-Deduplizierung (Speicher + Engine-Zeit): dedupliziert (driver, pdev, client-id) über alle Benutzerprozesse entlang des Prozessbaums (Tie-Break nach frühester starttime) mit Client-basierten Engine-Deltas und 1,5-s-Cache — beseitigt Doppelzählung durch geerbte Non-CLOEXEC-Render-FDs auf Apple Silicon (Live-GPU-Fehler von 89,9 %–231,9 % auf 0,04 %–0,63 % bei 7 von 8 getesteten Macs gesenkt).",
+        "M1/M2-aurora-GPU-Limit & konservative GPUReclaim-Gutschrift: stellt das Speicherlimit auf M1/M2-GPUs bei limit=0 und >= 99 % unreclaimable wieder her (über unreclaimable_limit statt held_limit; G16+ bleibt ohne festes Limit) und ergänzt eine PSI-skalierte GPUReclaim/2-Gutschrift ohne Änderung an rohem MemAvailable oder OOM-Untergrenze.",
+        "Rust- + Python-Parität bei Speicherdruck & DRM-Deduplizierung: gleicht Druckberechnung, Multi-GPU-Routing per drm-pdev, Apple-M4-aurora-g16-Fallback, UID-/Kthread-Filterung und fehlertolerantes UTF-8-Parsing an; live verifiziert mit identischen v0.9.7- vs. v0.9.8-Binaries auf 11 Geräten (M2 Pro, XPS 13, 8-GB-MBP-Intel, 2-GB-Mac-mini sowie 7 Omarchy-Mac-Lab-Modellen von M1 Pro bis M4 Max)."
+      ]
+    }
+  },
+  {
     "version": "0.9.7",
     "date": "2026-12-29",
     "title": {
