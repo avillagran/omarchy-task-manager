@@ -609,6 +609,16 @@ BarWidget {
     root.updateError = ""
     pluginUpdateProc.running = true
   }
+  function formatUpdateError(text) {
+    var lines = (text || "").trim().split("\n").map(function(l) { return l.trim() }).filter(function(l) { return l.length > 0 })
+    if (lines.length === 0) return ""
+    for (var i = 0; i < lines.length; i++) {
+      if (/^(omarchy-plugin-validate:|error:|fatal:)/.test(lines[i])) {
+        return lines[i].slice(0, 160)
+      }
+    }
+    return lines[lines.length - 1].slice(0, 160)
+  }
   Process {
     id: pluginUpdateProc
     // Official Omarchy plugin updater in non-interactive --yes mode:
@@ -618,8 +628,7 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var msg = (text || "").trim().split("\n").pop() || ""
-        root.updateError = msg.slice(0, 160)
+        root.updateError = root.formatUpdateError(text)
       }
     }
     onExited: function(code) {

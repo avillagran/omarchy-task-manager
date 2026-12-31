@@ -3,6 +3,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -215,6 +217,28 @@ class UpdateCheckTests(unittest.TestCase):
                 r = self.mod.check_updates(plugin, now=1_765_000_000)
                 self.assertNotEqual(r["error"], "")
                 self.assertFalse(r["update_available"])
+
+    def test_qml_format_update_error_prefers_root_cause(self):
+        """BarWidget.formatUpdateError must surface git/validate errors above the generic final line."""
+        qml = (REPO / "BarWidget.qml").read_text(encoding="utf-8")
+        self.assertIn("function formatUpdateError(text)", qml)
+        self.assertIn("root.updateError = root.formatUpdateError(text)", qml)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = (
+            "const fs = require('fs'), assert = require('assert');\n"
+            "const qml = fs.readFileSync(process.argv[1], 'utf8');\n"
+            "const m = qml.match(/function formatUpdateError\\(text\\) \\{[\\s\\S]*?\\n  \\}/);\n"
+            "assert(m);\n"
+            "const fn = new Function('text', m[0].replace(/^function formatUpdateError\\(text\\) \\{/, '').replace(/\\n  \\}$/, ''));\n"
+            "assert.strictEqual(fn('Updating a..b\\nerror: Your local changes would be overwritten\\nomarchy-plugin-update: refusing update'), 'error: Your local changes would be overwritten');\n"
+            "assert.strictEqual(fn('omarchy-plugin-validate: symlinks not allowed\\nomarchy-plugin-update: refusing update'), 'omarchy-plugin-validate: symlinks not allowed');\n"
+            "assert.strictEqual(fn('omarchy-plugin-update: fetch failed'), 'omarchy-plugin-update: fetch failed');\n"
+            "assert.strictEqual(fn(''), '');\n"
+        )
+        res = subprocess.run([node, "-e", script, str(REPO / "BarWidget.qml")], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == "__main__":
